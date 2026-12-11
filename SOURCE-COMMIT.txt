@@ -1,0 +1,5 @@
+Liveleek 1.2.85.koala
+Branch: koala-85
+Commit: 98f8f263018235055c3fe61227f0ec9d282911b7
+LarpCity common ancestor: 7c24b49b3ecb252393a9cce9dc21b18e5b36b869
+This is a tracked-source snapshot. It excludes .git history, target build output, game files, and redistributable runtime packages.

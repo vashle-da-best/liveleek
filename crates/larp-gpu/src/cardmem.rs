@@ -1,0 +1,1119 @@
+//! The card's memory as one budget for the whole layer: what the system
+//! allows, what the layer aims to stay under, and what each pool may be
+//! asked to give up for it.
+//!
+//! The system accounts a budget of the card's own memory to the process and
+//! does not refuse what goes past it: it moves the excess to the PC's
+//! memory, the card then reads it from there, and frames take seconds until
+//! the device is removed (two release runs on a card with a budget of
+//! 7.1 GB, as a Series S: 11.8 and 13.6 GB in use at the removal). Nothing
+//! of the title's sizes itself by the host's card (its budgets are constants
+//! by console), so the bound is the layer's to keep. `crate::hostmem` is
+//! the account of what each pool holds; this module is what is done with it.
+//!
+//! **The figures.** The system's budget and use ([`figures`]) are asked once
+//! a frame and held: every reader in a frame goes by the same figures, and
+//! a copy made on a title thread costs no call into the system. The launch
+//! may name a lower budget (`larp run --card-budget`, [`ask`]): for a
+//! card other programs share, and for a run on a large card that is to
+//! behave as a small one.
+//!
+//! **The target** is the budget less a margin ([`Figures::target`]): the
+//! system's budget moves by hundreds of MB while a title runs, and what no
+//! pool names (the runtime's and the driver's own) grows with it. The layer
+//! aims to keep the use at or under the target.
+//!
+//! **The classes.** A pool is of one class ([`Class`]), which says what is
+//! done with it when the use nears the target, in this order:
+//! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
+//!   free space of the layer's heaps);
+//! - what can be placed in the PC's memory instead is placed there
+//!   ([`may_place`], asked when a copy is made);
+//! - the title's own demand is left to the title, which bounds it by its
+//!   stream budget: that budget stepped down while the world ran had the
+//!   title retry refused loads tens of thousands of times a frame and shed
+//!   slowly, so nothing here moves it; the player can ask for coarser
+//!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
+//!   title then streams by its own level choice;
+//! - the rest is required and is never refused.
+//!
+//! What was given up is counted in every build and said with the account's
+//! line ([`line`]).
+
+use std::cell::Cell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
+use std::time::{Duration, Instant};
+
+use crate::hostmem::Pool;
+
+/// What may be done with a pool's memory when the use nears the target
+/// (module comment), in the order it is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Class {
+    /// Held to save work, made again from what the title or the layer still
+    /// has: dropped first.
+    Cache = 0,
+    /// On the card for speed, with a variant in the PC's memory.
+    Placeable,
+    /// What the title streams, bounded by its own stream budget.
+    TitleDemand,
+    /// What the title's frame cannot do without.
+    Required,
+}
+
+/// Every class, in [`Class`]'s order, with its name in the line.
+pub(crate) const CLASSES: [(Class, &str); 4] = [
+    (Class::Cache, "cache"),
+    (Class::Placeable, "placeable"),
+    (Class::TitleDemand, "the title's streaming"),
+    (Class::Required, "required"),
+];
+
+/// The class of `pool`'s memory on the card. The streamed textures are two
+/// classes in one pool: the kept ones are a cache, counted apart by the
+/// caller (`crate::mips::kept_bytes`).
+pub(crate) fn class(pool: Pool) -> Class {
+    match pool {
+        Pool::Streamed | Pool::Geometry => Class::TitleDemand,
+        Pool::Copies | Pool::Bind => Class::Placeable,
+        Pool::Textures
+        | Pool::FedHeap
+        | Pool::RayTracing
+        | Pool::FrameGen
+        | Pool::Sharpen
+        | Pool::Upload
+        | Pool::ReadBack
+        | Pool::Diagnostics
+        | Pool::AliasPool => Class::Required,
+    }
+}
+
+/// The budget the launch asked for, in bytes; 0: the system's.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// The launch names a budget of the card's memory (`larp run
+/// --card-budget`), in bytes: it takes the place of the system's where it
+/// is lower. Call before the title runs.
+pub fn ask(budget: Option<u64>) {
+    ASKED.store(budget.unwrap_or(0), Relaxed);
+    if let Some(b) = budget {
+        tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
+    }
+    let on = overbudget_reclaim_enabled();
+    tracing::info!(on, "card memory: over-budget idle pool reclaim (LARP_OVERBUDGET_RECLAIM)");
+    if trim_capped() {
+        tracing::info!(
+            "card memory: the kept textures' trim asks the heaps for no more free space than the reserve \
+             while within budget (LARP_TRIM_CAP=1, default on; 0 keeps the whole overshoot)"
+        );
+    } else {
+        tracing::info!(
+            "card memory: the kept textures' trim asks for the whole overshoot past the target \
+             (LARP_TRIM_CAP=0)"
+        );
+    }
+    if trim_v2() {
+        tracing::info!(
+            "card memory: where the trim's ask is out of reach of the heaps' free space and every kept texture \
+             while within budget, the store is kept and dropped only to hold a floor of free space \
+             (LARP_TRIM_V2=1, default on; 0 restores the v1 trim)"
+        );
+    } else {
+        tracing::info!(
+            "card memory: the kept textures' trim empties the store where its ask is out of reach \
+             (LARP_TRIM_V2=0, v1 trim)"
+        );
+    }
+}
+
+/// Whether the kept textures' trim asks for at most the reserve while within
+/// WDDM budget ([`Figures::trim_asked`]): `LARP_TRIM_CAP`, read once; on by
+/// default (`0`/`off`/`false`/`no` disables).
+pub(crate) fn trim_capped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_trim_switch(std::env::var("LARP_TRIM_CAP").ok().as_deref()))
+}
+
+/// Whether the kept textures' trim keeps the store at a free-space floor where
+/// its ask is out of reach (`crate::mips` `trim_goal`): `LARP_TRIM_V2`, read
+/// once; on by default (`0`/`off`/`false`/`no` disables).
+pub(crate) fn trim_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_trim_switch(std::env::var("LARP_TRIM_V2").ok().as_deref()))
+}
+
+fn parse_trim_switch(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        }
+    }
+}
+
+fn parse_reclaim_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
+/// Whether idle pool draining and WDDM paging-cliff recovery under DXGI
+/// over-budget VRAM pressure are enabled (`LARP_OVERBUDGET_RECLAIM`, default on).
+#[inline]
+pub(crate) fn overbudget_reclaim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_reclaim_switch(std::env::var_os("LARP_OVERBUDGET_RECLAIM").as_deref()))
+}
+
+/// Whether the process's reported card memory usage exceeds its DXGI budget.
+#[inline]
+pub(crate) fn is_over_budget(f: Figures) -> bool {
+    f.budget > 0 && f.used > f.budget
+}
+
+/// Detects sustained WDDM oversubscription paging cliffs (`used > budget` and
+/// either `frame_ms >= 100 ms` (<10 FPS) or `frame_ms >= 60 ms && gpu_ms >= 15 ms`
+/// (GPU-bound <=16.7 FPS PCIe paging cliff) for 3 consecutive 1 s samples) with
+/// a 60 s cooldown between recovery triggers.
+pub(crate) struct CliffTracker {
+    streak: u32,
+    last_trigger_ms: u64,
+}
+
+impl CliffTracker {
+    pub(crate) const fn new() -> Self {
+        Self { streak: 0, last_trigger_ms: 0 }
+    }
+
+    pub(crate) fn observe(&mut self, now_ms: u64, over_budget: bool, frame_ms: f64, gpu_ms: f64) -> bool {
+        let slow_cliff = frame_ms >= 100.0 || (frame_ms >= 60.0 && gpu_ms >= 15.0);
+        if over_budget && slow_cliff {
+            self.streak += 1;
+        } else {
+            self.streak = 0;
+            return false;
+        }
+        if self.streak >= 3 && (self.last_trigger_ms == 0 || now_ms.saturating_sub(self.last_trigger_ms) >= 60_000) {
+            self.streak = 0;
+            self.last_trigger_ms = now_ms;
+            return true;
+        }
+        false
+    }
+}
+
+/// The card's memory as the layer goes by it, in bytes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Figures {
+    /// The budget: the system's, or the launch's where that is lower.
+    pub(crate) budget: u64,
+    /// The system's own budget.
+    pub(crate) system: u64,
+    /// The card's own memory in use, by the system's count.
+    pub(crate) used: u64,
+    /// Whether the card is a small one ([`small_card`]): fixed for the
+    /// session, unlike the budget.
+    pub(crate) small: bool,
+}
+
+impl Figures {
+    /// What the layer aims to stay under: the budget less a sixteenth of
+    /// it, at least [`MARGIN_LEAST`].
+    pub(crate) fn target(&self) -> u64 {
+        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+    }
+
+    /// The free space the streamed textures' heaps are held at while the
+    /// use is near the target (`crate::mips` `Store::trim`): what the
+    /// textures of the next frames take with no heap made. A sixteenth of
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`]; on a
+    /// small card ([`small_card`]), a thirty-second, from
+    /// [`RESERVE_LEAST_SMALL`]: there the sixteenth (326 MB of a 6 GB laptop
+    /// card's 5229 MB) stood free beside a stream pool that stood full.
+    pub(crate) fn reserve(&self) -> u64 {
+        reserve_for(self.budget, self.small)
+    }
+
+    /// The free space the kept textures' trim asks of the streamed textures'
+    /// heaps (`crate::mips` `Store::trim`): what the use is past the target
+    /// less the reserve. `capped` ([`trim_capped`]): no more than the reserve
+    /// while `self.used <= self.budget`. Once over the WDDM budget
+    /// (`self.used > self.budget`), the cap releases so VRAM sheds cache
+    /// uncapped rather than fighting OS paging.
+    pub(crate) fn trim_asked(&self, capped: bool) -> u64 {
+        let asked = self.used.saturating_add(self.reserve()).saturating_sub(self.target());
+        if capped && (self.budget == 0 || self.used <= self.budget) {
+            asked.min(self.reserve())
+        } else {
+            asked
+        }
+    }
+}
+
+/// The free space the streamed textures' heaps are held at for a card's
+/// `budget` ([`Figures::reserve`]). Which fraction is taken goes by `small`,
+/// which does not move in a session: the budget does (other programs take
+/// and give back the card's memory), and a class taken from it would halve
+/// or double the reserve each time the budget crossed the line.
+///
+/// Cards under 14 GiB (6-12 GB class, e.g. RTX 5070 12 GB) hold a thirty-second
+/// of their budget (min 128 MiB -> ~328 MiB at 10.5 GB instead of 656 MiB) so
+/// idle texture-heap slack does not push total VRAM over the WDDM budget.
+/// Cards of 14+ GiB keep a sixteenth (256 MiB..=1 GiB).
+fn reserve_for(budget: u64, small: bool) -> u64 {
+    if small {
+        (budget / 32).clamp(RESERVE_LEAST_SMALL, RESERVE_MOST)
+    } else {
+        (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+}
+
+/// Whether a card of `physical` bytes of dedicated memory
+/// (`Host::adapter_memory`; 0: unknown) uses the tighter texture-heap free
+/// reserve ([`reserve_for`]): cards under 14 GiB (6, 8, 10, 12 GB class) where
+/// holding a sixteenth of budget (512-656 MB) idle in streamed texture heaps
+/// starves active targets and copies. `--card-budget` does not move the class.
+fn small_card(physical: u64) -> bool {
+    physical != 0 && physical < SMALL_CARD_MEMORY
+}
+
+/// The dedicated memory under which a card uses the tighter 1/32 texture-heap
+/// free reserve ([`small_card`]).
+const SMALL_CARD_MEMORY: u64 = 14 << 30;
+/// The least of [`Figures::reserve`] on a small card.
+const RESERVE_LEAST_SMALL: u64 = 128 << 20;
+
+/// The least margin between the budget and the target.
+const MARGIN_LEAST: u64 = 256 << 20;
+/// The bounds of [`Figures::reserve`].
+const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_MOST: u64 = 1 << 30;
+
+/// How long figures are held when no frame begins (a load).
+const HELD: Duration = Duration::from_millis(50);
+
+/// The last look at the system: the frame and the time of it, what it
+/// gave, and the bytes of the streamed textures' heaps then.
+struct Look {
+    frame: u64,
+    at: Option<Instant>,
+    figures: Option<Figures>,
+    heaps: u64,
+}
+
+/// Whether the host's card is a small one ([`small_card`]), asked once.
+static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+
+/// A per-thread copy of the last look. The revision invalidates it when any
+/// thread refreshes the shared snapshot; the frame and timestamp preserve
+/// the shared cache's existing lifetime rules.
+#[derive(Clone, Copy)]
+struct LocalLook {
+    frame: u64,
+    at: Instant,
+    revision: u64,
+    figures: Option<Figures>,
+    heaps: u64,
+}
+
+impl LocalLook {
+    fn valid(self, frame: u64, revision: u64, now: Instant) -> bool {
+        revision & 1 == 0
+            && self.revision == revision
+            && self.frame == frame
+            && now.saturating_duration_since(self.at) < HELD
+    }
+}
+
+static LOOK_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Closes a snapshot refresh's odd revision even if the refresh unwinds.
+struct RevisionWrite<'a>(&'a AtomicU64);
+
+impl<'a> RevisionWrite<'a> {
+    fn begin(revision: &'a AtomicU64) -> Self {
+        revision.fetch_add(1, AcqRel);
+        Self(revision)
+    }
+}
+
+impl Drop for RevisionWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Release);
+    }
+}
+
+/// Runs a snapshot write with an odd revision, closing it on success or unwind.
+fn write_revision<T>(revision: &AtomicU64, write: impl FnOnce() -> T) -> T {
+    let _revision_write = RevisionWrite::begin(revision);
+    write()
+}
+
+/// Invalidates the shared timestamp if a refresh unwinds before publication.
+struct LookTimestamp<'a> {
+    at: &'a mut Option<Instant>,
+    published: bool,
+}
+
+impl<'a> LookTimestamp<'a> {
+    fn new(at: &'a mut Option<Instant>) -> Self {
+        Self { at, published: false }
+    }
+
+    fn publish(mut self, at: Instant) {
+        *self.at = Some(at);
+        self.published = true;
+    }
+}
+
+impl Drop for LookTimestamp<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            *self.at = None;
+        }
+    }
+}
+
+/// Publishes both figures and heap bytes together; an unwind invalidates the old timestamp.
+fn refresh_look(
+    look: &mut Look,
+    frame: u64,
+    revision: &AtomicU64,
+    refresh: impl FnOnce() -> (Option<Figures>, u64),
+) {
+    write_revision(revision, || {
+        let timestamp = LookTimestamp::new(&mut look.at);
+        let (figures, heaps) = refresh();
+        look.figures = figures;
+        look.heaps = heaps;
+        look.frame = frame;
+        timestamp.publish(Instant::now());
+    });
+}
+
+fn look_is_held(look: &Look, frame: u64) -> bool {
+    look.at.is_some_and(|at| look.frame == frame && at.elapsed() < HELD)
+}
+
+thread_local! {
+    static LOCAL_LOOK: Cell<Option<LocalLook>> = const { Cell::new(None) };
+}
+
+/// The figures of this frame and the streamed textures' heaps' bytes at the
+/// look that gave them; the system is asked at the first call of a frame
+/// (and after [`HELD`] where none begins). `None`: the system reports none,
+/// or no host is made yet (the frame line's telemetry asks too, and must
+/// not make one).
+fn look() -> (Option<Figures>, u64) {
+    // Before the look is kept: a later caller with a host gets its own.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return (None, 0);
+    };
+    let frame = crate::frame::current();
+    let now = Instant::now();
+
+    // Most texture allocations on a worker happen in the same frame. Keep
+    // the common cache hit thread-local so they do not contend on LOOK.
+    if let Ok(Some(local)) = LOCAL_LOOK.try_with(Cell::get) {
+        let revision = LOOK_REVISION.load(Acquire);
+        if local.valid(frame, revision, now) && LOOK_REVISION.load(Acquire) == revision {
+            return (local.figures, local.heaps);
+        }
+    }
+
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if look_is_held(&l, frame) {
+        let snapshot = LocalLook {
+            frame: l.frame,
+            at: l.at.expect("checked above"),
+            revision: LOOK_REVISION.load(Acquire),
+            figures: l.figures,
+            heaps: l.heaps,
+        };
+        LOCAL_LOOK.with(|cache| cache.set(Some(snapshot)));
+        return (l.figures, l.heaps);
+    }
+
+    // The mutex hides the old timestamp while reads run. The guard invalidates
+    // it on unwind; both values are published together after successful reads.
+    // (#1641 on ours: the host already found above, and #3630's small-card flag.)
+    let small = *SMALL.get_or_init(|| small_card(host.adapter_memory()));
+    refresh_look(&mut l, frame, &LOOK_REVISION, || {
+        let asked = ASKED.load(Relaxed);
+        let figures = host.video_memory().map(|[system, used, ..]| Figures {
+            budget: if asked == 0 { system } else { system.min(asked) },
+            system,
+            used,
+            small,
+        });
+        let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        PLACED_SINCE.store(0, Relaxed);
+        (figures, heaps)
+    });
+    add(LOOKS, 1);
+    if l.figures.is_some_and(|f| f.used > f.target()) {
+        add(LOOKS_OVER, 1);
+    }
+    let snapshot = LocalLook {
+        frame: l.frame,
+        at: l.at.expect("just set above"),
+        revision: LOOK_REVISION.load(Acquire),
+        figures: l.figures,
+        heaps: l.heaps,
+    };
+    LOCAL_LOOK.with(|cache| cache.set(Some(snapshot)));
+    (l.figures, l.heaps)
+}
+
+/// The card's memory as the layer goes by it this frame; `None`: the
+/// system reports no figures.
+pub(crate) fn figures() -> Option<Figures> {
+    look().0
+}
+
+/// The texture detail the player asked for (`larp_game` `settings.rs`
+/// `Target::TextureDetail`): how many levels below the title's choice every
+/// streamed texture is asked for, 0 to 2. The title's own band choice is
+/// replaced whole by one that takes this many bands off its answer
+/// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
+/// levels through its own jobs and sets its own views. Textures loaded
+/// whole with their resource have no bands and keep every level.
+static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's band choice is the layer's (`stream_band` placed).
+static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The player's texture detail: `levels` below the title's choice.
+pub fn ask_texture_drop(levels: u32) {
+    let levels = levels.min(MOST_TEXTURE_DROP);
+    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
+        tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
+    }
+}
+
+/// The most levels [`ask_texture_drop`] takes: the bands are four, and the
+/// coarsest stays.
+const MOST_TEXTURE_DROP: u32 = 2;
+
+/// The levels below the title's choice; read at every band the title
+/// chooses.
+pub fn texture_drop() -> u32 {
+    TEXTURE_DROP.load(Relaxed) as u32
+}
+
+/// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
+pub fn texture_drop_placed() {
+    TEXTURE_DROP_PLACED.store(true, Relaxed);
+}
+
+/// The texture detail's line for the menu: empty when it takes effect.
+pub fn texture_drop_status() -> String {
+    if TEXTURE_DROP_PLACED.load(Relaxed) {
+        String::new()
+    } else {
+        larp_core::i18n::text("status.texture_drop_inactive").to_owned()
+    }
+}
+
+/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
+/// what those heaps grew by since the frame's look, stays at or under the
+/// target. With no figures, they may.
+pub(crate) fn may_grow(bytes: u64) -> bool {
+    let (Some(f), at_look) = look() else { return true };
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+    f.used + grown + bytes <= f.target()
+}
+
+/// Whether a copy of title memory of `bytes` may be made in the card's
+/// memory instead of the PC's (`crate::shadow`): with it the use stays
+/// under four fifths of the budget. Copies are made as the world loads,
+/// before its textures and targets are on the card: the fifth is theirs.
+/// With no figures, it may. What was allowed since the frame's look is
+/// counted with the use: a load makes many copies between two looks.
+pub(crate) fn may_place(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    // (#3662: the heaps for copies being made count too, `IN_FLIGHT`.)
+    let used = f.used.saturating_add(IN_FLIGHT.load(Relaxed));
+    reserve_placement(&PLACED_SINCE, used, f.budget / 10 * 8, bytes)
+}
+
+/// What [`reserve`] said.
+pub(crate) enum Reserve {
+    Granted(Reservation),
+    Refused,
+    NoFigures,
+}
+
+/// Room for a heap of `bytes` about to be made for copies of title memory
+/// (`crate::ownedslab`, #3662), held against the budget as [`may_place`]
+/// counts it, but across looks (`IN_FLIGHT`) until the heap is in. Unlike
+/// `may_place`, no figures means no.
+pub(crate) fn reserve(bytes: u64) -> Reserve {
+    reserve_under(bytes, |f| f.budget / 10 * 8)
+}
+
+/// Keep room for demand-paged resources before growing the optional GPU upload
+/// scratch pool. Count unsampled and in-flight placements across worker threads.
+pub(crate) fn reserve_upload_scratch(bytes: u64) -> Reserve {
+    reserve_under(bytes, |f| f.budget.saturating_sub(256 << 20))
+}
+
+fn reserve_under(bytes: u64, limit: impl FnOnce(Figures) -> u64) -> Reserve {
+    let Some(f) = figures() else { return Reserve::NoFigures };
+    let used = f.used.saturating_add(PLACED_SINCE.load(Relaxed));
+    if reserve_placement(&IN_FLIGHT, used, limit(f), bytes) {
+        Reserve::Granted(Reservation { bytes })
+    } else {
+        Reserve::Refused
+    }
+}
+
+/// A heap's bytes held against the budget while it is made: counted across
+/// looks (`IN_FLIGHT`), then charged to the frame's placements when the heap
+/// is in ([`Reservation::commit`]), or given back when dropped (the heap was
+/// not made or not wanted, or the maker unwound).
+#[must_use]
+pub(crate) struct Reservation {
+    bytes: u64,
+}
+
+impl Reservation {
+    /// The heap is in: its bytes count as placed this frame, until the next
+    /// look sees them in the use.
+    pub(crate) fn commit(mut self) {
+        commit_in(&IN_FLIGHT, &PLACED_SINCE, self.bytes);
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            cancel_in(&IN_FLIGHT, self.bytes);
+            crate::ahead::count(crate::ahead::counter::COPY_CANCELLED);
+        }
+    }
+}
+
+/// A reservation's bytes leave `in_flight` for `placed`.
+fn commit_in(in_flight: &AtomicU64, placed: &AtomicU64, bytes: u64) {
+    cancel_in(in_flight, bytes);
+    placed.fetch_add(bytes, Relaxed);
+}
+
+/// A reservation's bytes given back: only its own (never below zero).
+fn cancel_in(in_flight: &AtomicU64, bytes: u64) {
+    let _ = in_flight.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(bytes)));
+}
+
+fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
+    placed.fetch_update(Relaxed, Relaxed, |current| {
+        let next = current.checked_add(bytes)?;
+        (next <= limit.checked_sub(used)?).then_some(next)
+    }).is_ok()
+}
+
+/// Read-only headroom check against the 80% card budget without mutating `PLACED_SINCE`.
+pub(crate) fn has_card_headroom(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    f.used + PLACED_SINCE.load(Relaxed) + IN_FLIGHT.load(Relaxed) + bytes <= f.budget / 10 * 8
+}
+
+/// Whether the host copies of the title's alias pool share memory as the
+/// title's resources share pages (`crate::poolheap`): on a card whose
+/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
+/// so a card with room keeps a host copy of its own for each resource.
+/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+pub(crate) fn share_pool() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    // By the first figures there are, and then for the run: the budget
+    // moves while the title runs, and a pool laid out is not taken apart.
+    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+        Some(&share) => share,
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+    })
+}
+
+/// The budget under which the alias pool's host copies share memory
+/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
+/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
+/// size: a card of 10 GB has about 9.)
+const SHARE_UNDER: u64 = 10 << 30;
+
+/// The bytes [`may_place`] allowed, and reservations committed, since the
+/// last look at the system (the use of the next look has them).
+static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+/// The bytes of [`Reservation`]s whose heaps are being made: kept across a
+/// look, until each is committed or given back (#3662).
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+// What was given up and what went past the target, since the last line.
+const LOOKS: usize = 0;
+const LOOKS_OVER: usize = 1;
+/// Kept textures dropped for the target, and their bytes.
+pub(crate) const KEPT_DROPPED: usize = 2;
+pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
+/// Textures placed in a heap made past the target (no room in the heaps
+/// there were), and textures larger than a heap, given one of their own.
+pub(crate) const PAST_TARGET: usize = 4;
+pub(crate) const OWN_HEAP: usize = 5;
+/// Streamed textures placed; those of them placed on 4 KiB, and the bytes
+/// that took less than the default alignment would have
+/// (`crate::texheap`).
+pub(crate) const PLACED: usize = 6;
+pub(crate) const PLACED_SMALL: usize = 7;
+pub(crate) const PLACED_SMALL_SAVED: usize = 8;
+/// Changes of a named mip texture (`crate::mips` `Store::find`): answered
+/// from a kept texture; not in the store; of those, a name the trim had
+/// dropped before (made again).
+pub(crate) const KEPT_FOUND: usize = 9;
+pub(crate) const NOT_FOUND: usize = 10;
+pub(crate) const MADE_AGAIN: usize = 11;
+/// Looks at which the trim emptied the store short of its goal.
+pub(crate) const TRIM_SHORT: usize = 12;
+/// Looks at which the trim's ask exceeded free space + every kept texture.
+pub(crate) const OUT_OF_REACH: usize = 13;
+const COUNTS: usize = 14;
+
+static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// Counts `n` of `what` (one of the constants above).
+pub(crate) fn add(what: usize, n: u64) {
+    COUNT[what].fetch_add(n, Relaxed);
+}
+
+/// The budget's part of the account's line (`crate::hostmem` `line`), with
+/// `kept` bytes of kept textures and the account `a`; the counts are since
+/// the last call.
+pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+    let mb = |b: u64| b >> 20;
+    let Some(f) = figures() else {
+        return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
+    };
+    let mut by = [0u64; CLASSES.len()];
+    for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
+        by[class(pool) as usize] += bytes;
+    }
+    // The kept textures are the streamed pool's cache; the heaps' free
+    // space is nobody's.
+    let kept = kept.min(by[Class::TitleDemand as usize]);
+    by[Class::TitleDemand as usize] -= kept;
+    by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
+    let named: u64 = by.iter().sum();
+    by[Class::Required as usize] += f.used.saturating_sub(named);
+    let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
+    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+        format!(
+            "; the streamed textures' heaps: {blocks} blocks ({} MB pooled), {} MB in heaps of one texture",
+            mb(pooled),
+            mb(all.saturating_sub(pooled))
+        )
+    }) + &crate::texheap::transient_blocks()
+        .filter(|_| crate::texheap::transient_pools_on())
+        .map_or(String::new(), |[count, bytes]| format!(", {count} of them ({} MB) the streamed mips' own", mb(bytes)));
+    format!(
+        "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
+         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
+         placed {} on 4 KiB, {} MB less than at 64 KiB; changes of named mip textures: {} from a kept texture, {} not \
+         kept ({} of them dropped by the trim before: made again); {} looks the trim emptied the store short of its \
+         ask of {} MB free (or of the floor, below) ({}); {} looks the ask was out of reach of the free space and \
+         every kept texture ({})",
+        mb(f.target()),
+        mb(f.budget),
+        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if f.used > f.target() { "over" } else { "under" },
+        mb(f.used.abs_diff(f.target())),
+        c[LOOKS_OVER],
+        c[LOOKS],
+        c[KEPT_DROPPED],
+        mb(c[KEPT_DROPPED_BYTES]),
+        c[PAST_TARGET],
+        c[OWN_HEAP],
+        c[PLACED],
+        c[PLACED_SMALL],
+        mb(c[PLACED_SMALL_SAVED]),
+        c[KEPT_FOUND],
+        c[NOT_FOUND],
+        c[MADE_AGAIN],
+        c[TRIM_SHORT],
+        mb(f.trim_asked(trim_capped())),
+        if trim_capped() { "capped at the reserve while within budget" } else { "not capped: LARP_TRIM_CAP=0" },
+        c[OUT_OF_REACH],
+        if trim_v2() {
+            format!("the store kept, held at a floor of {} MB free: LARP_TRIM_V2", mb(crate::mips::trim_floor_now(&f)))
+        } else {
+            "the store emptied: LARP_TRIM_V2=0".to_owned()
+        },
+    )
+}
+
+#[cfg(test)]
+mod overbudget_tests {
+    use std::ffi::OsStr;
+
+    use super::{CliffTracker, Figures, is_over_budget, parse_reclaim_switch};
+
+    #[test]
+    fn reclaim_switch_defaults_on_and_honors_disable_words() {
+        assert!(parse_reclaim_switch(None));
+        assert!(parse_reclaim_switch(Some(OsStr::new(""))));
+        assert!(parse_reclaim_switch(Some(OsStr::new("1"))));
+        assert!(parse_reclaim_switch(Some(OsStr::new("on"))));
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n"] {
+            assert!(!parse_reclaim_switch(Some(OsStr::new(off))), "{off:?} should disable");
+        }
+    }
+
+    #[test]
+    fn is_over_budget_requires_positive_budget_and_strict_excess() {
+        assert!(!is_over_budget(Figures { budget: 0, system: 0, used: 100, small: false }));
+        assert!(!is_over_budget(Figures { budget: 1000, system: 1000, used: 1000, small: false }));
+        assert!(is_over_budget(Figures { budget: 1000, system: 1000, used: 1001, small: false }));
+    }
+
+    #[test]
+    fn cliff_tracker_triggers_after_three_slow_overbudget_samples_and_cools_down() {
+        let mut tracker = CliffTracker::new();
+        assert!(!tracker.observe(1_000, true, 110.0, 0.0));
+        assert!(!tracker.observe(2_000, true, 120.0, 0.0));
+        // Recovery resets the streak.
+        assert!(!tracker.observe(3_000, false, 120.0, 0.0));
+        assert!(!tracker.observe(4_000, true, 120.0, 0.0));
+        assert!(!tracker.observe(5_000, true, 50.0, 30.0));
+
+        // 3 consecutive severe (<10 FPS) over-budget samples trigger regardless of gpu_ms.
+        assert!(!tracker.observe(6_000, true, 100.0, 0.0));
+        assert!(!tracker.observe(7_000, true, 115.0, 0.0));
+        assert!(tracker.observe(8_000, true, 125.0, 0.0));
+
+        // Suppressed during 60s cooldown even after 3 more slow samples.
+        assert!(!tracker.observe(9_000, true, 125.0, 40.0));
+        assert!(!tracker.observe(10_000, true, 125.0, 40.0));
+        assert!(!tracker.observe(11_000, true, 125.0, 40.0));
+
+        // Heavy non-paged scene (65 ms frame, low GPU wait) does NOT trigger.
+        assert!(!tracker.observe(66_000, true, 65.0, 4.0));
+        assert!(!tracker.observe(67_000, true, 65.0, 4.0));
+        assert!(!tracker.observe(68_000, true, 65.0, 4.0));
+
+        // WDDM paging cliff (63-80 ms frame with >=15 ms GPU wait) triggers after 3 samples.
+        assert!(!tracker.observe(69_000, true, 63.0, 25.0));
+        assert!(!tracker.observe(70_000, true, 75.0, 32.0));
+        assert!(tracker.observe(71_000, true, 80.0, 38.0));
+    }
+}
+
+#[cfg(test)]
+mod placement_budget_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_racing_request_can_take_the_last_bytes() {
+        let placed = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| {
+                barrier.wait();
+                reserve_placement(&placed, 16, 24, 8)
+            })).collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, 25, 24, 0));
+        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+        assert_eq!(placed.load(Relaxed), 8);
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_small_card_holds_half_the_free_space_a_larger_one_does() {
+        // A 6 GB laptop card's budget: a thirty-second.
+        assert_eq!(reserve_for(5229 * MB, true), 5229 * MB / 32);
+        // Never under 128 MB on a small card, nor 256 MB on another.
+        assert_eq!(reserve_for(2048 * MB, true), 128 * MB);
+        assert_eq!(reserve_for(2048 * MB, false), 256 * MB);
+        assert_eq!(reserve_for(8 << 30, false), 512 * MB);
+        assert_eq!(reserve_for(32 << 30, false), 1 << 30);
+    }
+
+    #[test]
+    fn the_class_is_the_cards_and_does_not_move_with_its_budget() {
+        // Cards under 14 GiB (6-12 GB class) use the tighter 1/32 reserve;
+        // 14+ GiB (16-24 GB) or unknown size keep the 1/16 reserve.
+        for gib in [2u64, 4, 6, 8, 10, 12] {
+            assert!(small_card(gib << 30), "{gib} GiB");
+            assert!(small_card((gib << 30) - 200 * MB), "under {gib} GiB");
+        }
+        for physical in [0, 14 << 30, 16 << 30, 24 << 30] {
+            assert!(!small_card(physical), "{} MB", physical / MB);
+        }
+        // A 16 GB card whose budget dips under 12 GiB (another app takes VRAM)
+        // stays in the 1/16 class with no step at any line.
+        let budgets = [14_000 * MB, 12_000 * MB, 10_000 * MB, 8_000 * MB, 12_000 * MB];
+        let large = small_card(16 << 30);
+        for pair in budgets.windows(2) {
+            let (a, b) = (reserve_for(pair[0], large), reserve_for(pair[1], large));
+            assert!(a.abs_diff(b) <= pair[0].abs_diff(pair[1]) / 16 + 1, "{} -> {} MB", pair[0] / MB, pair[1] / MB);
+        }
+        // A 12 GB card stays at a thirty-second (~328 MB at 10.5 GB budget).
+        let mid = small_card(12 << 30);
+        assert_eq!(reserve_for(10_496 * MB, mid), 10_496 * MB / 32);
+        // A 6 GB card's likewise stays at a thirty-second around 6 GiB.
+        let small = small_card(6 << 30);
+        assert_eq!(reserve_for(6200 * MB, small), 6200 * MB / 32);
+        assert_eq!(reserve_for(5900 * MB, small), 5900 * MB / 32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_look_snapshot_requires_same_frame_revision_and_fresh_timestamp() {
+        let at = Instant::now();
+        let snapshot = LocalLook {
+            frame: 17,
+            at,
+            revision: 8,
+            figures: None,
+            heaps: 4096,
+        };
+
+        assert!(snapshot.valid(17, 8, at + HELD - Duration::from_nanos(1)));
+        assert!(!snapshot.valid(18, 8, at));
+        assert!(!snapshot.valid(17, 10, at));
+        assert!(!snapshot.valid(17, 9, at));
+        assert!(!snapshot.valid(17, 8, at + HELD));
+    }
+
+    #[test]
+    fn revision_write_restores_even_parity_after_unwind_and_allows_refresh() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let revision = AtomicU64::new(0);
+        let at = Instant::now();
+        let old = LocalLook {
+            frame: 17,
+            at,
+            revision: 0,
+            figures: None,
+            heaps: 0,
+        };
+
+        let mut values = (None, 0);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            write_revision(&revision, || {
+                values = (None, 2048);
+                panic!("injected snapshot refresh failure");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            values.1, 2048,
+            "the injected refresh reached its partial-write point"
+        );
+
+        let after_unwind = revision.load(Acquire);
+        assert_eq!(
+            after_unwind & 1,
+            0,
+            "an unwound writer must close its revision"
+        );
+        assert!(
+            !old.valid(17, after_unwind, at),
+            "the pre-panic snapshot must be invalidated"
+        );
+
+        // A subsequent refresh must publish a new, usable local snapshot.
+        let (figures, heaps) = write_revision(&revision, || {
+            values = (None, 4096);
+            values
+        });
+        assert_eq!(values.1, 4096);
+        let refreshed = LocalLook {
+            frame: 18,
+            at: Instant::now(),
+            revision: revision.load(Acquire),
+            figures,
+            heaps,
+        };
+        assert!(refreshed.valid(18, revision.load(Acquire), Instant::now()));
+        LOCAL_LOOK.with(|cache| cache.set(Some(refreshed)));
+        assert!(LOCAL_LOOK.try_with(Cell::get).unwrap().is_some_and(|look| {
+            look.valid(18, revision.load(Acquire), Instant::now()) && look.heaps == 4096
+        }));
+    }
+
+    #[test]
+    fn failed_shared_refresh_invalidates_held_timestamp_and_retries_before_reuse() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let revision = AtomicU64::new(0);
+        let old_figures = Figures {
+            budget: 8192,
+            system: 8192,
+            used: 1024,
+            small: false,
+        };
+        let mut look = Look {
+            frame: 7,
+            at: Some(Instant::now()),
+            figures: Some(old_figures),
+            heaps: 512,
+        };
+        assert!(look_is_held(&look, 7), "the old same-frame snapshot starts reusable");
+
+        let mut computed_figures = false;
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            refresh_look(&mut look, 7, &revision, || {
+                let figures = Some(Figures {
+                    budget: 4096,
+                    system: 4096,
+                    used: 2048,
+                    small: false,
+                });
+                computed_figures = figures.is_some_and(|f| f.used == 2048);
+                panic!("injected heap snapshot failure");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(computed_figures, "the first read completed before the injected panic");
+        assert_eq!(revision.load(Acquire) & 1, 0, "unwind must close the revision");
+        assert!(
+            look.at.is_none(),
+            "a failed refresh must invalidate the old held timestamp"
+        );
+        assert_eq!(
+            look.figures.unwrap().used,
+            1024,
+            "computed figures must not be partially published"
+        );
+        assert_eq!(
+            look.heaps,
+            512,
+            "the old heap count must remain until a complete refresh"
+        );
+        assert!(!look_is_held(&look, 7), "the next lookup must not reuse the old snapshot");
+
+        let mut reads = 0;
+        if !look_is_held(&look, 7) {
+            refresh_look(&mut look, 7, &revision, || {
+                reads += 1;
+                let figures = Some(Figures {
+                    budget: 4096,
+                    system: 4096,
+                    used: 2048,
+                    small: false,
+                });
+                reads += 1;
+                let heaps = 4096;
+                (figures, heaps)
+            });
+        }
+        assert_eq!(reads, 2, "the retry must repeat both fallible reads");
+        assert!(look_is_held(&look, 7));
+        assert_eq!(look.figures.unwrap().used, 2048);
+        assert_eq!(look.heaps, 4096);
+    }
+}
+
+/// #3662's charges on ours' atomics: what is placed and what is in flight
+/// both count, a look clears only the placed, a reservation commits or
+/// cancels its own bytes.
+#[cfg(test)]
+mod reservation_tests {
+    use super::{cancel_in, commit_in, reserve_placement};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn the_last_room_is_granted_once_and_in_flight_outlives_a_look() {
+        // A budget of 1,000 MB, 700 MB in use: four fifths leave 100 MB.
+        let (limit, used) = (1000 * MB / 10 * 8, 700 * MB);
+        let (placed, in_flight) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert!(reserve_placement(&placed, used + in_flight.load(Relaxed), limit, 84 * MB));
+        assert!(reserve_placement(&in_flight, used + placed.load(Relaxed), limit, 16 * MB));
+        assert!(!reserve_placement(&in_flight, used + placed.load(Relaxed), limit, 16 * MB));
+        assert!(!reserve_placement(&placed, used + in_flight.load(Relaxed), limit, 1));
+        // A look: the placed bytes are in the use now, the reservation is not.
+        placed.store(0, Relaxed);
+        assert!(reserve_placement(&placed, used + in_flight.load(Relaxed), limit, 84 * MB));
+        assert!(!reserve_placement(&placed, used + in_flight.load(Relaxed), limit, 1));
+    }
+
+    #[test]
+    fn a_reservation_commits_or_cancels_its_own_bytes() {
+        let (placed, in_flight) = (AtomicU64::new(0), AtomicU64::new(32 * MB));
+        commit_in(&in_flight, &placed, 16 * MB);
+        assert_eq!((placed.load(Relaxed), in_flight.load(Relaxed)), (16 * MB, 16 * MB));
+        cancel_in(&in_flight, 16 * MB);
+        assert_eq!(in_flight.load(Relaxed), 0);
+        cancel_in(&in_flight, 16 * MB);
+        assert_eq!(in_flight.load(Relaxed), 0, "never below zero");
+    }
+}
+
+#[cfg(test)]
+mod trim_cap_tests {
+    use super::{Figures, parse_trim_switch};
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn trim_switches_default_on_and_honor_disable_words() {
+        assert!(parse_trim_switch(None));
+        assert!(parse_trim_switch(Some("")));
+        assert!(parse_trim_switch(Some("1")));
+        assert!(parse_trim_switch(Some("on")));
+        assert!(parse_trim_switch(Some("true")));
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 "] {
+            assert!(!parse_trim_switch(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn trim_asked_caps_at_reserve_within_budget_and_releases_cap_over_budget() {
+        // 12 GB class (small=true, reserve = budget/32 = 329 MB, target = budget - budget/16 = 9896 MB).
+        let budget = 10_556 * MB;
+        let in_budget = Figures { budget, system: budget, used: 10_400 * MB, small: true };
+        assert_eq!(in_budget.trim_asked(true), in_budget.reserve());
+        assert!(in_budget.trim_asked(false) > in_budget.reserve());
+
+        // Over WDDM budget (used > budget): safety valve releases cap so VRAM sheds cache uncapped.
+        let over_budget = Figures { budget, system: budget, used: 11_100 * MB, small: true };
+        let expected_uncapped = over_budget.used + over_budget.reserve() - over_budget.target();
+        assert_eq!(over_budget.trim_asked(true), expected_uncapped);
+        assert_eq!(over_budget.trim_asked(false), expected_uncapped);
+    }
+}
