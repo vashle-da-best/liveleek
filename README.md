@@ -42,80 +42,24 @@ For ordinary use, prefer the included Liveleek launcher and its settings control
 - **Overrides:** `LARP_*` environment variables override defaults; for settings with an equivalent `settings.ini` value, the docs say which takes precedence. Changes marked restart-required need a restart.
 - **Diagnostics:** optional flags are described in the same reference. Enable only the particular diagnostic you need; tracing can affect timing and disk use.
 
-Ran read Codex 2026-12-11 session summaries · Exited with code 1
-Ran list git commits since 1.2.81
-Ran inspect log line formats across 1.2.80-1.2.84 · Exited with code 1
-Created inspect_codex.py
-Ran inspect Codex session files
-Ran list recent Larp dirs and logs
-Ran inspect latest 4 commits on HEAD
-Ran list all Codex sessions with first/last messages
-Ran inspect update-v1.2.85.koala and installed BUILD.txt
-Created analyze_latest_log.py
-Ran analyze latest log liveleek-20261211-224922-830.log
-Created read_latest_codex.py
-Ran extract Codex 22-21 and 00-09 session details
-Analyzed README.md:L1-81
-Analyzed Liveleek-1.2.85.koala-SOURCE-README.md:L1-85
-Ran read full diffs of 4 newest 1.2.85 commits
-Created compare_all_builds.py
-Ran compare 22:49 log against 1.2.81-1.2.84
-Ran inspect perftrace and manifest commits
-Ran check 1.2.85 playtest dir and rollback notes
-Analyzed comparison.json:L1-40
-Ran check installed BUILD.txt and 1.2.85 playtest logs
-Ran compare gameplay FPS, hitches, FG, and lib flush in 224922 log
-Created inspect_2221.py
-Ran inspect 22-21 Codex session messages
-Created inspect_85_logs.py
-Ran inspect both 1.2.85 logs in detail
-Analyzed summarize.py:L1-65
-Ran run Codex summarize.py across all builds
-Ran read Codex findings from 22-21 session
-Ran inspect 1.2.85 playtest and 22-49 user log events
-Ran read Codex 1.2.85 conclusions from transcript
-Ran analyze 1.2.85 playtest traces and 22-49 soak events
-Ran locate Codex commit summary lines in transcript
-Ran read Codex 22-21 session notes in full
-Ran read Codex 00-09 session assistant summaries
-Ran deep-inspect 22-49 user log metrics and warnings · Exited with code 1
-Created analyze_2249.py
-Ran analyze 2249 user soak log
-Ran read Codex main session 01a22c23 tail
-Ran read Codex 1.2.84/1.2.85 analysis messages 605-642
-Analyzed output.txt:L60-136
-Ran verify shutdown commit and warning differences across 1.2.84 and 1.2.85
-Ran profile 5-minute FPS and VRAM buckets in 1.2.85 52-min run
-Ran check commit headroom around both flushes in 1.2.85 log
-Analyzed library.rs:L860-990
-Ran check system commit at shutdown in 224922-830.log
-Ran read full commit numbers at end of 1.2.85 log
-Ran verify exact stall durations in 1.2.85 log
-
-Here is a data-backed pitch for why **Liveleek `1.2.85.koala`** should be tested right now, grounded directly in Codex’s findings from last session and the `1.2.84` vs `1.2.85` logs — followed by a short **copy-pasteable version** you can drop straight into a release post or tester channel.
-
----
-
 ## Why `1.2.85.koala` Should Be Tested (Evidence & Findings)
 
 ### 1. It Solves `1.2.84`'s Biggest Shutdown Failure — and Already Survived a 52-Minute Series X + RT Soak
-* **What Codex found in `1.2.84.koala`:** In [liveleek-20261211-202836-755.log](file:///F:/GTA%206/Whiplash/Larp/update-v1.2.3.panda/Liveleek/logs/liveleek-20261211-202836-755.log), the shutdown pipeline-library save failed with `memory allocation of 4876507040 bytes failed` (`4.54 GiB`). The old writer allocated an entire second `4.54 GiB` `Vec` on top of D3D12’s serialization buffer right when Windows commit was nearly full (`68,835 / 70,584 MB`).
-* **What Codex fixed in `1.2.85.koala` (`0fb51405` + `98f8f263`):** Replaced double-buffering with streaming writes, added a system-commit headroom check (`256 MiB` reserve), and added a memory-mapped **temporary-file serialization fallback** (`WritableBlob`) that keeps the previous cache intact if anything fails.
+* **What was found in `1.2.84.koala`:** In [liveleek-20261211-202836-755.log](file:///F:/GTA%206/Whiplash/Larp/update-v1.2.3.panda/Liveleek/logs/liveleek-20261211-202836-755.log), the shutdown pipeline-library save failed with `memory allocation of 4876507040 bytes failed` (`4.54 GiB`). The old writer allocated an entire second `4.54 GiB` `Vec` on top of D3D12’s serialization buffer right when Windows commit was nearly full (`68,835 / 70,584 MB`).
+* **What was fixed in `1.2.85.koala` (`0fb51405` + `98f8f263`):** Replaced double-buffering with streaming writes, added a system-commit headroom check (`256 MiB` reserve), and added a memory-mapped **temporary-file serialization fallback** (`WritableBlob`) that keeps the previous cache intact if anything fails.
 * **What the logs showed:**
-  * In Codex’s 17-minute isolated pre-fallback run ([series-x-defer-on-held.log](file:///F:/GTA%206/Whiplash/Larp/update-v1.2.85.koala/playtest/logs/series-x-defer-on-held.log)), the new guard caught D3D12 asking for **`4,870,370,550` bytes (`4.54 GiB`)** against **`1,875,283,968` bytes (`1.75 GiB`)** of free Windows commit, prevented the OOM, preserved the prior cache, and exited cleanly.
+  * In a 17-minute isolated pre-fallback run ([series-x-defer-on-held.log](file:///F:/GTA%206/Whiplash/Larp/update-v1.2.85.koala/playtest/logs/series-x-defer-on-held.log)), the new guard caught D3D12 asking for **`4,870,370,550` bytes (`4.54 GiB`)** against **`1,875,283,968` bytes (`1.75 GiB`)** of free Windows commit, prevented the OOM, preserved the prior cache, and exited cleanly.
   * In the subsequent **52-minute live `1.2.85.koala` run** ([liveleek-20261211-224922-830.log](file:///F:/GTA%206/Whiplash/Larp/update-v1.2.3.panda/Liveleek/logs/liveleek-20261211-224922-830.log) — Series X, RT On, `3440x1440`, DLSS Performance, 4× FG), it flushed the **`4.54 GiB`** graphics pipeline cache **twice cleanly** (`4,876,434,146` B post-warmup and `4,876,765,180` B at shutdown) with **0 fatal errors, 0 OOM failures, 0 `DEVICE_REMOVED` hangs, and 0 queue memory-wait misses** (down from **16** warnings in `1.2.84`).
 
-### 2. Broad Testing Is Needed to Exercise 4 Specific Things Codex Left Flagged
-Even with a clean 52-minute soak, Codex’s audit and [ROLLBACK-1.2.85.txt](file:///F:/GTA%206/Whiplash/Larp/update-v1.2.85.koala/dist/ROLLBACK-1.2.85.txt) point to four concrete gaps that only wider hardware/route testing can close:
-
+### 2. Broad Testing Is Needed to Exercise 4 Specific Things we Left Flagged
 1. **Triggering the new file-backed `4.54 GiB` cache writer in real play:**
    In the 52-minute run, Windows commit headroom recovered just enough (`64,890 / 69,552 MB` right before exit, freeing slightly more as the game suspended) for the streaming in-RAM buffer to succeed—meaning the **file-backed fallback path (`98f8f263`) has passed native D3D12 unit tests (`library.rs`), not yet a real `4.54 GiB` low-commit shutdown in gameplay**. Testers on tighter commit budgets (16–32 GB RAM or smaller pagefiles) will validate this path under real pressure.
 2. **Isolating what actually causes the remaining 100–1,140 ms hitches (`5a3f1bd8`):**
-   `1.2.85.koala` introduces opt-in **`LARP_PERF_TRACE=1`**, and it already paid off immediately in Codex’s 17-minute trace run:
+   `1.2.85.koala` introduces opt-in **`LARP_PERF_TRACE=1`**, and it already paid off immediately in a 17-minute trace run:
    * A **`704.5 ms` stall** had **`queue_events=0`**, proving it wasn't a queue sync wait—instead, the log pinpointed **`683 ms` blocked waiting on a non-retained graphics pipeline** alongside **`431` textures waiting up to `691.6 ms` for host copies**.
    * By contrast, the 52-minute run had `LARP_PERF_TRACE=0` by default, so its **`1.14 s` (`1,138.8 ms`) world-entry stall** and late-session **`388–588 ms` over-budget VRAM reclaim + FG recreate spikes** (after minute 41, when VRAM peaked at **`10,835 MB`** and heavy-scene median FPS dropped from **`33–39` base FPS** down to **`15.6–21` FPS**) didn't capture per-event blame. Having testers run `LARP_PERF_TRACE=1` (and `LARP_CARD_TIMES=1`) directly feeds us the data needed for `1.2.86`.
 3. **Validating `LARP_KEEP_WORLD_LOAD` and `LARP_DEFER_LISTS` A/B comparisons:**
-   Codex explicitly noted two untested levers from `1.2.85`: checking whether **`LARP_KEEP_WORLD_LOAD`** eliminates that `1.14 s` post-warmup world-entry hitch, and running the **matched `LARP_DEFER_LISTS=0` vs `1` A/B test** recorded as pending in [comparison.json](file:///F:/GTA%206/Whiplash/Larp/update-v1.2.85.koala/playtest/comparison.json).
+   we explicitly noted two untested levers from `1.2.85`: checking whether **`LARP_KEEP_WORLD_LOAD`** eliminates that `1.14 s` post-warmup world-entry hitch, and running the **matched `LARP_DEFER_LISTS=0` vs `1` A/B test** recorded as pending in [comparison.json](file:///F:/GTA%206/Whiplash/Larp/update-v1.2.85.koala/playtest/comparison.json).
 4. **Locking in the one-time shader cache migration (`0fb51405` + `9bf773dc`):**
    `1.2.84` invalidated `87,349` warm pipeline keys on launch even though all `269` replacement shaders were identical to `1.2.83`. `1.2.85` fixes cache identity by hashing shader-translation inputs instead of the whole `larp.exe` binary (and excludes `LARP_PERF_TRACE` from the warm manifest). Testing `1.2.85` now completes that **one-time migration** on top of existing caches (`321,993` graphics / `15,401` compute stored) while keeping all **269 shader replacements** identical to `1.2.84`, so future test builds avoid unnecessary warmup resets.
 
@@ -129,7 +73,7 @@ Even with a clean 52-minute soak, Codex’s audit and [ROLLBACK-1.2.85.txt](file
 **`1.2.85.koala` fixes both and gives us real hitch telemetry:**
  - **Crash-free `4.54 GiB` cache saves:** Replaced double-allocation with a streaming writer + commit headroom guard + mapped temporary-file fallback (`98f8f263`). Already tested across a **52-minute Series X + RT On + 3440×1440 + DLSS Performance + 4× FG** session with **0 crashes, 0 OOM failures, 0 queue sync warnings**, and clean `4.54 GiB` cache flushes post-warmup and on exit.
  - **No more wasted warmups going forward:** Pipeline cache keys now track actual translation inputs instead of the whole binary, and toggling `LARP_PERF_TRACE` won't wipe warm keys. *(Does one final cache-key migration on first launch; all 269 shader replacements are unchanged from `1.2.84`.)*
-**Built-in hitch X-ray (`LARP_PERF_TRACE=1`):** Already proved Codex's worst **`704.5 ms` spike** in testing wasn't a queue wait at all—it was **`683 ms` spent waiting on a non-retained graphics pipeline** plus texture copy waits (`691.6 ms` max).
+**Built-in hitch X-ray (`LARP_PERF_TRACE=1`):** Already proved our worst **`704.5 ms` spike** in testing wasn't a queue wait at all—it was **`683 ms` spent waiting on a non-retained graphics pipeline** plus texture copy waits (`691.6 ms` max).
 
 **What we specifically need tested in this build:**
 1. **Low-commit / 16–32 GB RAM shutdowns** — confirm the new file-backed `4.54 GiB` cache fallback triggers cleanly on exit without losing your cache.
