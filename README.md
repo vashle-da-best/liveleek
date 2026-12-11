@@ -2,6 +2,10 @@
 
 **Release:** [Download Liveleek 1.2.85.koala](https://github.com/vashle-da-best/liveleek/releases/tag/release)
 
+<p align="center">
+  <img src="Liveleek-logo.png" alt="Liveleek" width="672">
+</p>
+
 Liveleek is a community-maintained Windows build of the `larp` Xbox Series compatibility layer. This archive contains source code and project documentation only. It does not contain the game, game files, a compiled launcher, SDK runtime binaries, or a ready-to-run game package.
 
 ## What this fork is based on
@@ -38,10 +42,6 @@ For ordinary use, prefer the included Liveleek launcher and its settings control
 - **Overrides:** `LARP_*` environment variables override defaults; for settings with an equivalent `settings.ini` value, the docs say which takes precedence. Changes marked restart-required need a restart.
 - **Diagnostics:** optional flags are described in the same reference. Enable only the particular diagnostic you need; tracing can affect timing and disk use.
 
-<p align="center">
-  <img src="Liveleek-logo.png" alt="Liveleek" width="672">
-</p>
-
 ## Build from source on Windows
 
 This checkout pins Rust `1.98.1` in `rust-toolchain.toml`. Use Windows 10/11 x64, Visual Studio 2022 C++ Build Tools, the Windows SDK, and `dxc.exe` as described in the upstream README's build section and [`CONTRIBUTING.md`](CONTRIBUTING.md). Some runtime SDK files and upscaler components are distributed separately and are not included in this source archive. Do not add proprietary SDK DLLs, game files, caches, or compiled output to the source repository.
@@ -55,28 +55,6 @@ cargo build --release -p larp
 ```
 
 The executable is emitted under `target\\release\\larp.exe`; shader replacements and runtime files must be available as documented in the upstream README's **Building from Source** section and the setup guide. A successful compile is not the same as an in-game compatibility test. Record the exact GPU, driver, operating system, profile, settings, and whether the game was actually tested when publishing a build.
-
-## Put the source on GitHub
-
-The source ZIP is a snapshot and does **not** contain `.git` history. To preserve ancestry and make future updates easier, use the original checkout rather than uploading the ZIP as a new repository:
-
-1. Sign in to GitHub and [create a fork](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/fork-a-repo) of [`larpcity/larp`](https://github.com/larpcity/larp) under your account.
-2. In your existing checkout, add your fork as a remote (replace `<your-user>`):
-
-   ```powershell
-   git remote add liveleek https://github.com/<your-user>/larp.git
-   git push -u liveleek koala-85
-   ```
-
-3. Open your GitHub fork and confirm the `koala-85` branch and commit `98f8f263` are present. Keep your work on that branch; pushing it does not change LarpCity's repository. If you want a separate repository named `Liveleek`, create an empty repository and follow GitHub's instructions for pushing an existing repository, preserving the existing `.git` directory and commit history.
-4. Add a release only after deciding which files are allowed to be redistributed. Publish source and checksums separately from any runtime package, include the applicable GPL license and notices, and do not upload game files or proprietary runtime components. GitHub's instructions for [pushing an existing local repository](https://docs.github.com/en/migrations/importing-source-code/using-the-command-line-to-import-source-code/adding-locally-hosted-code-to-github) cover the separate-repository route.
-
-To build a source archive from a checkout later:
-
-```powershell
-git archive --format=zip --output Liveleek-source.zip koala-85
-Get-FileHash .\Liveleek-source.zip -Algorithm SHA256
-```
 
 ## Attribution and legal notes
 
