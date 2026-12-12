@@ -8,6 +8,8 @@
 
 [Download Liveleek](https://github.com/vashle-da-best/liveleek/releases/latest) · [Runtime settings](docs/environment-variables.md) · [Upstream setup guide](docs/setup-and-quickstart.md)
 
+The current release uses the built-in NVIDIA NGX frame-generation path by default. The optional Streamline runtime and its DLL placement are documented in [docs/streamline-runtime.md](docs/streamline-runtime.md).
+
 ## Why use Liveleek?
 
 - **Choose how you play.** Switch between Series S and Series X, choose your display and output resolution, toggle ray tracing, and set the frame cap. Configure DLSS or FSR and supported frame generation modes from the launcher.

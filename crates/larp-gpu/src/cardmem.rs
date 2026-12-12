@@ -661,7 +661,43 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let pending = if early_reclaim_enabled() { pending_copy_bytes() } else { 0 };
+    f.used.saturating_add(grown).saturating_add(pending).saturating_add(bytes) <= f.target()
+}
+
+pub(crate) fn early_reclaim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_EARLY_MEMORY_RECLAIM"))
+}
+
+fn pending_copy_bytes() -> u64 {
+    IN_FLIGHT.load(Relaxed).saturating_add(PLACED_SINCE.load(Relaxed))
+}
+
+fn reclaim_pressure(active: bool, projected: u64, target: u64, reserve: u64) -> bool {
+    if active { projected > target.saturating_sub(reserve) } else { projected >= target }
+}
+
+/// Early pressure drains only idle backing. Keep it active until there is
+/// room below the target again, so one small release cannot reset it.
+pub(crate) fn early_reclaim_pressure(f: Figures) -> bool {
+    use std::sync::atomic::AtomicBool;
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    if !early_reclaim_enabled() {
+        return false;
+    }
+    let projected = f.used.saturating_add(pending_copy_bytes());
+    let active = reclaim_pressure(ACTIVE.load(Relaxed), projected, f.target(), f.reserve());
+    ACTIVE.store(active, Relaxed);
+    active
+}
+
+#[test]
+fn early_reclaim_has_distinct_entry_and_exit_watermarks() {
+    assert!(!reclaim_pressure(false, 999, 1000, 100));
+    assert!(reclaim_pressure(false, 1000, 1000, 100));
+    assert!(reclaim_pressure(true, 999, 1000, 100));
+    assert!(!reclaim_pressure(true, 900, 1000, 100));
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's

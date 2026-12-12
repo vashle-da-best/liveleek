@@ -1228,7 +1228,11 @@ pub fn landed(into: Destination, ok: bool) {
             // (outside `MIPS` and `Host::submit`) so `Host::mips_send` never
             // stalls the submit thread on D3D12MA / CreateHeap for streamed
             // mip upgrades.
-            if hosted.made().is_none() {
+            if crate::host::planned_mip_recording_enabled() {
+                // Let host allocation overlap this read's detile work. The bounded worker
+                // can leave the request for the drain, which keeps the original fallback.
+                made_ahead(&hosted);
+            } else if hosted.made().is_none() {
                 let _ = hosted.texture(crate::texevents::Maker::Thread);
             }
             let image = shifted_image(image);
@@ -1669,7 +1673,7 @@ fn detile(
         }
     }
     if cpu_parts.is_empty() {
-        if !d.gpu.is_empty() {
+        if !d.gpu.is_empty() && !crate::host::planned_mip_recording_enabled() {
             let _ = hosted.texture(crate::texevents::Maker::Thread);
         }
         return d;
@@ -1739,7 +1743,9 @@ fn detile(
         // Pre-create the host D3D12 placed texture on this background
         // streaming/detile thread (unlocked) so `Host::mips_send` on the GPU
         // submit thread never stalls on `CreatePlacedResource` / `CreateHeap`.
-        let _ = hosted.texture(crate::texevents::Maker::Thread);
+        if !gpu || !crate::host::planned_mip_recording_enabled() {
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
+        }
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }

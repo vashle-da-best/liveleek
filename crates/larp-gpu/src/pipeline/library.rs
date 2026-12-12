@@ -952,7 +952,9 @@ impl Domain {
         }
 
         let result = self.write_atomic(dir, |file| {
+            let gate_wait = Instant::now();
             let _gate = self.serialize_gate.write().unwrap_or_else(|e| e.into_inner());
+            let gate_held = Instant::now();
             // SAFETY: exclusive serialize_gate prevents concurrent StorePipeline.
             let size = unsafe { live.lib.GetSerializedSize() };
             let headroom = headroom();
@@ -965,11 +967,13 @@ impl Domain {
                     Serialization::File(WritableBlob::new(file.get_ref(), size)?)
                 }
             };
+            let serialize_started = Instant::now();
             if size > 0 {
                 // SAFETY: the writable buffer has exactly GetSerializedSize bytes
                 // and the exclusive gate still protects the live library.
                 unsafe { live.lib.Serialize(backing.bytes_mut()) }.map_err(io::Error::other)?;
             }
+            let serialize_ms = serialize_started.elapsed().as_millis() as u64;
             let stored: Vec<[u8; 16]> = self.stored_names.read()
                 .unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
             let warm: Vec<[u8; 16]> = self.warm_keys.read()
@@ -977,6 +981,12 @@ impl Domain {
             let stamp = self.effective_warm_stamp(None);
             self.dirty.store(false, Ordering::Release);
             drop(_gate);
+            tracing::info!(
+                domain = self.kind_name, bytes = size, serialize_ms,
+                gate_wait_ms = gate_held.duration_since(gate_wait).as_millis() as u64,
+                gate_held_ms = gate_held.elapsed().as_millis() as u64,
+                "pipeline library: serialization timings"
+            );
             let index = library_index(backing.bytes_mut(), &stored, &warm, stamp);
             match backing {
                 Serialization::File(mapped) => {
@@ -1177,7 +1187,22 @@ pub(crate) fn flush_soon() {
                     use windows::Win32::System::Threading::*;
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
+                let defer = larp_core::switch::on("LARP_DEFER_PIPELINE_FLUSH");
+                let mut last_deferred = None;
                 while rx.recv().is_ok() {
+                    if defer {
+                        let now = Instant::now();
+                        if last_deferred.is_some_and(|last| now.duration_since(last) < Duration::from_secs(30)) {
+                            continue;
+                        }
+                        let headroom = crate::host::available_commit_headroom();
+                        if headroom.is_some_and(|bytes| bytes < (2 << 30)) {
+                            last_deferred = Some(now);
+                            tracing::info!(?headroom, "pipeline library: background flush deferred for system commit");
+                            continue;
+                        }
+                        last_deferred = None;
+                    }
                     flush();
                 }
             });

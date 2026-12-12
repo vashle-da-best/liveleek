@@ -66,6 +66,7 @@ unsafe extern "C" {
         block: u64,
         compact: i32,
         residency_priority: i32,
+        cache_allocation_info: i32,
         heaps: *mut *mut c_void,
     ) -> HRESULT;
     fn larp_d3d12ma_texture(
@@ -277,6 +278,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                         block,
                         compact,
                         residency_priority,
+                        larp_core::switch::on("LARP_TEXTURE_ALLOC_INFO_CACHE").into(),
                         &mut allocator,
                     )
                     .ok()?;
@@ -534,6 +536,10 @@ mod tests {
 
         /// With the heaps' counts (`compact`, the packer's) or without.
         fn with(block: u64, compact: bool) -> Self {
+            Self::with_cache(block, compact, false)
+        }
+
+        fn with_cache(block: u64, compact: bool, cache: bool) -> Self {
             // SAFETY: plain DXGI/D3D12 calls with valid out pointers; the
             // allocator holds the device and adapter it is given.
             unsafe {
@@ -543,7 +549,7 @@ mod tests {
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a WARP device");
                 let device = device.expect("a WARP device");
                 let mut heaps = std::ptr::null_mut();
-                larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), block, compact.into(), 0, &mut heaps)
+                larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), block, compact.into(), 0, cache.into(), &mut heaps)
                     .ok()
                     .expect("the allocator and its pools");
                 Self { device, heaps, kept: Vec::new() }
@@ -647,6 +653,22 @@ mod tests {
             SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: if target { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE },
+        }
+    }
+
+    #[test]
+    fn allocation_info_cache_preserves_texture_placement_on_warp() {
+        let mut baseline = Shim::new(BLOCK_LOW_VRAM);
+        let mut cached = Shim::with_cache(BLOCK_LOW_VRAM, false, true);
+        let small = texture(32, 32, 1, false);
+        let mut array = small;
+        array.DepthOrArraySize = 32;
+        let target = texture(32, 32, 1, true);
+        let large = texture(1024, 1152, 1, false);
+        for _ in 0..3 {
+            for desc in [small, array, target, large] {
+                assert_eq!(cached.place(&desc, true).unwrap(), baseline.place(&desc, true).unwrap());
+            }
         }
     }
 

@@ -35,10 +35,12 @@
 #include <vector>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <unordered_map>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
@@ -206,6 +208,29 @@ struct Holder final : IUnknown {
     }
 };
 
+// Each cache belongs to one allocator/device. Key the exact queried descriptor,
+// including the alignment override, without depending on structure padding.
+using AllocationKey = std::array<UINT64, 6>;
+static AllocationKey allocation_key(const D3D12_RESOURCE_DESC& d) noexcept {
+    return {d.Alignment, d.Width, d.Height | (UINT64(d.DepthOrArraySize) << 32) | (UINT64(d.MipLevels) << 48),
+        UINT64(d.Dimension) | (UINT64(d.Layout) << 32),
+        UINT64(d.Format) | (UINT64(d.Flags) << 32),
+        d.SampleDesc.Count | (UINT64(d.SampleDesc.Quality) << 32)};
+}
+
+struct AllocationInfoCache {
+    struct Entry {
+        AllocationKey key{};
+        D3D12_RESOURCE_ALLOCATION_INFO info{};
+        bool valid = false;
+    };
+    struct Shard {
+        std::shared_mutex lock;
+        std::array<Entry, 256> entries;
+    };
+    std::array<Shard, 16> shards;
+};
+
 struct Heaps {
     D3D12MA::Allocator* allocator;
     D3D12MA::Pool* pools[POOLS];
@@ -217,6 +242,7 @@ struct Heaps {
     // (`ALLOCATION_FLAG_STRATEGY_MIN_MEMORY`: this tree's placement since before #4113).
     bool compact;
     bool residency_priority;
+    AllocationInfoCache* allocation_cache;
 };
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
@@ -232,7 +258,7 @@ static D3D12_HEAP_FLAGS holds(int target) {
 // committed heaps receive `D3D12_RESIDENCY_PRIORITY_HIGH`, while non-RT/DS pools stay at
 // WDDM's default `NORMAL` so streamed textures yield before active targets under VRAM pressure.
 extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, int compact,
-                                          int residency_priority, Heaps** heaps) noexcept {
+                                          int residency_priority, int cache_allocation_info, Heaps** heaps) noexcept {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -274,6 +300,11 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         made.allocator->Release();
         return E_OUTOFMEMORY;
     }
+    if (cache_allocation_info) try {
+        (*heaps)->allocation_cache = new (std::nothrow) AllocationInfoCache;
+    } catch (...) {
+        // An optional cache must not prevent the allocator from starting.
+    }
     // With the packer: room for the counts of a run's heaps up front, so that a count seldom
     // allocates (`count` handles it failing all the same). Without it nothing is ever counted.
     if (made.compact) try {
@@ -285,7 +316,7 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 }
 
 // DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
-static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+static D3D12_RESOURCE_ALLOCATION_INFO ask_allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
 #if defined(_MSC_VER) || !defined(_WIN32)
     return device->GetResourceAllocationInfo(0, 1, desc);
 #else
@@ -294,19 +325,46 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, cons
 #endif
 }
 
+static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(Heaps* heaps, ID3D12Device* device,
+    const D3D12_RESOURCE_DESC* desc) noexcept {
+    auto* cache = heaps->allocation_cache;
+    if (!cache) return ask_allocation_info(device, desc);
+    const AllocationKey key = allocation_key(*desc);
+    UINT64 hash = 14695981039346656037ULL;
+    for (UINT64 word : key) hash = (hash ^ word) * 1099511628211ULL;
+    hash ^= hash >> 32;
+    hash ^= hash >> 16;
+    auto& shard = cache->shards[hash & 15];
+    auto& slot = shard.entries[(hash >> 4) & 255];
+    try {
+        std::shared_lock<std::shared_mutex> read(shard.lock);
+        if (slot.valid && slot.key == key) return slot.info;
+    } catch (...) {
+        return ask_allocation_info(device, desc);
+    }
+    const auto info = ask_allocation_info(device, desc);
+    if (info.SizeInBytes != UINT64_MAX && info.SizeInBytes != 0) try {
+        std::unique_lock<std::shared_mutex> write(shard.lock);
+        slot = {key, info, true};
+    } catch (...) {
+        // The driver answer remains usable even if the cache cannot be updated.
+    }
+    return info;
+}
+
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
 // must. Not for a target (the host allows those only the default) nor a texture of several samples.
 // A host that cannot place on 4 KiB answers with the default alignment, with a size made larger so
 // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
 // size: each leaves `desc` as it was.
-static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
+static bool on_4k(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
     if (desc->Alignment != 0 || desc->SampleDesc.Count != 1 ||
         desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(device, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(heaps, device, desc);
     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
         on.SizeInBytes < whole->SizeInBytes) {
         *whole = on;
@@ -487,13 +545,13 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     // A move stays in the pool of the heap it leaves: a texture that went to another pool when
     // the 4 KiB pool had no room is moved there, not back to the 4 KiB pool.
     const bool small_pool_ok = grow != 2 || pool_of(away) == POOL_SMALL;
-    if (smallCandidate && small_pool_ok && on_4k(device, &desc, &info)) {
+    if (smallCandidate && small_pool_ok && on_4k(heaps, device, &desc, &info)) {
         *bytes = info.SizeInBytes;
         // (Not named `small`: the Windows headers define that as `char`.)
         const HRESULT on_4k_hr =
@@ -617,6 +675,7 @@ extern "C" void larp_d3d12ma_destroy(Heaps* heaps) noexcept {
     for (D3D12MA::Pool* pool : heaps->pools)
         if (pool) pool->Release();
     if (heaps->allocator) heaps->allocator->Release();
+    delete heaps->allocation_cache;
     delete heaps;
 }
 

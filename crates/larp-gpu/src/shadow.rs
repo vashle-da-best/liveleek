@@ -112,6 +112,7 @@ pub(crate) struct Shadow {
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
     owned: bool,
+    owned_standalone: bool,
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
@@ -1741,6 +1742,9 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// their buffers' bytes in the card's memory, and how many are windows
 /// outside buffers.
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static OWNED_STANDALONE_BYTES: AtomicU64 = AtomicU64::new(0);
+static OWNED_SLAB_BYTES: AtomicU64 = AtomicU64::new(0);
+static OWNED_FALLBACKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// For the reservations' lines: [`OWNED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1815,8 +1819,14 @@ impl Drop for Shadow {
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
+            let bytes = self.len.next_multiple_of(1 << 16);
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(bytes, Ordering::Relaxed);
+            if self.owned_standalone {
+                OWNED_STANDALONE_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            } else if self.slab.is_some() {
+                OWNED_SLAB_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            }
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
@@ -2077,6 +2087,14 @@ pub(crate) fn memory_line() {
         started.saturating_sub(finished),
         waiting,
         crate::host::commit_fields(crate::host::private_bytes(), crate::host::system_commit()),
+    );
+    tracing::info!(
+        standalone_mib = OWNED_STANDALONE_BYTES.load(Ordering::Relaxed) >> 20,
+        slab_payload_mib = OWNED_SLAB_BYTES.load(Ordering::Relaxed) >> 20,
+        total_too_large = OWNED_FALLBACKS[0].load(Ordering::Relaxed),
+        total_no_slab = OWNED_FALLBACKS[1].load(Ordering::Relaxed),
+        total_placement_failed = OWNED_FALLBACKS[2].load(Ordering::Relaxed),
+        "live GPU-owned shadow backing (includes shadows awaiting release)"
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -2455,6 +2473,7 @@ impl Shadow {
             window: false,
             mapped: false,
             owned: false,
+            owned_standalone: false,
             taken: false,
             pieces: false,
             fed: false,
@@ -2515,14 +2534,17 @@ impl Shadow {
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
+        let mut slab_allocated = false;
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned)?;
+            slab_allocated = true;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
             slab = Some(placed);
             Some(buffer)
         });
+        let standalone = pooled.is_none();
         let buffer = match pooled {
             Some(buffer) => {
                 if slab.is_some() {
@@ -2533,6 +2555,8 @@ impl Shadow {
             None => {
                 let buffer = host()?.owned_title_buffer(size, None)?;
                 crate::ahead::count(crate::ahead::counter::OWNED_COMMITTED);
+                let reason = if size > crate::ownedslab::LARGEST { 0 } else if slab_allocated { 2 } else { 1 };
+                OWNED_FALLBACKS[reason].fetch_add(1, Ordering::Relaxed);
                 buffer
             }
         };
@@ -2543,6 +2567,12 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.owned_standalone = standalone;
+        if standalone {
+            OWNED_STANDALONE_BYTES.fetch_add(size, Ordering::Relaxed);
+        } else if slab.is_some() {
+            OWNED_SLAB_BYTES.fetch_add(size, Ordering::Relaxed);
+        }
         shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);

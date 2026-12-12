@@ -80,9 +80,35 @@ pub(crate) fn enabled() -> bool {
 
 /// A scratch buffer is reused only after every command holding it finishes.
 const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
+const SCRATCH_LIMIT: u64 = 16 * 1024 * 1024;
+static SCRATCH_LIVE: AtomicU64 = AtomicU64::new(0);
+
+struct ScratchCharge {
+    live: &'static AtomicU64,
+    bytes: u64,
+}
+
+impl ScratchCharge {
+    fn reserve(live: &'static AtomicU64, bytes: u64) -> Option<Self> {
+        // The scratch UAV is a committed buffer with default 64 KiB alignment.
+        let bytes = bytes.max(1).checked_next_multiple_of(64 * 1024)?;
+        live.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&total| total <= SCRATCH_LIMIT)
+        }).ok()?;
+        Some(Self { live, bytes })
+    }
+}
+
+impl Drop for ScratchCharge {
+    fn drop(&mut self) {
+        self.live.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
+    _charge: Option<ScratchCharge>,
 }
 static SCRATCH: Mutex<Vec<Arc<Scratch<ID3D12Resource>>>> = Mutex::new(Vec::new());
 
@@ -90,17 +116,33 @@ fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Option<Arc<Scratch<ID3D12Resource>>>)> {
-    output_buffer_in(&SCRATCH, bytes, make)
+    static LIMITED: OnceLock<bool> = OnceLock::new();
+    let limit = *LIMITED.get_or_init(|| larp_core::switch::on("LARP_GPU_DETILE_SCRATCH_CAP"));
+    output_buffer_in(&SCRATCH, bytes, limit.then_some(&SCRATCH_LIVE), make)
 }
 
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<Vec<Arc<Scratch<T>>>>,
     bytes: u64,
+    budget: Option<&'static AtomicU64>,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Option<Arc<Scratch<T>>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
     if len > SCRATCH_BYTES {
-        return Some((make(bytes)?, 0, None));
+        let Some(live) = budget else { return Some((make(bytes)?, 0, None)); };
+        let charge = ScratchCharge::reserve(live, bytes).or_else(|| {
+            // Idle arenas cannot be reused for a standalone output.
+            if bytes > SCRATCH_LIMIT { return None; }
+            trim_idle_in(scratch);
+            ScratchCharge::reserve(live, bytes)
+        })?;
+        let buffer = make(bytes)?;
+        let hold = Arc::new(Scratch {
+            buffer: buffer.clone(),
+            used: AtomicU64::new(len),
+            _charge: Some(charge),
+        });
+        return Some((buffer, 0, Some(hold)));
     }
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
     // Pack in-flight work into the free part of an existing arena.
@@ -122,9 +164,14 @@ fn output_buffer_in<T: Clone>(
         pool.retain(|a| Arc::strong_count(a) > 1 || Arc::ptr_eq(a, &chosen));
         return Some(result);
     }
+    let charge = match budget {
+        Some(live) => Some(ScratchCharge::reserve(live, SCRATCH_BYTES)?),
+        None => None,
+    };
     let arena = Arc::new(Scratch {
         buffer: make(SCRATCH_BYTES)?,
         used: AtomicU64::new(len),
+        _charge: charge,
     });
     let result = (arena.buffer.clone(), 0, Some(arena.clone()));
     pool.push(arena);
@@ -437,7 +484,7 @@ mod tests {
     fn scratch_pool_prunes_completed_arenas_and_trim_idle_frees_unused() {
         let pool = Mutex::new(Vec::new());
         let make = |size| Some(Arc::new(vec![0u8; size as usize]));
-        let reserve = |size| output_buffer_in(&pool, size, make).unwrap();
+        let reserve = |size| output_buffer_in(&pool, size, None, make).unwrap();
         let mut holds = Vec::new();
         for _ in 0..3 {
             holds.push(reserve(SCRATCH_BYTES).2.unwrap());
@@ -465,6 +512,26 @@ mod tests {
         drop(holds);
         assert_eq!(trim_idle_in(&pool), SCRATCH_BYTES);
         assert!(pool.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scratch_cap_covers_standalone_buffers_and_releases_failed_reservations() {
+        static LIVE: AtomicU64 = AtomicU64::new(0);
+        let pool = Mutex::new(Vec::new());
+        let request = |bytes| output_buffer_in(&pool, bytes, Some(&LIVE), Some);
+        let arena = request(SCRATCH_BYTES).unwrap();
+        assert!(request(SCRATCH_BYTES + 1).is_none());
+        let second = request(SCRATCH_BYTES).unwrap();
+        assert!(request(512).is_none());
+        drop((arena, second));
+        let standalone = request(SCRATCH_BYTES + 1).unwrap();
+        assert!(pool.lock().unwrap().is_empty());
+        assert_eq!(LIVE.load(Ordering::Relaxed), SCRATCH_BYTES + 65536);
+        assert!(request(512).is_none());
+        drop(standalone);
+        assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+        assert!(output_buffer_in::<u64>(&pool, SCRATCH_BYTES, Some(&LIVE), |_| None).is_none());
+        assert_eq!(LIVE.load(Ordering::Relaxed), 0);
     }
 
     fn layout(

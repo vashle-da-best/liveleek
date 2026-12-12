@@ -48,7 +48,7 @@ use windows::Win32::Graphics::Direct3D12::{
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
 /// The largest copy placed: one heap holds 16 of them at least.
-const LARGEST: u64 = 1 << 20;
+pub(crate) const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.

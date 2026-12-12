@@ -693,6 +693,50 @@ fn parallel_mip_recording_enabled() -> bool {
     *ENABLED.get_or_init(|| larp_core::switch::on("LARP_PARALLEL_MIP_RECORD"))
 }
 
+pub(crate) fn planned_mip_recording_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| larp_core::switch::on("LARP_PLANNED_MIP_RECORD"))
+}
+
+/// Partition by copy count while keeping every destination on one list.
+/// Fall back to fewer lists if any contiguous group would be too small.
+fn mip_record_ranges(weights: &[usize]) -> Option<Vec<std::ops::Range<usize>>> {
+    const MIN_COPIES: usize = 96;
+    let total: usize = weights.iter().sum();
+    if !(MIN_COPIES * 2..=4096).contains(&total) {
+        return None;
+    }
+    for lists in (2..=4.min(total / (MIN_COPIES * 2)).max(2)).rev() {
+        let mut ranges = Vec::with_capacity(lists);
+        let (mut start, mut prefix, mut at_start) = (0, 0, 0);
+        for (index, &weight) in weights.iter().enumerate() {
+            prefix += weight;
+            let boundary = total * (ranges.len() + 1) / lists;
+            if ranges.len() + 1 < lists && prefix >= boundary
+                && prefix - at_start >= MIN_COPIES && total - prefix >= MIN_COPIES
+            {
+                let end = index + 1;
+                ranges.push(start..end);
+                start = end;
+                at_start = prefix;
+            }
+        }
+        if ranges.len() + 1 == lists && total - at_start >= MIN_COPIES {
+            ranges.push(start..weights.len());
+            return Some(ranges);
+        }
+    }
+    None
+}
+
+#[test]
+fn mip_record_ranges_keep_destinations_whole_and_reject_tiny_batches() {
+    assert_eq!(mip_record_ranges(&[160, 40, 96, 104]), Some(vec![0..2, 2..4]));
+    assert_eq!(mip_record_ranges(&[200, 200, 200, 200]), Some(vec![0..1, 1..2, 2..3, 3..4]));
+    assert_eq!(mip_record_ranges(&[100, 90]), None);
+    assert_eq!(mip_record_ranges(&[1000, 1, 1]), None);
+}
+
 /// The graphics queue's lists of the layer's sends ([`Host::small_list`]:
 /// readback objects' bytes up to their copies, [`Host::small_send`]; the
 /// texture events' uploads; title lists' waits
@@ -1784,7 +1828,9 @@ fn reclaim_over_budget(now: u64, force: bool) {
     let Some(f) = crate::cardmem::figures() else {
         return;
     };
-    if !crate::cardmem::is_over_budget(f) {
+    let over_budget = crate::cardmem::is_over_budget(f);
+    let early_pressure = crate::cardmem::early_reclaim_pressure(f);
+    if !over_budget && (force || !early_pressure) {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1801,16 +1847,17 @@ fn reclaim_over_budget(now: u64, force: bool) {
         trim_host_list_spares(now);
         crate::allocators::trim_idle(now);
     }
-    let mips = crate::mips::drain_kept_now();
-    let scratch = trim_spare_chunks() + crate::rt::drain_build_scratch();
+    let mips = if over_budget { crate::mips::drain_kept_now() } else { 0 };
+    let scratch = if over_budget { trim_spare_chunks() + crate::rt::drain_build_scratch() } else { 0 };
     let (heaps_n, heaps_b) = crate::heaps::trim_empty();
     let slabs_b = crate::ownedslab::trim_idle();
-    let detile_b = crate::detile_gpu::trim_idle();
-    let snap = crate::shadow::trim_snapshot_pool() as u64;
+    let detile_b = if over_budget { crate::detile_gpu::trim_idle() } else { 0 };
+    let snap = if over_budget { crate::shadow::trim_snapshot_pool() as u64 } else { 0 };
     let total = mips + heaps_b + slabs_b + detile_b + scratch + snap;
     if total > 0 {
         tracing::info!(
-            "card memory: over-budget reclaim freed {} MB (kept mips {} MB, empty heaps {} / {} MB, copy slabs {} MB, gpu-detile scratch {} MB, scratch {} MB, snapshots {} MB); used {} / budget {} MB",
+            "card memory: {} reclaim freed {} MB (kept mips {} MB, empty heaps {} / {} MB, copy slabs {} MB, gpu-detile scratch {} MB, scratch {} MB, snapshots {} MB); used {} / budget {} MB",
+            if over_budget { "over-budget" } else { "early" },
             total >> 20,
             mips >> 20,
             heaps_n,
@@ -10679,46 +10726,62 @@ impl Host {
             // recorder never needs to infer the state of a previously sent
             // resource, and repeated writes to one texture stay on one list.
             // Mixed copies, aliases, and GPU detiling use the original list.
+            let planned = planned_mip_recording_enabled();
             let use_parallel = !need_sync && !has_texture_copies && gpu_holds.is_empty()
                 && seen.len() >= 2 && seen.len() <= 512
                 && seen.iter().all(|s| s.state == D3D12_RESOURCE_STATE_COPY_DEST)
-                && parallel_mip_recording_enabled();
+                && (planned || parallel_mip_recording_enabled());
             let parallel = use_parallel && (|| {
                 let distinct: std::collections::HashSet<_> =
                     seen.iter().map(|s| s.texture.as_raw() as usize).collect();
                 if distinct.len() != seen.len() {
                     return false;
                 }
-                let split = seen.len() / 2;
-                let mut count = [0usize; 2];
+                let mut weights = vec![0usize; seen.len()];
                 for (op, idx) in ops.iter().zip(&op_indices) {
                     if let (Op::Upload { copies, .. }, Some((i, None))) = (op, idx) {
-                        count[usize::from(*i >= split)] += copies.len();
+                        weights[*i] += copies.len();
                     }
                 }
-                if count.iter().any(|&n| n < 96) || count.iter().sum::<usize>() > 4096 {
-                    return false;
-                }
-                let Some((first_lease, first)) = self.small_list() else { return false };
-                let Some((second_lease, second)) = self.small_list() else {
-                    let _ = unsafe { first.Close() };
-                    drop(first);
-                    drop(first_lease);
-                    return false;
+                let ranges = if planned {
+                    let Some(ranges) = mip_record_ranges(&weights) else { return false };
+                    ranges
+                } else {
+                    let split = seen.len() / 2;
+                    let first: usize = weights[..split].iter().sum();
+                    let second: usize = weights[split..].iter().sum();
+                    if first < 96 || second < 96 || first + second > 4096 { return false; }
+                    vec![0..split, split..seen.len()]
                 };
-                let record = |list: &ID3D12GraphicsCommandList, begin: usize, end: usize| {
-                    // GPU timing queries are owned by the submitting
-                    // thread's ledger, so worker lists carry no queries.
-                    // SAFETY: each worker owns a different list and allocator.
-                    // Destination textures are disjoint across lists, and the
-                    // upload buffers are read-only and held through the fence.
+                let mut jobs = vec![Vec::new(); ranges.len()];
+                let mut group_for = vec![0usize; seen.len()];
+                for (group, range) in ranges.iter().enumerate() {
+                    group_for[range.clone()].fill(group);
+                }
+                for (op, idx) in ops.iter().zip(&op_indices) {
+                    if let (Op::Upload { buffer, copies, .. }, Some((i, None))) = (op, idx) {
+                        jobs[group_for[*i]].push((*i, buffer, copies));
+                    }
+                }
+                // Hold a separate allocator lease for each list and drop the list first.
+                let mut lists = Vec::with_capacity(ranges.len());
+                for _ in &ranges {
+                    let Some((lease, list)) = self.small_list() else {
+                        for (list, _) in &lists {
+                            let _ = unsafe { ID3D12GraphicsCommandList::Close(list) };
+                        }
+                        return false;
+                    };
+                    lists.push((list, lease));
+                }
+                let record = |group: usize, list: &ID3D12GraphicsCommandList| {
+                    // SAFETY: each list has its own allocator, destinations are disjoint,
+                    // and the caller retains textures and upload backing through the fence.
                     unsafe {
-                        for (op, idx) in ops.iter().zip(&op_indices) {
-                            let (Op::Upload { buffer, copies, .. }, Some((i, None))) = (op, idx) else { continue };
-                            if !(begin..end).contains(i) { continue; }
+                        for &(i, buffer, copies) in &jobs[group] {
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[*i].texture),
+                                    pResource: std::mem::transmute_copy(&seen[i].texture),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                                 };
@@ -10730,55 +10793,53 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
-                        let barriers: Vec<_> = seen[begin..end].iter()
+                        let barriers: Vec<_> = seen[ranges[group].clone()].iter()
                             .filter(|s| s.state != s.hosted.rest())
                             .map(|s| transition(&s.texture, s.state, s.hosted.rest()))
                             .collect();
                         if !barriers.is_empty() { list.ResourceBarrier(&barriers); }
-                        list.Close()
+                        list.Close().is_ok()
                     }
                 };
                 let recorded = std::thread::scope(|scope| {
-                    let worker = std::thread::Builder::new().name("liveleek-mip-record".into())
-                        .spawn_scoped(scope, || record(&second, split, seen.len()));
-                    let Ok(worker) = worker else { return false };
-                    let first_result = record(&first, 0, split);
-                    let second_result = worker.join();
-                    first_result.is_ok() && second_result.is_ok_and(|r| r.is_ok())
+                    let mut workers = Vec::new();
+                    let mut ok = true;
+                    for (group, (list, _)) in lists.iter().enumerate().skip(1) {
+                        let record = &record;
+                        match std::thread::Builder::new().name("liveleek-mip-record".into())
+                            .spawn_scoped(scope, move || record(group, list))
+                        {
+                            Ok(worker) => workers.push(worker),
+                            Err(_) => ok &= record(group, list),
+                        }
+                    }
+                    ok &= record(0, &lists[0].0);
+                    for worker in workers {
+                        ok &= worker.join().unwrap_or(false);
+                    }
+                    ok
                 });
-                if !recorded {
-                    // Neither list has been submitted. Drop the list before
-                    // its lease even if thread creation or Close failed.
-                    drop(first);
-                    drop(second);
-                    drop(first_lease);
-                    drop(second_lease);
-                    return false;
-                }
-                let (Ok(first_cmd), Ok(second_cmd)) = (first.cast(), second.cast()) else {
-                    drop(first);
-                    drop(second);
-                    drop(first_lease);
-                    drop(second_lease);
-                    return false;
-                };
-                let lists = [Some(first_cmd), Some(second_cmd)];
+                if !recorded { return false; }
+                let commands: windows::core::Result<Vec<Option<ID3D12CommandList>>> =
+                    lists.iter().map(|(list, _)| list.cast().map(Some)).collect();
+                let Ok(commands) = commands else { return false };
+                let num_lists = commands.len();
                 if let Some(batch) = batch.as_deref_mut() {
-                    batch.lists.extend(lists);
+                    batch.lists.extend(commands);
                 } else {
                     crate::submitzones::host(|| {
-                        // SAFETY: both lists closed successfully and their
-                        // allocators and inputs are held until this submission ends.
-                        unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&lists) };
+                        // SAFETY: closed lists and leases are retained through the fence.
+                        unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&commands) };
                     });
                     self.card_sent(crate::queues::GRAPHICS);
                 }
-                keep_small(number, (first_lease, first), Vec::new());
-                keep_small(number, (second_lease, second), Vec::new());
+                for (list, lease) in lists {
+                    keep_small(number, (lease, list), Vec::new());
+                }
                 static BATCHES: AtomicU32 = AtomicU32::new(0);
                 let batches = BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
                 if batches.is_power_of_two() {
-                    tracing::info!(batches, copies = count.iter().sum::<usize>(), "parallel mip uploads completed recording");
+                    tracing::info!(batches, planned, num_lists, copies = weights.iter().sum::<usize>(), "parallel mip uploads completed recording");
                 }
                 true
             })();
