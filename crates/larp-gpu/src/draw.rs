@@ -8591,7 +8591,7 @@ impl State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
@@ -8721,7 +8721,7 @@ impl State {
         if !list.queries().open() {
             return;
         }
-        crate::query::drawn(list, ran, || match crate::pipeline::host_pipeline(self.pipeline as This) {
+        crate::query::drawn(list, ran, || match crate::pipeline::peek_host_pipeline(self.pipeline as This) {
             Some(p) if ran => format!(
                 "{}; {} colour targets, depth target {}",
                 if p.state.is_empty() { "no state" } else { &p.state },

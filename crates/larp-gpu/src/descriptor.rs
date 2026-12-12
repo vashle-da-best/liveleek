@@ -2171,6 +2171,9 @@ pub(crate) extern "system" fn create_uav(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
+    if handle != 0 {
+        crate::resource::depth_texture_uav_declared(resource);
+    }
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }

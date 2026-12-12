@@ -16,7 +16,7 @@
 //! once, counted, made committed as before.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HANDLE};
@@ -91,12 +91,14 @@ fn mips(d: &D3D12_RESOURCE_DESC) -> u32 {
 /// Textures placed, their heaps' bytes and those made committed after a
 /// refusal, since the start; the initialisations' microseconds, in all and
 /// the longest.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 const PLACED: usize = 0;
 const BYTES: usize = 1;
 const REFUSED: usize = 2;
 const INIT_US: usize = 3;
 const INIT_US_MAX: usize = 4;
+const SECOND_LANE: usize = 5;
+const BOTH_BUSY: usize = 6;
 
 /// A texture [`make`] placed, and its heap, which the texture holds: the
 /// caller counts the heap and sets its residency priority.
@@ -119,13 +121,9 @@ pub(crate) fn make(
     clear: Option<*const D3D12_CLEAR_VALUE>,
     casts: &[u32],
 ) -> Option<Placed> {
-    let made = if ready(&host.device) {
-        let castable = crate::poolheap::castable_info(host, plain, casts);
-        place(device, plain, desc1, layout, clear, casts, castable)
-            .and_then(|p| init(&host.device, &p.texture, layout).map(|()| p))
-    } else {
-        Err(("Init", E_FAIL.into()))
-    };
+    let castable = crate::poolheap::castable_info(host, plain, casts);
+    let made = place(device, plain, desc1, layout, clear, casts, castable)
+        .and_then(|placed| init(&host.device, &placed.texture, layout).map(|()| placed));
     match made {
         Ok(p) => {
             COUNTS[PLACED].fetch_add(1, Relaxed);
@@ -426,33 +424,44 @@ impl Init {
     }
 }
 
-/// The [`Init`] of the host's device, made at the first placed texture;
-/// `Err` when it could not be.
-static INIT: Mutex<Option<Result<Init, ()>>> = Mutex::new(None);
+/// Two independent initializers for textures with private heaps. An idle
+/// lane is preferred so one worker's GPU wait does not stall another worker
+/// recording a different list. Both lanes still finish before publishing a
+/// texture. Limiting the pool bounds the queues, allocators and RTV heaps.
+type InitSlot = Option<Result<Init, ()>>;
+static INIT: [Mutex<InitSlot>; 2] = [const { Mutex::new(None) }; 2];
 
-/// Whether the host's [`Init`] is there (made at the first call) and
-/// usable: nothing is placed otherwise.
-fn ready(device: &ID3D12Device) -> bool {
-    let mut g = INIT.lock().unwrap_or_else(|e| e.into_inner());
-    let init = g.get_or_insert_with(|| {
-        Init::new(device)
-            .map_err(|e| tracing::warn!(error = %e, "no queue to initialise placed render targets"))
-    });
-    init.as_ref().is_ok_and(|i| !i.broken)
+fn available_lane<T>(lanes: &[Mutex<T>; 2]) -> Option<(usize, MutexGuard<'_, T>)> {
+    lanes.iter().enumerate().find_map(|(i, lane)| match lane.try_lock() {
+        Ok(guard) => Some((i, guard)),
+        Err(TryLockError::Poisoned(error)) => Some((i, error.into_inner())),
+        Err(TryLockError::WouldBlock) => None,
+    })
 }
 
-/// [`Init::run`] on the host's [`Init`] ([`ready`]), timed from asking for
-/// it.
+/// Initialize a private placed target and keep the existing GPU completion
+/// barrier before any title queue can use it.
 fn init(device: &ID3D12Device, texture: &ID3D12Resource, layout: u32) -> Result<(), Refused> {
     let began = Instant::now();
-    let mut g = INIT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Ok(init)) = g.as_mut() else {
-        return Err(("Init", E_FAIL.into()));
+    let mut slot = match available_lane(&INIT) {
+        Some((i, slot)) => {
+            if i == 1 {
+                COUNTS[SECOND_LANE].fetch_add(1, Relaxed);
+            }
+            slot
+        }
+        None => {
+            COUNTS[BOTH_BUSY].fetch_add(1, Relaxed);
+            INIT[0].lock().unwrap_or_else(|e| e.into_inner())
+        }
     };
-    let done = init
-        .run(device, texture, layout)
-        .map_err(|e| ("initialisation", e));
-    drop(g);
+    let init = slot.get_or_insert_with(|| Init::new(device)
+        .map_err(|error| tracing::warn!(%error, "no queue to initialise placed render targets")));
+    let done = match init {
+        Ok(init) => init.run(device, texture, layout).map_err(|error| ("initialisation", error)),
+        Err(()) => Err(("Init", E_FAIL.into())),
+    };
+    drop(slot);
     let us = began.elapsed().as_micros() as u64;
     COUNTS[INIT_US].fetch_add(us, Relaxed);
     COUNTS[INIT_US_MAX].fetch_max(us, Relaxed);
@@ -466,7 +475,7 @@ pub(crate) fn second() {
     if crate::host::host_if_initialized().is_none() || !enabled() {
         return;
     }
-    let [placed, bytes, refused, us, us_max] = COUNTS.each_ref().map(|c| c.load(Relaxed));
+    let [placed, bytes, refused, us, us_max, second_lane, both_busy] = COUNTS.each_ref().map(|c| c.load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     let seen = placed + refused;
     if seen == 0 || said.is_some_and(|(at, n)| n == seen || at.elapsed().as_secs() < 60) {
@@ -474,6 +483,7 @@ pub(crate) fn second() {
     }
     *said = Some((Instant::now(), seen));
     tracing::info!(
+        second_lane, both_busy,
         "render targets placed in a heap of their own since the start \
          (LARP_COMMITTED_RT_PLACED_TEST): {placed}, {} MB; made committed after a refusal: \
          {refused}; their initialisation {} ms in all, the longest {} ms",
@@ -511,6 +521,18 @@ mod tests {
             Flags: flags,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn private_targets_take_the_idle_initializer_without_waiting_for_the_other() {
+        let lanes = [Mutex::new(()), Mutex::new(())];
+        let (primary, _first) = available_lane(&lanes).unwrap();
+        assert_eq!(primary, 0);
+        let (secondary, second) = available_lane(&lanes).unwrap();
+        assert_eq!(secondary, 1);
+        assert!(available_lane(&lanes).is_none());
+        drop(second);
+        assert_eq!(available_lane(&lanes).unwrap().0, 1);
     }
 
     #[test]

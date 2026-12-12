@@ -1740,7 +1740,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
     };
     memory("right before the frame generation feature is made");
     let of = match made.generator {
-        Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
+        Generator::Dlss => make_ngx(list, picture, render, false).map(Of::Ngx),
         generator @ (Generator::Fsr | Generator::Ditto) => match crate::fsrfg::Context::make(
             generator.library(),
             [picture.0, picture.1],
@@ -1809,9 +1809,17 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
 
 /// Makes NGX's feature on `list` for pictures of `picture` and inputs of
 /// `render`.
-fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: [u32; 2]) -> Option<NgxFeature> {
+fn make_ngx(
+    list: &ID3D12GraphicsCommandList,
+    picture: (u32, u32, i32),
+    render: [u32; 2],
+    warming: bool,
+) -> Option<NgxFeature> {
+    let init_start = Instant::now();
     let ngx = crate::dlss::ngx()?;
+    let lock_start = Instant::now();
     let _held = crate::dlss::lock();
+    let lock_wait = lock_start.elapsed();
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
@@ -1832,7 +1840,18 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
+    let create_start = Instant::now();
     let result = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
+    let created = create_start.elapsed();
+    tracing::info!(
+        frame = crate::frame::current(),
+        feature = "frame_generation",
+        init_us = init_start.elapsed().as_micros() as u64,
+        ngx_create_us = created.as_micros() as u64,
+        ngx_lock_wait_us = lock_wait.as_micros() as u64,
+        success = succeeded(result) && !handle.is_null(),
+        "DLSS initialization timing"
+    );
     crate::mfg::try_unlock_loaded_providers();
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1843,7 +1862,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
         );
-        if refused_at_any_size(result) {
+        if !warming && refused_at_any_size(result) {
             give_up(
                 Generator::Dlss,
                 format_args!("NGX would not make the feature ({})", result_text(result)),
@@ -2350,7 +2369,31 @@ pub(crate) fn present(
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    static DLSS_INPUTS_SEEN: AtomicBool = AtomicBool::new(false);
+    static DLSS_WARM_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+    let Some(inputs) = inputs else {
+        if generator == Generator::Dlss && p.feature.is_none()
+            && !DLSS_INPUTS_SEEN.load(Relaxed)
+            && window == size
+            && let Some(render) = crate::dlss::loading_render(size)
+            && !DLSS_WARM_ATTEMPTED.swap(true, Relaxed)
+        {
+            let picture = (size[0], size[1], format.0);
+            let made_for = Made { generator, picture, render, flags: 0 };
+            let start = Instant::now();
+            match host.initialize_dlss(|list| make_ngx(list, picture, render, true)) {
+                Ok(Some(ngx)) => {
+                    p.feature = Some(Arc::new(Feature { of: Of::Ngx(ngx), made_for }));
+                    FEATURES[generator.index()].fetch_add(1, Relaxed);
+                    tracing::info!(?made_for, warm_us = start.elapsed().as_micros() as u64,
+                        "DLSS frame generation warmed before world inputs");
+                }
+                Ok(None) => tracing::info!("DLSS frame generation warmup declined"),
+                Err(error) => tracing::warn!(%error, "DLSS frame generation warmup did not complete"),
+            }
+        }
+        return aside(p, &NO_INPUTS);
+    };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2410,6 +2453,8 @@ pub(crate) fn present(
             RECREATE_FOR_VRAM.store(true, Relaxed);
         }
     }
+    let first = (generator == Generator::Dlss && !DLSS_INPUTS_SEEN.swap(true, Relaxed)).then(Instant::now);
+    let reused = p.feature.as_ref().is_some_and(|feature| feature.made_for == wanted);
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
         give_up(
             generator,
@@ -2429,6 +2474,9 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    let pictures_us = first.map(|start| start.elapsed().as_micros() as u64);
+    let record_start = first.map(|_| Instant::now());
+    let mut evaluate_us = None;
     let ran = p.run_gen(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2470,6 +2518,7 @@ pub(crate) fn present(
                             count: each,
                             hudless: hudless.as_ref(),
                         };
+                        let evaluate_start = first.map(|_| Instant::now());
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
@@ -2477,6 +2526,7 @@ pub(crate) fn present(
                                 break;
                             }
                         }
+                        evaluate_us = evaluate_start.map(|start| start.elapsed().as_micros() as u64);
                     }
                     Of::Fsr(context) => {
                         // DittoSR's generation ignores the picture without the
@@ -2544,6 +2594,11 @@ pub(crate) fn present(
             }
         }
     });
+    if let Some(start) = record_start {
+        tracing::info!(frame = crate::frame::current(), reused, ?pictures_us, ?evaluate_us,
+            record_submit_us = start.elapsed().as_micros() as u64, ran,
+            "DLSS first frame generation timing");
+    }
     // What the generation list names, until `gen_fence` passes.
     let gen_value = p.gen_sent;
     p.retire_gen(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));

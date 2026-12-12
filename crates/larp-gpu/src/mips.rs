@@ -1331,7 +1331,10 @@ fn make_early(hosted: Arc<Hosted>) {
     // in stays within both.)
     let room = hosted
         .bytes_estimate()
-        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
+        .is_some_and(|bytes| {
+            crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST)
+                && crate::cardmem::figures().is_none_or(|f| bytes <= f.target().saturating_sub(f.used))
+        });
     if !room {
         let full = crate::texevents::early_undrained().count >= EARLY_MOST;
         add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);

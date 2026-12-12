@@ -34,7 +34,8 @@
 //!   title retry refused loads tens of thousands of times a frame and shed
 //!   slowly, so nothing here moves it; the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
-//!   title then streams by its own level choice;
+//!   title then streams by its own level choice. The low-VRAM profile
+//!   may temporarily coarsen distant bands when the pager refuses allocations;
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
@@ -509,10 +510,135 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
-/// The levels below the title's choice; read at every band the title
-/// chooses.
-pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+/// Apply the player's detail setting and, under pressure, coarsen only
+/// the two intermediate bands by one level.
+pub fn streamed_texture_band(band: u32) -> u32 {
+    texture_band(band, TEXTURE_DROP.load(Relaxed) as u32, STREAM_PRESSURE_ACTIVE.load(Relaxed))
+}
+
+fn texture_band(band: u32, manual_drop: u32, pressured: bool) -> u32 {
+    let pressure_drop = u32::from(pressured && matches!(band, 1 | 2));
+    band.saturating_sub(manual_drop).saturating_sub(pressure_drop)
+}
+
+const LOW_VRAM_LIMIT: u64 = 8 << 30;
+const PRESSURE_ENTER: Duration = Duration::from_millis(500);
+const PRESSURE_EXIT: Duration = Duration::from_secs(2);
+
+pub(crate) fn low_vram(physical: u64, nvidia: bool, mode: Option<&str>) -> bool {
+    nvidia && physical != 0 && match mode.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => physical <= LOW_VRAM_LIMIT,
+    }
+}
+
+pub(crate) fn low_vram_profile(host: &crate::host::Host) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let mode = std::env::var("LARP_LOW_VRAM").ok();
+        let enabled = low_vram(host.adapter_memory(), host.is_discrete_nvidia(), mode.as_deref());
+        if enabled {
+            tracing::info!("card memory: NVIDIA low VRAM profile enabled");
+        }
+        enabled
+    })
+}
+
+#[derive(Default)]
+struct StreamPressure {
+    last_refusal_count: u64,
+    last_refusal_at: Option<Instant>,
+    condition_since: Option<Instant>,
+    active: bool,
+}
+
+impl StreamPressure {
+    fn observe(&mut self, now: Instant, over_budget: bool, refusals: u64) {
+        if self.last_refusal_count != refusals {
+            self.last_refusal_count = refusals;
+            self.last_refusal_at = Some(now);
+        }
+        let recently_refused = self.last_refusal_at
+            .is_some_and(|at| now.saturating_duration_since(at) < PRESSURE_EXIT);
+        let pressured = over_budget && recently_refused;
+        if pressured == self.active {
+            self.condition_since = None;
+            return;
+        }
+        let since = *self.condition_since.get_or_insert(now);
+        let delay = if pressured { PRESSURE_ENTER } else { PRESSURE_EXIT };
+        if now.saturating_duration_since(since) >= delay {
+            self.active = pressured;
+            self.condition_since = None;
+        }
+    }
+}
+
+static STREAM_PRESSURE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn stream_pressure_tick() {
+    if !TEXTURE_DROP_PLACED.load(Relaxed) {
+        return;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    if !low_vram_profile(host) {
+        return;
+    }
+    static PRESSURE: std::sync::LazyLock<Mutex<StreamPressure>> =
+        std::sync::LazyLock::new(|| Mutex::new(StreamPressure::default()));
+    let Some(f) = figures() else { return };
+    if let Ok(mut pressure) = PRESSURE.try_lock() {
+        pressure.observe(Instant::now(), is_over_budget(f), crate::pager::budget_refusals());
+        if STREAM_PRESSURE_ACTIVE.swap(pressure.active, Relaxed) != pressure.active {
+            tracing::info!(active = pressure.active, "card memory: distant texture pressure relief");
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_pressure_tests {
+    use super::*;
+
+    #[test]
+    fn profile_uses_physical_memory_and_honors_override() {
+        for gib in [6, 8] {
+            assert!(low_vram(gib << 30, true, None));
+            assert!(!low_vram(gib << 30, true, Some("0")));
+            assert!(!low_vram(gib << 30, false, Some("1")));
+        }
+        assert!(!low_vram(12 << 30, true, None));
+        assert!(low_vram(12 << 30, true, Some("1")));
+        assert!(!low_vram(0, true, Some("1")));
+    }
+
+    #[test]
+    fn pressure_requires_both_signals_and_recovers_after_a_cooldown() {
+        let now = Instant::now();
+        let mut pressure = StreamPressure::default();
+        pressure.observe(now, true, 0);
+        pressure.observe(now + PRESSURE_ENTER, true, 0);
+        assert!(!pressure.active);
+        pressure.observe(now + PRESSURE_ENTER, false, 1);
+        assert!(!pressure.active);
+        let onset = now + 2 * PRESSURE_ENTER;
+        pressure.observe(onset, true, 1);
+        assert!(!pressure.active);
+        pressure.observe(onset + PRESSURE_ENTER, true, 2);
+        assert!(pressure.active);
+        let recovery = onset + 2 * PRESSURE_ENTER;
+        pressure.observe(recovery, false, 2);
+        assert!(pressure.active);
+        pressure.observe(recovery + PRESSURE_EXIT, false, 2);
+        assert!(!pressure.active);
+    }
+
+    #[test]
+    fn pressure_preserves_nearest_and_coarsest_band() {
+        assert_eq!([0, 1, 2, 3].map(|band| texture_band(band, 0, true)), [0, 0, 1, 3]);
+        assert_eq!([0, 1, 2, 3].map(|band| texture_band(band, 1, false)), [0, 0, 1, 2]);
+        assert_eq!(texture_band(3, 1, true), 2);
+    }
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.

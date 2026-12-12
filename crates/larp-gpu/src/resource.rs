@@ -83,7 +83,7 @@ pub(crate) struct HeapDesc {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ResourceDesc {
     dimension: u32,
     alignment: u64,
@@ -460,66 +460,99 @@ pub(crate) fn twin_plane_resource<'a>(
 /// access only. A format with a stencil plane gets a twin for its depth
 /// plane too, R16 for the console's 16-bit depth-stencil formats and R32
 /// otherwise. Without a twin such views stay null.
-fn twin_texture(
-    desc: &ResourceDesc,
-    depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-) -> Option<std::sync::Arc<Twin>> {
-    use std::sync::atomic::Ordering::Relaxed;
-    use windows::Win32::Graphics::Direct3D12::*;
-    const DEPTH_AND_UNORDERED: u32 = 6;
-    const UNORDERED: u32 = 4;
-    const UNORDERED_ACCESS: u32 = 0x8;
-    // R32 and R16 typeless: the families of the depth formats of one plane.
-    const ONE_PLANE: [u32; 2] = [39, 53];
-    if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
+fn twin_stencil(desc: &ResourceDesc) -> Option<bool> {
+    if desc.dimension == BUFFER || desc.flags & 6 != 6 || desc.sample_count > 1 {
         return None;
     }
-    // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
-    // is R8 typeless.
-    const WITH_STENCIL: [u32; 2] = [19, 44];
-    const R8_TYPELESS: u32 = 60;
-    let typeless = family(pc_format(desc.format));
-    let stencil = WITH_STENCIL.contains(&typeless);
-    if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
-        TWINS[1].fetch_add(1, Relaxed);
-        return None;
+    match family(pc_format(desc.format)) {
+        19 | 44 => Some(true), // R32G8X24 / R24G8
+        39 | 53 => Some(false), // R32 / R16
+        _ => None,
     }
-    let host = crate::host::host()?;
+}
+
+type D3dTexture = windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+fn twin_colour_desc(desc: &ResourceDesc, stencil: bool) -> ResourceDesc {
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
-    d.flags = UNORDERED;
-    d.format = if stencil { R8_TYPELESS } else { typeless };
+    d.flags = 4;
+    d.format = if stencil { 60 } else { family(pc_format(desc.format)) };
+    d
+}
+
+fn twin_colour(desc: &ResourceDesc, stencil: bool) -> Option<D3dTexture> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let d = twin_colour_desc(desc, stencil);
+    if let Some(texture) = texture_ahead_worker::take_pristine(&d) {
+        return Some(texture);
+    }
+    let host = crate::host::host()?;
+    let _timing = texture_ahead_worker::timing("colour_twin");
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `host_texture`;
-    // the out pointer is ours.
-    let made = unsafe {
-        host.device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            (&raw const d).cast(),
-            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-            None,
-            &mut texture,
-        )
-    };
-    if let Err(e) = made {
-        tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
-    }
-    let Some(texture) = texture else {
-        TWINS[1].fetch_add(1, Relaxed);
-        return None;
+    let texture = match allocate_twin_colour(&host.device, &d, &heap) {
+        Ok(texture) => texture?,
+        Err(e) => {
+            tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+            return None;
+        }
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+    {
+        let _timing = texture_ahead_worker::timing("colour_residency");
+        crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+    }
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
     crate::host::note_texture("depth twin", &texture);
+    Some(texture)
+}
+
+fn allocate_twin_colour(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    desc: &ResourceDesc,
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+) -> windows::core::Result<Option<D3dTexture>> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: desc has the host layout, as in host_texture. The output is ours.
+    unsafe {
+        device.CreateCommittedResource(
+            heap,
+            D3D12_HEAP_FLAG_NONE,
+            std::ptr::from_ref(desc).cast(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            None,
+            &mut texture,
+        )
+    }?;
+    Ok(texture)
+}
+
+fn twin_texture(
+    desc: &ResourceDesc,
+    depth: &D3dTexture,
+    colour: Option<D3dTexture>,
+) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::*;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let Some(stencil) = twin_stencil(desc) else {
+        if desc.dimension != BUFFER && desc.flags & 6 == 6 {
+            TWINS[1].fetch_add(1, Relaxed);
+        }
+        return None;
+    };
+    let host = crate::host::host()?;
+    let Some(texture) = colour.or_else(|| twin_colour(desc, stencil)) else {
+        TWINS[1].fetch_add(1, Relaxed);
+        return None;
+    };
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -542,6 +575,11 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
+        if bytes == 0 || bytes == u64::MAX {
+            TWINS[1].fetch_add(1, Relaxed);
+            return None;
+        }
+        let _timing = texture_ahead_worker::timing("stencil_scratch");
         let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
@@ -554,6 +592,15 @@ fn twin_texture(
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
     let plane = if stencil {
+        let _timing = texture_ahead_worker::timing("depth_plane_twin");
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut d = *desc;
+        d.layout = 0;
+        d.alignment = 0;
+        d.flags = 4;
         d.format = if (118..=120).contains(&desc.format) {
             53
         } else {
@@ -1421,6 +1468,11 @@ struct Hosted {
     /// recording threads never serialize on shared textures, while still
     /// supporting alias-pool migration swaps). Taken out only on `Drop`.
     made: std::sync::RwLock<Option<Made>>,
+    // Backing only: never publishes descriptors or reads title memory.
+    texture_ahead: Option<std::sync::Arc<TextureAhead>>,
+    texture_ahead_at_view: std::sync::OnceLock<Option<std::sync::Arc<TextureAhead>>>,
+    texture_ahead_at: Option<std::time::Instant>,
+    texture_ahead_reason: Option<&'static str>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1945,6 +1997,942 @@ mod alias_migration_tests {
     }
 }
 
+type TextureBacking = (D3dTexture, Box<[u32]>);
+
+#[derive(Default)]
+struct PreparedTexture {
+    backing: Option<TextureBacking>,
+    twin: Option<std::sync::Arc<Twin>>,
+    colour: Option<D3dTexture>,
+}
+
+enum TextureAheadState {
+    Queued,
+    Ready(PreparedTexture),
+    Claimed,
+    Refused(&'static str),
+}
+
+// Allow a single device worker and limit the backing it can hold before use.
+// These are conservative admission estimates for single-slice 2D targets,
+// with room for the base, both twins, stencil staging and heap alignment.
+const AHEAD_LIMIT: u64 = 128 * 1024 * 1024;
+static AHEAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct TextureAhead {
+    state: std::sync::Mutex<TextureAheadState>,
+    bytes: std::sync::atomic::AtomicU64,
+    colour_desc: Option<ResourceDesc>,
+    array_slices: u16,
+}
+
+mod texture_ahead_worker {
+    use super::{D3dTexture, Resource, ResourceDesc, TextureAhead, AHEAD_BYTES, AHEAD_LIMIT};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    pub(super) fn diagnostics() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_DEPTH_AHEAD_DIAGNOSTICS").as_deref() == Ok("1"))
+    }
+
+    pub(super) fn exact_charge() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_DEPTH_AHEAD_EXACT_CHARGE").as_deref() != Ok("0"))
+    }
+
+    pub(super) fn view_retry() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_DEPTH_AHEAD_VIEW_RETRY").as_deref() == Ok("1"))
+    }
+
+    pub(super) fn array_staging() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_DEPTH_AHEAD_ARRAYS").as_deref() != Ok("0"))
+    }
+
+    pub(super) fn single_first() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_DEPTH_AHEAD_SINGLE_FIRST").as_deref() != Ok("0"))
+    }
+
+    fn backlog_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_DEPTH_AHEAD_BACKLOG").as_deref() != Ok("0"))
+    }
+
+    fn pool_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_DEPTH_AHEAD_PRISTINE_POOL").as_deref() == Ok("1"))
+    }
+
+    static EVENTS: AtomicU64 = AtomicU64::new(0);
+    static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+    static METRICS: Mutex<std::collections::BTreeMap<(&'static str, &'static str), (u64, u64, u64)>> =
+        Mutex::new(std::collections::BTreeMap::new());
+
+    pub(super) fn record(group: &'static str, key: &'static str, us: u64) {
+        if !diagnostics() {
+            return;
+        }
+        let mut all = METRICS.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, total, max) = all.entry((group, key)).or_default();
+        *count += 1;
+        *total += us;
+        *max = (*max).max(us);
+    }
+
+    pub(super) fn miss(group: &'static str, reason: &'static str) {
+        record(group, reason, 0);
+    }
+
+    pub(super) fn first_use(r: &Resource, declared: Instant, ticket: bool) {
+        let reason = if ticket { "ticket" } else { r.host.texture_ahead_reason.unwrap_or("no_declaration") };
+        let age_us = declared.elapsed().as_micros() as u64;
+        record("first_use", reason, age_us);
+        if !ticket && EVENTS.fetch_add(1, Relaxed) < 32 {
+            tracing::info!(
+                reason, age_us, desc = ?r.desc,
+                "depth target reached first use without a staging ticket"
+            );
+        }
+    }
+
+    pub(super) struct Timing(&'static str, Instant);
+
+    impl Drop for Timing {
+        fn drop(&mut self) {
+            record("allocation_us", self.0, self.1.elapsed().as_micros() as u64);
+        }
+    }
+
+    pub(super) fn timing(stage: &'static str) -> Option<Timing> {
+        diagnostics().then(|| Timing(stage, Instant::now()))
+    }
+
+    struct PristineTwin {
+        desc: ResourceDesc,
+        texture: D3dTexture,
+        bytes: u64,
+        since: Instant,
+    }
+
+    static POOL: Mutex<Vec<PristineTwin>> = Mutex::new(Vec::new());
+    const POOL_BYTES: u64 = 32 * 1024 * 1024;
+
+    // Only colour allocations that were never handed out can enter here.
+    // A bound twin is retired normally with the submissions that hold it.
+    pub(super) fn keep_pristine(desc: ResourceDesc, texture: D3dTexture, bytes: u64) -> bool {
+        if !pool_enabled() || bytes == 0 || !crate::cardmem::has_card_headroom(0)
+            || (single_first() && desc.depth_or_array_size > 1)
+        {
+            return false;
+        }
+        let Ok(mut pool) = POOL.try_lock() else { return false };
+        if pool.len() == 2 || pool.iter().map(|t| t.bytes).sum::<u64>() + bytes > POOL_BYTES {
+            return false;
+        }
+        pool.push(PristineTwin { desc, texture, bytes, since: Instant::now() });
+        true
+    }
+
+    pub(super) fn take_pristine(desc: &ResourceDesc) -> Option<D3dTexture> {
+        if !pool_enabled() || !crate::cardmem::has_card_headroom(0) {
+            return None;
+        }
+        let mut pool = POOL.try_lock().ok()?;
+        let at = pool.iter().position(|t| t.desc == *desc && t.since.elapsed() < Duration::from_secs(15))?;
+        let entry = pool.swap_remove(at);
+        AHEAD_BYTES.fetch_sub(entry.bytes, Relaxed);
+        POOL_HITS.fetch_add(1, Relaxed);
+        Some(entry.texture)
+    }
+
+    fn trim_pool() {
+        if !pool_enabled() {
+            return;
+        }
+        let pressure = !crate::cardmem::has_card_headroom(0);
+        let mut expired = Vec::new();
+        {
+            let Ok(mut pool) = POOL.try_lock() else { return };
+            let mut at = 0;
+            while at < pool.len() {
+                if pressure || pool[at].since.elapsed() >= Duration::from_secs(15) {
+                    expired.push(pool.swap_remove(at));
+                } else {
+                    at += 1;
+                }
+            }
+        }
+        for entry in expired {
+            AHEAD_BYTES.fetch_sub(entry.bytes, Relaxed);
+            crate::host::retire_release(entry.bytes as usize, entry.texture);
+        }
+    }
+
+    pub(super) type Job = Box<dyn FnOnce() + Send>;
+    pub(super) static QUEUED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static MADE: AtomicU64 = AtomicU64::new(0);
+    pub(super) static BASE_USED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static COLOUR_USED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static ARRAYS_PREPARED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static ARRAYS_USED: AtomicU64 = AtomicU64::new(0);
+    static ARRAYS_DISPLACED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static STAGING_PEAK: AtomicU64 = AtomicU64::new(0);
+    pub(super) static INLINE: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WAIT_US: AtomicU64 = AtomicU64::new(0);
+    pub(super) static MAX_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn pending_limit(backlog: bool) -> usize {
+        // These slots hold CPU jobs, copied descriptions and weak tickets.
+        // The worker still reserves backing against AHEAD_LIMIT before allocation.
+        if backlog { 512 } else { 8 }
+    }
+
+    pub(super) enum Sender {
+        Fifo(mpsc::SyncSender<Job>),
+        Priority(Arc<Priority>),
+    }
+
+    impl Sender {
+        pub(super) fn submit(
+            &self,
+            array: bool,
+            ticket: Weak<TextureAhead>,
+            job: Job,
+        ) -> Result<(), &'static str> {
+            match self {
+                Self::Fifo(send) => send.try_send(job).map_err(|error| match error {
+                    mpsc::TrySendError::Full(_) => "queue_full",
+                    mpsc::TrySendError::Disconnected(_) => "worker_stopped",
+                }),
+                Self::Priority(queue) => queue.push(array, ticket, job),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Pending {
+        singles: VecDeque<Job>,
+        arrays: VecDeque<(Weak<TextureAhead>, Job)>,
+        arrays_after: Option<Instant>,
+    }
+
+    pub(super) struct Priority {
+        pending: Mutex<Pending>,
+        wake: Condvar,
+        limit: usize,
+    }
+
+    impl Priority {
+        pub(super) fn new(limit: usize) -> Self {
+            Self { pending: Mutex::new(Pending::default()), wake: Condvar::new(), limit }
+        }
+
+        pub(super) fn push(
+            &self,
+            array: bool,
+            ticket: Weak<TextureAhead>,
+            job: Job,
+        ) -> Result<(), &'static str> {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let displaced = if pending.singles.len() + pending.arrays.len() >= self.limit {
+                if array {
+                    return Err("queue_full");
+                }
+                Some(pending.arrays.pop_back().ok_or("queue_full")?)
+            } else {
+                None
+            };
+            if array {
+                if pending.arrays.is_empty() {
+                    // Give a declaration burst a chance to enqueue its
+                    // single slices before the first array takes backing.
+                    pending.arrays_after = Some(Instant::now() + Duration::from_millis(12));
+                }
+                pending.arrays.push_back((ticket, job));
+            } else {
+                pending.singles.push_back(job);
+                if pending.arrays.is_empty() {
+                    pending.arrays_after = None;
+                }
+            }
+            self.wake.notify_one();
+            drop(pending);
+            if let Some((ticket, _)) = displaced {
+                if let Some(ticket) = ticket.upgrade() {
+                    let mut state = ticket.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(*state, super::TextureAheadState::Queued) {
+                        *state = super::TextureAheadState::Refused("array_queue_yielded_to_single");
+                    }
+                }
+                miss("worker_refused", "array_queue_yielded_to_single");
+            }
+            Ok(())
+        }
+
+        pub(super) fn take(&self) -> Job {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = pending.singles.pop_front() {
+                    return job;
+                }
+                if let Some(deadline) = pending.arrays_after {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let (_, job) = pending.arrays.pop_front().expect("pending array");
+                        if pending.arrays.is_empty() {
+                            pending.arrays_after = None;
+                        }
+                        return job;
+                    }
+                    pending = self.wake.wait_timeout(pending, remaining)
+                        .unwrap_or_else(|e| e.into_inner()).0;
+                } else {
+                    pending = self.wake.wait(pending).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    pub(super) fn sender() -> Option<&'static Sender> {
+        static WORKER: OnceLock<Option<Sender>> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let limit = pending_limit(backlog_enabled());
+            let thread = std::thread::Builder::new().name("larp-texture-ahead".into());
+            if single_first() {
+                let queue = Arc::new(Priority::new(limit));
+                let worker = Arc::clone(&queue);
+                thread.spawn(move || loop { worker.take()(); }).ok()?;
+                Some(Sender::Priority(queue))
+            } else {
+                let (send, receive) = mpsc::sync_channel::<Job>(limit);
+                thread.spawn(move || {
+                    while let Ok(job) = receive.recv() {
+                        job();
+                    }
+                }).ok()?;
+                Some(Sender::Fifo(send))
+            }
+        }).as_ref()
+    }
+
+    thread_local! {
+        static STAGED_ARRAYS: RefCell<Vec<Weak<TextureAhead>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn remember_array(ticket: &Arc<TextureAhead>) {
+        STAGED_ARRAYS.with_borrow_mut(|arrays| {
+            arrays.retain(|array| array.upgrade().is_some_and(|t| t.bytes.load(Relaxed) != 0));
+            arrays.push(Arc::downgrade(ticket));
+        });
+    }
+
+    pub(super) fn make_room_for_single(bytes: u64) {
+        STAGED_ARRAYS.with_borrow_mut(|arrays| {
+            // Avoid discarding any arrays if even all staged arrays would
+            // fail to make enough space for this single slice.
+            let reclaimable = arrays.iter().filter_map(Weak::upgrade)
+                .map(|ticket| ticket.bytes.load(Relaxed)).sum::<u64>();
+            let limit_for_existing = AHEAD_LIMIT.saturating_sub(bytes);
+            if AHEAD_BYTES.load(Relaxed).saturating_sub(reclaimable) > limit_for_existing {
+                return;
+            }
+            while AHEAD_BYTES.load(Relaxed) > limit_for_existing {
+                let Some(entry) = arrays.pop() else { break };
+                if let Some(ticket) = entry.upgrade()
+                    && let Some((ready, charged)) = ticket.displace_unpublished_array()
+                {
+                    // This was never published to the GPU. Drop the backing
+                    // on this worker before making its charge available.
+                    drop(ready);
+                    AHEAD_BYTES.fetch_sub(charged, Relaxed);
+                    ARRAYS_DISPLACED.fetch_add(1, Relaxed);
+                    record("displaced_bytes", "array_for_single", charged);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn report() {
+        trim_pool();
+        if diagnostics() {
+            let metrics = std::mem::take(&mut *METRICS.lock().unwrap_or_else(|e| e.into_inner()));
+            if !metrics.is_empty() {
+                tracing::info!(?metrics, "depth staging diagnostics (count, total, max since last report; timing in us)");
+            }
+        }
+        static REPORTED: AtomicU64 = AtomicU64::new(0);
+        let queued = QUEUED.load(Relaxed);
+        let prepared = MADE.load(Relaxed);
+        let base_used = BASE_USED.load(Relaxed);
+        let colour_used = COLOUR_USED.load(Relaxed);
+        let inline = INLINE.load(Relaxed);
+        let pool_hits = POOL_HITS.load(Relaxed);
+        let arrays_displaced = ARRAYS_DISPLACED.load(Relaxed);
+        let total = queued + prepared + base_used + colour_used + inline + pool_hits + arrays_displaced;
+        if REPORTED.swap(total, Relaxed) != total {
+            tracing::info!(
+                queued,
+                prepared,
+                base_used,
+                colour_used,
+                inline,
+                wait_us = WAIT_US.load(Relaxed),
+                max_wait_us = MAX_WAIT_US.load(Relaxed),
+                pool_hits,
+                backlog_slots = pending_limit(backlog_enabled()),
+                arrays_prepared = ARRAYS_PREPARED.load(Relaxed),
+                arrays_used = ARRAYS_USED.load(Relaxed),
+                single_first = single_first(),
+                arrays_displaced,
+                staging_peak_bytes = STAGING_PEAK.load(Relaxed),
+                staging_mib = super::AHEAD_BYTES.load(Relaxed) / (1024 * 1024),
+                "depth targets and twins prepared ahead, since start"
+            );
+        }
+    }
+}
+pub(crate) use texture_ahead_worker::report as report_texture_ahead;
+
+fn texture_ahead_shape_supported(desc: &ResourceDesc, arrays: bool) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION;
+    desc.dimension == 3 && desc.mip_levels == 1
+        && (desc.depth_or_array_size == 1
+            || (arrays && desc.sample_count == 1
+                && (2..=D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION).contains(&u32::from(desc.depth_or_array_size))))
+}
+
+fn texture_ahead_charge(desc: &ResourceDesc) -> Option<u64> {
+    let row = desc.width.checked_mul(32)?.checked_add(255)? & !255;
+    let estimate = row.checked_mul(u64::from(desc.height))?
+        .checked_mul(u64::from(desc.depth_or_array_size))?.checked_add(4 * 1024 * 1024)?;
+    (estimate <= AHEAD_LIMIT).then_some(estimate.max(16 * 1024 * 1024))
+}
+
+// Kept on the worker: a driver allocation query on the recorder can stall
+// even when the result is only needed for an optional allocation.
+fn texture_ahead_exact_bytes(desc: &ResourceDesc, stencil: bool, addressed: bool) -> Option<u64> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static SIZES: RefCell<HashMap<ResourceDesc, u64>> = RefCell::new(HashMap::new());
+    }
+    let host = crate::host::host_if_initialized()?;
+    let native = |d: &ResourceDesc| {
+        // SAFETY: ResourceDesc has the checked D3D12_RESOURCE_DESC layout.
+        unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read() }
+    };
+    let bytes = |d: &ResourceDesc| {
+        SIZES.with_borrow_mut(|sizes| {
+            if let Some(&size) = sizes.get(d) {
+                return Some(size);
+            }
+            // SAFETY: the device and description are live.
+            let size = unsafe { host.device.GetResourceAllocationInfo(0, &[native(d)]).SizeInBytes };
+            if size == 0 || size == u64::MAX {
+                return None;
+            }
+            if sizes.len() >= 256 {
+                sizes.clear();
+            }
+            sizes.insert(*d, size);
+            Some(size)
+        })
+    };
+    let mut twin = twin_colour_desc(desc, stencil);
+    let colour = bytes(&twin)?;
+    if addressed {
+        return Some(colour);
+    }
+    let base = host_desc(desc);
+    let mut total = colour.checked_add(bytes(&base)?)?;
+    if stencil {
+        twin.format = if (118..=120).contains(&desc.format) { 53 } else { 39 };
+        total = total.checked_add(bytes(&twin)?)?;
+        let planes = u32::from(base.mip_levels) * u32::from(base.depth_or_array_size);
+        let mut width = 0;
+        // SAFETY: the stencil subresources follow all depth slices in the
+        // actual host description. The array slices are never collapsed.
+        unsafe {
+            host.device.GetCopyableFootprints(&native(&base), planes, planes, 0, None, None, None, Some(&mut width));
+        }
+        if width == 0 || width == u64::MAX {
+            return None;
+        }
+        let scratch = ResourceDesc {
+            dimension: BUFFER, alignment: 0, width: width.max(1), height: 1, depth_or_array_size: 1,
+            mip_levels: 1, format: 0, sample_count: 1, sample_quality: 0, layout: 1, flags: 4,
+        };
+        total = total.checked_add(bytes(&scratch)?)?;
+    }
+    Some(total)
+}
+
+fn texture_ahead_reserve(bytes: u64) -> Result<(), &'static str> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !crate::cardmem::has_card_headroom(AHEAD_LIMIT) {
+        return Err("vram_headroom");
+    }
+    let next = reserve_texture_bytes(&AHEAD_BYTES, bytes).ok_or("staging_cap")?;
+    texture_ahead_worker::STAGING_PEAK.fetch_max(next, Relaxed);
+    Ok(())
+}
+
+fn reserve_texture_bytes(counter: &std::sync::atomic::AtomicU64, bytes: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    counter.fetch_update(Relaxed, Relaxed, |current| {
+        current.checked_add(bytes).filter(|&next| next <= AHEAD_LIMIT)
+    }).ok().map(|previous| previous + bytes)
+}
+
+pub(crate) fn depth_texture_uav_declared(this: This) {
+    if this.is_null() || !texture_ahead_worker::view_retry() {
+        return;
+    }
+    let r = resource(this);
+    if r.host.texture_ahead_at_view.get().is_some() || twin_stencil(&r.desc).is_none() {
+        return;
+    }
+    if r.host.texture_ahead.as_ref().is_some_and(|ticket| {
+        !ticket.state.try_lock().is_ok_and(|state| matches!(*state, TextureAheadState::Refused(_)))
+    }) {
+        return;
+    }
+    // Keep first use and a retry from publishing concurrently. A busy writer
+    // already owns first use, so there is no reason to queue anything.
+    if let Ok(made) = r.host.made.try_read()
+        && made.is_none() && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        r.host.texture_ahead_at_view.get_or_init(|| {
+            let job = TextureAhead::queue(r);
+            if let Err(reason) = &job {
+                texture_ahead_worker::miss("uav_retry", reason);
+            }
+            job.ok()
+        });
+    }
+}
+
+impl TextureAhead {
+    fn queue(r: &Resource) -> Result<std::sync::Arc<Self>, &'static str> {
+        use std::sync::{Arc, OnceLock};
+        use std::sync::atomic::Ordering::Relaxed;
+        use texture_ahead_worker as stats;
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("LARP_DEPTH_TEXTURE_AHEAD").as_deref() != Ok("0")) {
+            return Err("disabled");
+        }
+        let stencil = twin_stencil(&r.desc).ok_or("unsupported_format_or_samples")?;
+        if !texture_ahead_shape_supported(&r.desc, stats::array_staging()) {
+            return Err("unsupported_shape");
+        }
+        crate::host::host_if_initialized().ok_or("device_not_ready")?;
+        let sender = stats::sender().ok_or("worker_unavailable")?;
+        let desc = r.desc;
+        let addressed = matches!(r.backing, Backing::Address(_));
+        let exact = stats::exact_charge();
+        let single_first = stats::single_first();
+        let array = desc.depth_or_array_size > 1;
+        let reserve_on_worker = exact || single_first;
+        let bytes = if reserve_on_worker {
+            if !crate::cardmem::has_card_headroom(AHEAD_LIMIT) {
+                return Err("vram_headroom");
+            }
+            0
+        } else {
+            let bytes = texture_ahead_charge(&desc).ok_or("legacy_estimate_too_large")?;
+            texture_ahead_reserve(bytes)?;
+            bytes
+        };
+        let ticket = Arc::new(Self {
+            state: std::sync::Mutex::new(TextureAheadState::Queued),
+            bytes: std::sync::atomic::AtomicU64::new(bytes),
+            colour_desc: addressed.then(|| twin_colour_desc(&desc, stencil)),
+            array_slices: desc.depth_or_array_size,
+        });
+        let weak = Arc::downgrade(&ticket);
+        let clear = r.host.clear;
+        let layout = crate::barriers::made_in(r.host.layout, true);
+        let casts = (!addressed).then(|| r.host.casts.clone());
+        sender.submit(array, weak.clone(), Box::new(move || {
+            let Some(ticket) = weak.upgrade() else { return };
+            if !matches!(*ticket.state.lock().unwrap_or_else(|e| e.into_inner()), TextureAheadState::Queued) {
+                return;
+            }
+            let charge = if exact {
+                let _timing = stats::timing("allocation_size_query");
+                // Start with the driver sizing for the normal descriptors.
+                // A cast list can affect a private allocation's size. Keep
+                // its conservative legacy charge if it is larger.
+                texture_ahead_exact_bytes(&desc, stencil, addressed)
+                    .map(|size| {
+                        if !addressed && casts.as_ref().is_some_and(|c| !c.is_empty()) {
+                            size.max(texture_ahead_charge(&desc).unwrap_or(AHEAD_LIMIT))
+                        } else {
+                            size
+                        }
+                    })
+                    .ok_or("driver_size_unavailable")
+            } else if reserve_on_worker {
+                texture_ahead_charge(&desc).ok_or("legacy_estimate_too_large")
+            } else {
+                Ok(0)
+            }.and_then(|size| {
+                if !reserve_on_worker {
+                    return Ok(0);
+                }
+                if size > AHEAD_LIMIT {
+                    return Err("staging_cap");
+                }
+                match texture_ahead_reserve(size) {
+                    Err("staging_cap") if single_first && !array => {
+                        stats::make_room_for_single(size);
+                        texture_ahead_reserve(size)?;
+                    }
+                    result => result?,
+                }
+                Ok(size)
+            });
+            let mut state = ticket.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(*state, TextureAheadState::Queued) {
+                // Demand was able to claim the ticket while sizing.
+                if let Ok(bytes) = charge {
+                    AHEAD_BYTES.fetch_sub(bytes, Relaxed);
+                }
+                return;
+            }
+            match charge {
+                Ok(bytes) if reserve_on_worker => {
+                    ticket.bytes.store(bytes, Relaxed);
+                    stats::record("admission_bytes", if addressed { "colour_only" } else { "private" }, bytes);
+                }
+                Err(reason) => {
+                    *state = TextureAheadState::Refused(reason);
+                    stats::miss("worker_refused", reason);
+                    return;
+                }
+                _ => {}
+            }
+            let mut ready = PreparedTexture::default();
+            if let Some(casts) = casts {
+                let clear = clear.as_ref().map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast());
+                ready.backing = host_texture(&desc, layout, clear, Some(&casts), 0);
+                if let Some((texture, _)) = &ready.backing {
+                    ready.twin = twin_texture(&desc, texture, None);
+                }
+            } else {
+                // The game address pool is resolved only when the base is
+                // first needed. The independent colour twin can be made now.
+                ready.colour = twin_colour(&desc, stencil);
+            }
+            if ready.backing.is_some() || ready.colour.is_some() {
+                stats::MADE.fetch_add(1, Relaxed);
+                if ticket.array_slices > 1 {
+                    stats::ARRAYS_PREPARED.fetch_add(1, Relaxed);
+                }
+                *state = TextureAheadState::Ready(ready);
+                if single_first && array {
+                    stats::remember_array(&ticket);
+                }
+            } else {
+                *state = TextureAheadState::Refused("device_creation_failed");
+                stats::miss("worker_refused", "device_creation_failed");
+                ticket.release_charge();
+            }
+        }))?;
+        stats::QUEUED.fetch_add(1, Relaxed);
+        Ok(ticket)
+    }
+
+    fn displace_unpublished_array(&self) -> Option<(PreparedTexture, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.array_slices <= 1 {
+            return None;
+        }
+        let mut state = self.state.try_lock().ok()?;
+        if !matches!(*state, TextureAheadState::Ready(_)) {
+            return None;
+        }
+        let prior = std::mem::replace(&mut *state, TextureAheadState::Refused("array_yielded_to_single"));
+        let TextureAheadState::Ready(ready) = prior else { unreachable!() };
+        Some((ready, self.bytes.swap(0, Relaxed)))
+    }
+
+    fn take_at(&self, declared: Option<std::time::Instant>) -> Option<PreparedTexture> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use texture_ahead_worker as stats;
+        let start = std::time::Instant::now();
+        let (mut state, busy) = match self.state.try_lock() {
+            Ok(state) => (state, false),
+            Err(std::sync::TryLockError::Poisoned(err)) => (err.into_inner(), false),
+            Err(std::sync::TryLockError::WouldBlock) =>
+                (self.state.lock().unwrap_or_else(|e| e.into_inner()), true),
+        };
+        let wait = start.elapsed().as_micros() as u64;
+        if busy {
+            stats::record("first_use", "worker_busy", wait);
+        }
+        stats::WAIT_US.fetch_add(wait, Relaxed);
+        stats::MAX_WAIT_US.fetch_max(wait, Relaxed);
+        let result = std::mem::replace(&mut *state, TextureAheadState::Claimed);
+        self.release_charge();
+        if let TextureAheadState::Ready(ready) = result {
+            if ready.backing.is_some() {
+                stats::BASE_USED.fetch_add(1, Relaxed);
+            } else if ready.colour.is_some() {
+                stats::COLOUR_USED.fetch_add(1, Relaxed);
+            }
+            if self.array_slices > 1 {
+                stats::ARRAYS_USED.fetch_add(1, Relaxed);
+            }
+            Some(ready)
+        } else {
+            stats::INLINE.fetch_add(1, Relaxed);
+            let age_us = declared.map_or(0, |at| at.elapsed().as_micros() as u64);
+            match result {
+                TextureAheadState::Queued => stats::record("inline_age_us", "demand_before_worker_ready", age_us),
+                TextureAheadState::Refused(reason) => stats::record("inline_age_us", reason, age_us),
+                _ => {}
+            }
+            None
+        }
+    }
+
+    fn release_charge(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        AHEAD_BYTES.fetch_sub(self.bytes.swap(0, Relaxed), Relaxed);
+    }
+}
+
+impl Drop for TextureAhead {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let TextureAheadState::Ready(prepared) = state
+            && let Some(desc) = self.colour_desc
+            && let Some(texture) = prepared.colour.take()
+            && texture_ahead_worker::keep_pristine(desc, texture, *self.bytes.get_mut())
+        {
+            // The charge follows the untouched allocation into the pool.
+            *self.bytes.get_mut() = 0;
+        }
+        self.release_charge();
+    }
+}
+
+#[cfg(test)]
+mod texture_ahead_tests {
+    use super::*;
+
+    #[test]
+    fn texture_ahead_array_gate_and_charge_preserve_the_full_shape() {
+        let mut desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 1920,
+            height: 1080,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 44,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 6,
+        };
+        assert_eq!(twin_stencil(&desc), Some(true));
+        assert!(texture_ahead_charge(&desc).is_some());
+        let stencil_colour = twin_colour_desc(&desc, true);
+        assert_eq!(stencil_colour.format, 60);
+        assert_eq!(stencil_colour.flags, 4);
+        desc.format = 39;
+        assert_eq!(twin_stencil(&desc), Some(false));
+        let depth_colour = twin_colour_desc(&desc, false);
+        assert_eq!(depth_colour.format, 39);
+        assert_ne!(stencil_colour, depth_colour);
+        desc.width += 1;
+        assert_ne!(depth_colour, twin_colour_desc(&desc, false));
+        desc.depth_or_array_size = 4;
+        assert!(!texture_ahead_shape_supported(&desc, false));
+        assert!(texture_ahead_shape_supported(&desc, true));
+        assert_eq!(twin_colour_desc(&desc, false).depth_or_array_size, 4);
+        assert_eq!(texture_ahead_charge(&desc), None);
+        desc.width = 768;
+        desc.height = 768;
+        desc.depth_or_array_size = 6;
+        assert!(texture_ahead_charge(&desc).is_some());
+        desc.mip_levels = 2;
+        assert!(!texture_ahead_shape_supported(&desc, true));
+        desc.mip_levels = 1;
+        desc.sample_count = 2;
+        assert!(!texture_ahead_shape_supported(&desc, true));
+        desc.depth_or_array_size = 1;
+        desc.width = u64::MAX;
+        assert_eq!(texture_ahead_charge(&desc), None);
+        desc.sample_count = 2;
+        assert_eq!(twin_stencil(&desc), None);
+    }
+
+    #[test]
+    fn texture_ahead_backlog_holds_the_measured_burst() {
+        use std::sync::mpsc;
+        let (old, _old_rx) = mpsc::sync_channel(texture_ahead_worker::pending_limit(false));
+        for request in 0..8 {
+            old.try_send(request).unwrap();
+        }
+        assert!(matches!(old.try_send(8), Err(mpsc::TrySendError::Full(8))));
+
+        let (new, new_rx) = mpsc::sync_channel(texture_ahead_worker::pending_limit(true));
+        for request in 0..314 {
+            new.try_send(request).unwrap();
+        }
+        assert_eq!(new_rx.try_iter().collect::<Vec<_>>(), (0..314).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn texture_ahead_single_first_gives_pending_singles_queue_priority() {
+        use std::sync::{Arc, Mutex, Weak};
+
+        let queue = texture_ahead_worker::Priority::new(3);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let job = |number| {
+            let observed = Arc::clone(&observed);
+            Box::new(move || observed.lock().unwrap().push(number)) as texture_ahead_worker::Job
+        };
+        queue.push(true, Weak::new(), job(1)).unwrap();
+        queue.push(true, Weak::new(), job(2)).unwrap();
+        queue.push(false, Weak::new(), job(3)).unwrap();
+        assert_eq!(queue.push(true, Weak::new(), job(5)), Err("queue_full"));
+        queue.push(false, Weak::new(), job(4)).unwrap();
+
+        for _ in 0..3 {
+            queue.take()();
+        }
+        assert_eq!(*observed.lock().unwrap(), [3, 4, 1]);
+    }
+
+    #[test]
+    fn texture_ahead_reclaims_only_unpublished_array_backing() {
+        use std::sync::{Mutex, atomic::AtomicU64};
+        let array = TextureAhead {
+            state: Mutex::new(TextureAheadState::Ready(PreparedTexture::default())),
+            bytes: AtomicU64::new(8 * 1024 * 1024),
+            colour_desc: None,
+            array_slices: 6,
+        };
+        let (_, bytes) = array.displace_unpublished_array().unwrap();
+        assert_eq!(bytes, 8 * 1024 * 1024);
+        assert!(array.take_at(None).is_none());
+        assert!(array.displace_unpublished_array().is_none());
+
+        let single = TextureAhead {
+            state: Mutex::new(TextureAheadState::Ready(PreparedTexture::default())),
+            bytes: AtomicU64::new(0),
+            colour_desc: None,
+            array_slices: 1,
+        };
+        assert!(single.displace_unpublished_array().is_none());
+        assert!(single.take_at(None).is_some());
+    }
+
+    #[test]
+    fn texture_ahead_backlog_cannot_raise_the_residency_cap() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let bytes = AtomicU64::new(0);
+        let attempts = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    if reserve_texture_bytes(&bytes, 16 * 1024 * 1024).is_some() {
+                        attempts.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(bytes.load(Relaxed), AHEAD_LIMIT);
+        assert_eq!(attempts.load(Relaxed), 8);
+        assert_eq!(reserve_texture_bytes(&bytes, 1), None);
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn texture_ahead_array_twins_keep_every_slice_on_the_device() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: output is ours. A missing device fails the hardware test.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        for (format, slice_count) in [(39, 6), (44, 3)] {
+            let desc = ResourceDesc {
+                dimension: 3, alignment: 0, width: 64, height: 64, depth_or_array_size: slice_count,
+                mip_levels: 1, format, sample_count: 1, sample_quality: 0, layout: 0, flags: 6,
+            };
+            assert!(texture_ahead_shape_supported(&desc, true));
+            let stencil = twin_stencil(&desc).unwrap();
+            let colour = twin_colour_desc(&desc, stencil);
+            let texture = allocate_twin_colour(&device, &colour, &heap).unwrap().unwrap();
+            // SAFETY: a live D3D12 texture and a query of the matching description.
+            let actual = unsafe { texture.GetDesc() };
+            assert_eq!(actual.DepthOrArraySize, slice_count);
+            assert_eq!(actual.MipLevels, 1);
+            assert_eq!(actual.Format.0 as u32, colour.format);
+            assert_eq!(actual.Flags, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let size = unsafe { device.GetResourceAllocationInfo(0, &[actual]).SizeInBytes };
+            assert!(size > 0 && size < AHEAD_LIMIT);
+            if stencil {
+                let depth = host_desc(&desc);
+                // SAFETY: ResourceDesc has the D3D12_RESOURCE_DESC layout.
+                let depth = unsafe { &*std::ptr::from_ref(&depth).cast::<D3D12_RESOURCE_DESC>() };
+                let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); usize::from(slice_count)];
+                let mut bytes = 0;
+                let slices = u32::from(slice_count);
+                // SAFETY: three stencil footprints follow the three depth slices.
+                unsafe {
+                    device.GetCopyableFootprints(
+                        depth, slices, slices, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut bytes),
+                    );
+                }
+                assert!(bytes > 0 && bytes != u64::MAX);
+                assert!(footprints.windows(2).all(|pair| pair[0].Offset < pair[1].Offset));
+            }
+        }
+    }
+
+    #[test]
+    fn texture_ahead_refusal_keeps_the_inline_fallback() {
+        let job = TextureAhead {
+            state: std::sync::Mutex::new(TextureAheadState::Refused("staging_cap")),
+            bytes: Default::default(),
+            colour_desc: None,
+            array_slices: 1,
+        };
+        assert!(job.take_at(None).is_none());
+        assert!(matches!(*job.state.lock().unwrap(), TextureAheadState::Claimed));
+    }
+
+    #[test]
+    fn texture_ahead_demand_claims_a_queued_job_once() {
+        let job = TextureAhead {
+            state: std::sync::Mutex::new(TextureAheadState::Queued),
+            bytes: Default::default(),
+            colour_desc: None,
+            array_slices: 1,
+        };
+        assert!(job.take_at(None).is_none());
+        assert!(matches!(*job.state.lock().unwrap(), TextureAheadState::Claimed));
+    }
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
@@ -1979,7 +2967,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let addressed = matches!(r.backing, Backing::Address(_));
+        let job = r.host.texture_ahead_at_view.get().and_then(Option::as_ref).or(r.host.texture_ahead.as_ref());
+        if let Some(declared) = r.host.texture_ahead_at {
+            texture_ahead_worker::first_use(r, declared, job.is_some());
+        }
+        let use_ahead = || job.and_then(|job| job.take_at(r.host.texture_ahead_at));
+        let mut prepared = if addressed { None } else { use_ahead() };
+        let backing = prepared.as_mut().and_then(|p| p.backing.take());
+        let Some((texture, casts)) =
+            backing.or_else(|| host_texture(&r.desc, layout, clear, Some(&r.host.casts), at))
+        else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1995,7 +2993,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
-        let twin = twin_texture(&r.desc, &texture);
+        if addressed {
+            prepared = use_ahead();
+        }
+        let twin = match prepared {
+            Some(PreparedTexture { twin: Some(twin), .. }) => Some(twin),
+            prepared => twin_texture(&r.desc, &texture, prepared.and_then(|p| p.colour)),
+        };
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -2600,6 +3604,8 @@ fn host_texture(
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
+    let _timing = (desc.flags & (DEPTH | UNORDERED) == DEPTH | UNORDERED)
+        .then(|| texture_ahead_worker::timing("base_texture"));
     if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
         DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2766,6 +3772,7 @@ fn host_texture(
                     None => crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t),
                 }
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                    let _timing = (desc.flags & 6 == 6).then(|| texture_ahead_worker::timing("base_residency"));
                     match &own_heap {
                         Some(h) => crate::residency::set_heap(&host.device, h, priority),
                         None => crate::residency::set_resource(&host.device, &t, priority),
@@ -2984,7 +3991,15 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
+    let mut resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
+    if !out.is_null() && desc.dimension != BUFFER && desc.flags & 6 == 6
+        && object::is(iid, &RESOURCE_IIDS)
+    {
+        match TextureAhead::queue(&resource) {
+            Ok(job) => resource.host.texture_ahead = Some(job),
+            Err(reason) => resource.host.texture_ahead_reason = Some(reason),
+        }
+    }
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
@@ -3024,6 +4039,11 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::RwLock::new(None),
+            texture_ahead: None,
+            texture_ahead_at_view: std::sync::OnceLock::new(),
+            texture_ahead_at: (desc.dimension != BUFFER && desc.flags & 6 == 6 && texture_ahead_worker::diagnostics())
+                .then(std::time::Instant::now),
+            texture_ahead_reason: None,
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.

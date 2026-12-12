@@ -894,17 +894,17 @@ impl State {
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) -> Option<(bool, u32)> {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
-            return;
+            return None;
         };
         let slot = ((address - self.address(page)) / SLOT) as u32;
         if n == 0 || slot + n > 16 || address % SLOT != 0 {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x} do not lie in one small page; nothing is given back"
             ));
-            return;
+            return None;
         }
         if !self.small.contains_key(&page) {
             match self.blocks.get(&page) {
@@ -919,7 +919,7 @@ impl State {
                     breach(format_args!(
                         "{what}: {n} slots from {address:#x}, a page that is no small page; nothing is given back"
                     ));
-                    return;
+                    return None;
                 }
             }
         }
@@ -931,7 +931,7 @@ impl State {
                  given back",
                 s.used
             ));
-            return;
+            return None;
         }
         s.used &= !mask;
         // The buffers whose memory lies in the slots have their pieces
@@ -940,7 +940,7 @@ impl State {
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
-            return;
+            return Some((s.gpu, longest_free(s.used).1));
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
@@ -951,6 +951,7 @@ impl State {
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
         crate::texevents::unmapped(at, PAGE);
+        Some((s.gpu, 16))
     }
 }
 
@@ -964,95 +965,75 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
-/// Monotonic generation bumped by [`free_map`] after releasing the title's
-/// pager lock, waking any thread parked in [`backoff_refusal`].
-static FREE_GEN: AtomicU64 = AtomicU64::new(0);
-/// Count of threads currently parked inside [`backoff_refusal`], so
-/// [`notify_freed`] avoids taking [`FREE_WAIT`]'s mutex in the common case.
-static FREE_WAITERS: AtomicUsize = AtomicUsize::new(0);
-static FREE_WAIT: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+/// Waiting on the budget, the page arena, or a contiguous small-page run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Refusal {
+    Budget,
+    Arena,
+    Slots { gpu: bool, count: u32 },
+    Invalid,
+}
 
-/// Consecutive refusals on one thread without an intervening [`free_map`]
-/// before parking; short bursts (e.g. probing candidate LOD/mip sizes) return
-/// immediately with zero wait.
-const REFUSAL_SPIN_THRESHOLD: u32 = 16;
-/// Upper bound on a single refusal park if no [`free_map`] arrives sooner.
-const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+struct Wake {
+    generation: Mutex<u64>,
+    changed: Condvar,
+    waiters: AtomicUsize,
+}
 
-fn notify_freed() {
-    let next = FREE_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    if FREE_WAITERS.load(Ordering::SeqCst) != 0 {
-        let mut guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = next;
-        FREE_WAIT.1.notify_all();
+impl Wake {
+    const fn new() -> Self {
+        Self { generation: Mutex::new(0), changed: Condvar::new(), waiters: AtomicUsize::new(0) }
+    }
+
+    fn notify(&self) {
+        if self.waiters.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut generation = self.generation.lock().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
+        drop(generation);
+        self.changed.notify_all();
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct RefusalSpin {
-    epoch: u64,
-    streak: u32,
+static BUDGET_WAKE: Wake = Wake::new();
+static ARENA_WAKE: Wake = Wake::new();
+static SLOT_WAKE: [[Wake; 16]; 2] = [const { [const { Wake::new() }; 16] }; 2];
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+fn wake_for(reason: Refusal) -> &'static Wake {
+    match reason {
+        Refusal::Budget => &BUDGET_WAKE,
+        Refusal::Arena | Refusal::Invalid => &ARENA_WAKE,
+        Refusal::Slots { gpu, count } => &SLOT_WAKE[usize::from(gpu)][count as usize - 1],
+    }
 }
 
 thread_local! {
-    static REFUSAL_SPIN: std::cell::Cell<RefusalSpin> = const {
-        std::cell::Cell::new(RefusalSpin { epoch: 0, streak: 0 })
-    };
+    static REFUSAL_STREAK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn reset_refusal_spin() {
-    let epoch = FREE_GEN.load(Ordering::Acquire);
-    REFUSAL_SPIN.set(RefusalSpin { epoch, streak: 0 });
-}
-
-struct WaiterGuard;
-
-impl WaiterGuard {
-    fn enter() -> Self {
-        FREE_WAITERS.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for WaiterGuard {
-    fn drop(&mut self) {
-        FREE_WAITERS.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
-/// the pool budget is full (`g_xmem_pager_lock` contention + core burn). Must
-/// be called AFTER dropping [`Locked`] and [`state()`]. Wakes immediately if
-/// [`free_map`] releases any memory.
-fn backoff_refusal_with(backoff: Duration) {
-    if backoff.is_zero() {
+fn backoff_refusal(reason: Refusal) {
+    let streak = REFUSAL_STREAK.get().saturating_add(1);
+    REFUSAL_STREAK.set(streak);
+    if streak <= REFUSAL_SPIN_THRESHOLD {
         return;
     }
-    let epoch = FREE_GEN.load(Ordering::Acquire);
-    let mut spin = REFUSAL_SPIN.take();
-    if spin.epoch != epoch {
-        spin.epoch = epoch;
-        spin.streak = 1;
-        REFUSAL_SPIN.set(spin);
+    if reason == Refusal::Invalid {
+        std::thread::sleep(REFUSAL_BACKOFF);
         return;
     }
-    spin.streak = spin.streak.saturating_add(1);
-    REFUSAL_SPIN.set(spin);
-    if spin.streak <= REFUSAL_SPIN_THRESHOLD {
-        return;
-    }
-    let _waiter = WaiterGuard::enter();
-    let guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
-    if FREE_GEN.load(Ordering::SeqCst) == epoch {
-        let _ = FREE_WAIT
-            .1
-            .wait_timeout_while(guard, backoff, |_| FREE_GEN.load(Ordering::Acquire) == epoch)
-            .unwrap_or_else(|e| e.into_inner());
-    }
-}
-
-fn backoff_refusal() {
-    backoff_refusal_with(REFUSAL_BACKOFF);
+    let wake = wake_for(reason);
+    wake.waiters.fetch_add(1, Ordering::AcqRel);
+    let guard = wake.generation.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = *guard;
+    // A free before registration can cost at most one bounded park. Using
+    // the same mutex for the predicate and notification avoids a missed
+    // wake between checking the predicate and entering the wait.
+    let _ = wake.changed.wait_timeout_while(guard, REFUSAL_BACKOFF, |g| *g == generation)
+        .unwrap_or_else(|e| e.into_inner());
+    wake.waiters.fetch_sub(1, Ordering::Release);
 }
 
 /// Detaches the block under `STATE`, drops `STATE.lock()` while running `release`,
@@ -1111,12 +1092,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // both the title's lock and the state are released.
     drop(guard);
     drop(t);
-    if handed {
-        reset_refusal_spin();
-    } else {
-        backoff_refusal();
+    match handed {
+        Ok(()) => {
+            REFUSAL_STREAK.set(0);
+            true
+        }
+        Err(reason) => {
+            backoff_refusal(reason);
+            false
+        }
     }
-    handed
 }
 
 /// Allocates a resource map while the title's lock and allocator state guard
@@ -1128,7 +1113,7 @@ unsafe fn alloc_map_with_guard(
     t: &Locked,
     guard: &mut Option<std::sync::MutexGuard<'static, Option<State>>>,
     map: *mut u8,
-) -> bool {
+) -> Result<(), Refusal> {
     let mut rollback_block = |g: &mut Option<std::sync::MutexGuard<'static, Option<State>>>,
                               at: usize,
                               len: u64,
@@ -1161,7 +1146,7 @@ unsafe fn alloc_map_locked(t: &Locked, st: &mut State, map: *mut u8) -> bool {
     };
     let mut state_ref = st;
     // SAFETY: the caller's map and lock contract.
-    unsafe { alloc_map_impl(t, &mut state_ref, map, &mut with_state, &mut rollback_block) }
+    unsafe { alloc_map_impl(t, &mut state_ref, map, &mut with_state, &mut rollback_block) }.is_ok()
 }
 
 /// Shared resource-map allocator body.
@@ -1174,7 +1159,7 @@ unsafe fn alloc_map_impl<Ctx>(
     map: *mut u8,
     with_state: &mut impl FnMut(&mut Ctx, &mut dyn FnMut(&mut State)),
     rollback_block: &mut impl FnMut(&mut Ctx, usize, u64, Kind),
-) -> bool {
+) -> Result<(), Refusal> {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -1198,16 +1183,17 @@ unsafe fn alloc_map_impl<Ctx>(
             else {
                 t.starve();
                 refuse(REFUSED_BUDGET, s);
-                return false;
+                return Err(Refusal::Invalid);
             };
             blocks = total;
         }
     }
     if !t.allows(blocks) {
-        return false;
+        return Err(Refusal::Budget);
     }
     t.set_used(t.used() + blocks);
     let mut done = 0;
+    let mut refused = Refusal::Arena;
     with_state(ctx, &mut |st| {
         for (i, &s) in sizes.iter().enumerate() {
             let gpu = i >= virtuals;
@@ -1216,7 +1202,14 @@ unsafe fn alloc_map_impl<Ctx>(
             } else {
                 st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
             };
-            let Some(at) = at else { break };
+            let Some(at) = at else {
+                if s < BIG {
+                    // Either a free run of the same class or a returned
+                    // page can allow the small allocation to proceed.
+                    refused = Refusal::Slots { gpu, count: slots_for(s) };
+                }
+                break;
+            };
             // SAFETY: as above.
             unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
             done += 1;
@@ -1239,7 +1232,7 @@ unsafe fn alloc_map_impl<Ctx>(
         }
         t.set_used(t.used() - blocks);
         add(REFUSED_MAPS, 1);
-        return false;
+        return Err(refused);
     }
     for (i, &s) in sizes.iter().enumerate() {
         let gpu = i >= virtuals;
@@ -1253,7 +1246,7 @@ unsafe fn alloc_map_impl<Ctx>(
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
-    true
+    Ok(())
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -1281,13 +1274,17 @@ pub unsafe fn free_map(map: *mut u8) {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
         return;
     }
+    let used_before = t.used();
+    let mut available_runs = [0u32; 2];
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         if let Some(st) = guard.as_mut().and_then(|g| g.as_mut()) {
-            trim(st, &t, at, size, kept);
+            if let Some((gpu, run)) = trim(st, &t, at, size, kept) {
+                available_runs[usize::from(gpu)] = run;
+            }
         }
         virtuals -= 1;
     } else if kept != 0 {
@@ -1304,7 +1301,10 @@ pub unsafe fn free_map(map: *mut u8) {
         let gpu = i >= first_physical;
         if size < BIG {
             if let Some(st) = guard.as_mut().and_then(|g| g.as_mut()) {
-                st.unslot(&t, at, slots_for(size), "a map's small chunk");
+                if let Some((gpu, run)) = st.unslot(&t, at, slots_for(size), "a map's small chunk") {
+                    let max = &mut available_runs[usize::from(gpu)];
+                    *max = (*max).max(run);
+                }
             }
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
@@ -1319,9 +1319,19 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    let released_pages = t.used() < used_before;
+    drop(guard);
     drop(t);
-    if virtuals + physicals > 0 || kept != 0 {
-        notify_freed();
+    if released_pages {
+        BUDGET_WAKE.notify();
+        ARENA_WAKE.notify();
+        available_runs = [16; 2];
+    }
+    for (gpu, max) in available_runs.into_iter().enumerate() {
+        // Avoid sending notifications when no caller can reuse these slots.
+        for wake in &SLOT_WAKE[gpu][..max as usize] {
+            wake.notify();
+        }
     }
 }
 
@@ -1329,18 +1339,18 @@ pub unsafe fn free_map(map: *mut u8) {
 /// (the title's release of a map with a page count): the 64 KiB pages past
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
+fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> Option<(bool, u32)> {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
     if size >= BIG {
         let Some(page) = st.page_of(at).filter(|&p| st.address(p) == at) else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
-            return;
+            return None;
         };
         let Some(b) = st.blocks.get(&page).copied() else {
             breach(format_args!("a trim of {at:#x}+{size:#x}, which is no block; nothing is given back"));
-            return;
+            return None;
         };
         if b.order != 0 || gone != 0 {
             // The title's trim writer trims chunks of at most 64 KiB, which
@@ -1350,12 +1360,12 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
                  chunk is kept whole",
                 1u32 << b.order
             ));
-            return;
+            return None;
         }
         if kept & 0xF != 0 {
-            st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
         }
-        return;
+        return None;
     }
     // A chunk of slots: the slots past the kept ones go back. Under 61441
     // bytes the title's own arithmetic would also give back a range of
@@ -1369,8 +1379,9 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
     }
+    None
 }
 
 /// Something the allocator was asked that does not match what it holds:
@@ -1425,9 +1436,19 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+// Monotonic across frame reports, which periodically drain the other counters.
+static BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn budget_refusals() -> u64 {
+    BUDGET_REFUSALS.load(Relaxed)
+}
+
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
+    if i == REFUSED_BUDGET {
+        BUDGET_REFUSALS.fetch_add(1, Relaxed);
+    }
     add(i, 1);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
 }
@@ -2061,45 +2082,19 @@ mod tests {
     }
 
     #[test]
-    fn refusal_backoff_skips_short_bursts_resets_and_wakes_on_free() {
-        reset_refusal_spin();
-        let t0 = Instant::now();
-        for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            backoff_refusal_with(Duration::from_millis(200));
-        }
-        assert!(t0.elapsed() < Duration::from_millis(50), "short bursts must not sleep");
-
-        // A successful allocation restores the fast burst budget.
-        reset_refusal_spin();
-        let t1 = Instant::now();
-        for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            backoff_refusal_with(Duration::from_millis(200));
-        }
-        assert!(t1.elapsed() < Duration::from_millis(50), "reset_refusal_spin must restore burst budget");
-
-        // An intervening free_map epoch bump also restores the fast burst budget.
-        notify_freed();
-        let t2 = Instant::now();
-        for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            backoff_refusal_with(Duration::from_millis(200));
-        }
-        assert!(t2.elapsed() < Duration::from_millis(50), "notify_freed must restore burst budget");
-
-        // Park a thread past the spin threshold and wake it promptly via notify_freed().
-        let handle = std::thread::spawn(|| {
-            reset_refusal_spin();
-            for _ in 0..REFUSAL_SPIN_THRESHOLD {
-                backoff_refusal_with(Duration::from_millis(500));
-            }
-            let wait_start = Instant::now();
-            backoff_refusal_with(Duration::from_millis(500));
-            wait_start.elapsed()
-        });
-        std::thread::sleep(Duration::from_millis(20));
-        notify_freed();
-        let waited = handle.join().expect("thread should join");
-        assert!(waited < Duration::from_millis(250), "notify_freed should wake waiter early (waited {waited:?})");
-        assert_eq!(FREE_WAITERS.load(Ordering::SeqCst), 0);
+    fn pager_wakes_only_the_matching_class_and_run() {
+        let cpu = wake_for(Refusal::Slots { gpu: false, count: 4 });
+        let gpu = wake_for(Refusal::Slots { gpu: true, count: 4 });
+        let larger = wake_for(Refusal::Slots { gpu: false, count: 5 });
+        assert!(!std::ptr::eq(cpu, gpu));
+        assert!(!std::ptr::eq(cpu, larger));
+        assert!(!std::ptr::eq(cpu, wake_for(Refusal::Budget)));
+        let isolated = Wake::new();
+        isolated.notify();
+        assert_eq!(*isolated.generation.lock().unwrap(), 0);
+        isolated.waiters.store(1, Ordering::Release);
+        isolated.notify();
+        assert_eq!(*isolated.generation.lock().unwrap(), 1);
     }
 
     #[test]

@@ -1248,6 +1248,43 @@ fn read<T: Copy>(desc: *const u8, offset: usize) -> T {
     unsafe { desc.add(offset).cast::<T>().read_unaligned() }
 }
 
+// The first DLSS context supplies the dimensions for a loading-screen FG
+// candidate. Its first real inputs must still match the candidate exactly.
+static LOADING_SIZES: OnceLock<([u32; 2], [u32; 2])> = OnceLock::new();
+
+pub(crate) fn loading_render(output: [u32; 2]) -> Option<[u32; 2]> {
+    let &(render, upscale) = LOADING_SIZES.get()?;
+    (upscale == output).then_some(render)
+}
+
+fn warm_upscaling(ctx: &Context) {
+    if ctx.max_render.contains(&0) || ctx.max_upscale.contains(&0)
+        || ctx.max_render[0] > ctx.max_upscale[0] || ctx.max_render[1] > ctx.max_upscale[1]
+        || LOADING_SIZES.set((ctx.max_render, ctx.max_upscale)).is_err()
+    {
+        return;
+    }
+    // Exposure inferred from an actual dispatch would make the speculative
+    // feature ambiguous. Warm only when creation explicitly asks for auto.
+    if ctx.flags & FFX_AUTO_EXPOSURE == 0 {
+        return;
+    }
+    let (Some(ngx), Some(host)) = (NGX.get(), crate::host::host_if_initialized()) else { return };
+    let start = std::time::Instant::now();
+    let feature = host.initialize_dlss(|list| {
+        let _held = lock();
+        make_feature(ngx, ctx, list.as_raw(), ctx.max_render, ctx.max_upscale, true)
+    });
+    match feature {
+        Ok(Some(feature)) => {
+            *ctx.feature.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(feature));
+            tracing::info!(warm_us = start.elapsed().as_micros() as u64, "DLSS upscaling warmed at context creation");
+        }
+        Ok(None) => tracing::info!("DLSS upscaling warmup declined"),
+        Err(error) => tracing::warn!(%error, "DLSS upscaling warmup did not complete"),
+    }
+}
+
 /// `ffxCreateContext(context, description, allocator)`: a context for the
 /// upscaler taken ([`upscaler_of`]), fixed for its life; with the title's
 /// own taken (the title took the FidelityFX path itself), for the default.
@@ -1293,6 +1330,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    if upscaler == DLSS {
+        warm_upscaling(&ctx);
+    }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
@@ -1448,6 +1488,7 @@ fn make_feature(
     auto_exposure: bool,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
+    let init_start = std::time::Instant::now();
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
@@ -1503,7 +1544,17 @@ fn make_feature(
     };
     memory("right before the DLSS feature is made");
     // SAFETY: an open host list, a map of the core's and its out pointer.
+    let create_start = std::time::Instant::now();
     let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    let created = create_start.elapsed();
+    tracing::info!(
+        frame = crate::frame::current(),
+        feature = "upscaling",
+        init_us = init_start.elapsed().as_micros() as u64,
+        ngx_create_us = created.as_micros() as u64,
+        success = succeeded(result) && !handle.is_null(),
+        "DLSS initialization timing"
+    );
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -1662,6 +1713,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    let first = (dispatch == 1).then(std::time::Instant::now);
+    let mut evaluate_us = None;
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -1766,7 +1819,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
+            let evaluate_start = first.map(|_| std::time::Instant::now());
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+            evaluate_us = evaluate_start.map(|start| start.elapsed().as_micros() as u64);
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
@@ -1817,6 +1872,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                  what it had (said once; counted)"
             );
         }
+    }
+    if let Some(start) = first {
+        tracing::info!(
+            frame = crate::frame::current(),
+            dispatch_us = start.elapsed().as_micros() as u64,
+            ?evaluate_us,
+            evaluated = code == FFX_OK,
+            "DLSS first upscaling dispatch timing"
+        );
     }
     code
 }

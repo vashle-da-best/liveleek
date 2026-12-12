@@ -967,7 +967,7 @@ fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
         let start = first.offset;
         let mut span = vec![0; (last.offset + u64::from(last.source_size) - start) as usize];
         let probe = Request { offset: start, source_size: span.len() as u32, ..**first };
-        if read_from(&probe, &mut span).is_ok() {
+        if recover_job(jobs[0].lane, jobs[0].seq, "merged read", || read_from(&probe, &mut span)).is_ok() {
             MERGED[0].fetch_add(1, Ordering::Relaxed);
             MERGED[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
             SPAN.set(Some((first.source as usize, start, span)));
@@ -981,10 +981,22 @@ fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
     say_merges();
 }
 
+/// Preserve the worker and report the fault through the request's normal
+/// completion path. The closure owns the request-side work, not scheduler state.
+fn recover_job<T>(lane: u64, seq: u64, phase: &'static str, run: impl FnOnce() -> Result<T, HRESULT>) -> Result<T, HRESULT> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!(lane, seq, phase, "DirectStorage request panicked");
+            Err(0x8000_4005u32 as HRESULT) // E_FAIL
+        }
+    }
+}
+
 /// Runs one job's request into its destination.
 fn run_one(scheduler: &'static Scheduler, job: &mut Job) -> Result<(), HRESULT> {
     stats::started(job.queued);
-    let result = execute(&job.request, job.into.as_ref());
+    let mut result = recover_job(job.lane, job.seq, "execute", || execute(&job.request, job.into.as_ref()));
     // Release source staging budget before synchronous mip landing so another
     // queued read can enter staging without waiting on GPU upload scheduling.
     if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1001,13 +1013,24 @@ fn run_one(scheduler: &'static Scheduler, job: &mut Job) -> Result<(), HRESULT> 
     // names a level whose copy is not queued. Its hold on the buffer's
     // memory goes with it.
     if let Some(into) = job.into.take() {
-        larp_gpu::mips::landed(into, result.is_ok());
+        if let Err(hr) = recover_job(job.lane, job.seq, "land mip", || {
+            larp_gpu::mips::landed(into, result.is_ok());
+            Ok(())
+        }) {
+            result = Err(hr);
+        }
     }
     stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
     // Release the file handle before taking the scheduler lock and before
     // Lanes::finish publishes status completion.
     job.request.release_file();
     result.map(drop)
+}
+
+#[test]
+fn a_panicking_storage_request_reports_failure_and_the_lane_can_continue() {
+    assert_eq!(recover_job::<()>(1, 2, "test", || panic!("request fault")), Err(0x8000_4005u32 as HRESULT));
+    assert_eq!(recover_job(1, 3, "test", || Ok(7)), Ok(7));
 }
 
 /// How often the merge counts are said, in seconds.

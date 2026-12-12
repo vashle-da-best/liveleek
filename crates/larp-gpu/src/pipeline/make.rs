@@ -76,6 +76,9 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Frame in which the first bounded wait began. A second draw on that
+    /// frame must not escalate to a full wait (#1642).
+    budget_wait_frame: AtomicU64,
     persistent_initializer: bool,
     /// Set (`SeqCst`) immediately after [`made`] is populated, paired with
     /// [`DONE_WAITERS`] so [`notify_done`] skips locking [`DONE`] with zero
@@ -121,6 +124,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            budget_wait_frame: AtomicU64::new(u64::MAX),
             done: AtomicBool::new(false),
             base: None,
         }
@@ -147,6 +151,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            budget_wait_frame: AtomicU64::new(u64::MAX),
             done: AtomicBool::new(false),
             base: Some(base.clone()),
         }
@@ -978,6 +983,11 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Read a completed pipeline without starting work or waiting for a worker.
+pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
+    p.made.get()?.as_ref()
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -1011,11 +1021,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if cull {
             wait_for(p, frame);
         } else {
+        let budget = pipeline_wait_budget();
+        let budget_wait_frame = p.budget_wait_frame.load(Ordering::Relaxed);
+        if budget.is_some() && !p.lasting() && p.base.is_none()
+            && budget_wait_frame == frame
+        {
+            warm::ask_ended(early);
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
+            budget_wait_frame != u64::MAX || p.dropped_once.load(Ordering::Relaxed),
+            budget,
             quad_variant_waits(),
         ) {
             BudgetedWait::SkipQuadVariant => {
@@ -1025,13 +1043,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 // budget so normal pipelines keep the full budget.
             }
             BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                if p.budget_wait_frame.compare_exchange(
+                    u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed,
+                ).is_ok() {
+                    wait_budgeted(p, frame, budget);
                 }
+                // The marker allows a full wait next frame if still needed.
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
@@ -1045,7 +1062,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     let async_ok = should_skip_wait_in_play(
                         p.lasting(),
                         world_loaded(),
-                        p.dropped_once.load(Ordering::Relaxed),
+                        budget_wait_frame != u64::MAX || p.dropped_once.load(Ordering::Relaxed),
                         async_pipelines_opt_in(),
                     );
                     if async_ok {

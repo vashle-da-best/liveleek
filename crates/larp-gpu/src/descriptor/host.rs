@@ -968,6 +968,16 @@ fn free_run(taken: &[u64], n: usize, from: usize, to: usize) -> Option<usize> {
     None
 }
 
+/// Preserve the preferred starting slot. The second scan can extend past
+/// that slot to finish a run that starts before it, but cannot wrap the heap.
+fn dynamic_free_run(taken: &[u64], n: usize, next: usize, len: usize) -> Option<usize> {
+    free_run(taken, n, next, len).or_else(|| {
+        (next != 0)
+            .then(|| free_run(taken, n, 0, len.min(next.saturating_add(n - 1))))
+            .flatten()
+    })
+}
+
 /// Sets (`take`) or clears the bits `[first, first + n)` of `taken`: how
 /// many it flipped.
 fn set_run(taken: &mut [u64], first: usize, n: usize, take: bool) -> u32 {
@@ -1424,8 +1434,9 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start, a word at a time (#888).
-        let found = if enough { free_run(taken, n, *next as usize, self.dynamic as usize).or_else(|| free_run(taken, n, 0, *next as usize)) } else { None };
+        let found = enough
+            .then(|| dynamic_free_run(taken, n, *next as usize, self.dynamic as usize))
+            .flatten();
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -8609,6 +8620,13 @@ mod bitset_tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn dynamic_run_can_cross_the_cursor_but_not_the_heap_end() {
+        assert_eq!(super::dynamic_free_run(&[0b1100_0011], 4, 4, 8), Some(2));
+        assert_eq!(super::dynamic_free_run(&[0b0011_1100], 4, 6, 8), None);
+        assert_eq!(super::dynamic_free_run(&[0], 2, 4, 8), Some(4));
     }
 
     #[test]
