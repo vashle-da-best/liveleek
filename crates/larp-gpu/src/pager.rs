@@ -198,6 +198,39 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     scaled & !0xFFFF
 }
 
+/// The card's memory each DLSS feature asked for takes outside the title's
+/// streaming, as measured in the 1.3.10 run on an RTX 5070 at 3440x1440
+/// (render 1728x720): frame generation's pool 379 MB; Ray Reconstruction
+/// about 400 MB (no pool's growth against the run without it, rough).
+const FG_ROOM: u64 = 384 << 20;
+const RR_ROOM: u64 = 384 << 20;
+/// The automatic target is never lowered below this by [`features_room`].
+const ROOM_FLOOR: u64 = 1536 << 20;
+
+/// The automatic category target `auto` less the room of the features on
+/// (1.3.11): on a card under 14 GiB the automatic target was sized for the
+/// title alone, and with RR and frame generation on the card's use passed
+/// its budget when the title's demand rose (1.3.10 run, 06:17).
+fn features_room(auto: u64, rr: bool, fg: bool) -> u64 {
+    let room = if rr { RR_ROOM } else { 0 } + if fg { FG_ROOM } else { 0 };
+    if room == 0 {
+        return auto;
+    }
+    auto.saturating_sub(room).max(ROOM_FLOOR.min(auto)) & !0xFFFF
+}
+
+fn rr_wanted() -> bool {
+    larp_core::switch::on("LARP_RAY_RECONSTRUCTION")
+}
+
+/// `LARP_FRAME_GENERATION` asks for generated pictures (anything but unset,
+/// `off`, `0`, `1x`).
+fn fg_wanted() -> bool {
+    std::env::var("LARP_FRAME_GENERATION")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "off" | "0" | "1x" | "false" | "no"))
+        .unwrap_or(false)
+}
+
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
 /// launch asked for none and the adapter's dedicated
@@ -233,6 +266,23 @@ fn lower_categories() {
     if asked == 0 {
         return;
     }
+    // (Only the automatic target: one asked for stands as asked.)
+    let asked = if source == "--stream-budget" {
+        asked
+    } else {
+        let (rr, fg) = (rr_wanted(), fg_wanted());
+        let less = features_room(asked, rr, fg);
+        if less != asked {
+            tracing::info!(
+                ray_reconstruction = rr,
+                frame_generation = fg,
+                from_mb = asked >> 20,
+                to_mb = less >> 20,
+                "streamed memory: the automatic category target leaves room for the DLSS features the launch asked for"
+            );
+        }
+        less
+    };
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
@@ -248,6 +298,7 @@ fn lower_categories() {
     // SAFETY: init is paused in the pager's open, before any hand-out;
     // the resolved counters and ten categories are live title memory.
     let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
+    *BASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(categories.map(|c| c[1]));
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
@@ -284,6 +335,66 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         }
     }
     Some(categories)
+}
+
+/// The category budgets the squeeze scales from ([`squeeze`]): those
+/// [`lower_categories`] set, or the title's own read at the first squeeze.
+static BASE: Mutex<Option<[u64; CATEGORIES]>> = Mutex::new(None);
+/// The squeeze's level now, 0 none ([`SQUEEZE_PERCENT`]).
+static SQUEEZE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The share of [`BASE`] each squeeze level leaves the title.
+const SQUEEZE_PERCENT: [u64; 3] = [100, 85, 70];
+/// The deepest level.
+pub(crate) const SQUEEZE_MOST: u8 = (SQUEEZE_PERCENT.len() - 1) as u8;
+
+/// The squeeze's level now (`crate::hitch`).
+pub(crate) fn squeeze_level() -> u8 {
+    SQUEEZE.load(Relaxed)
+}
+
+/// The budgets of level `level` from `base`, each on 64 KiB.
+fn squeezed(base: &[u64; CATEGORIES], level: u8) -> [u64; CATEGORIES] {
+    let pct = SQUEEZE_PERCENT[usize::from(level.min(SQUEEZE_MOST))];
+    base.map(|b| ((u128::from(b) * u128::from(pct) / 100) as u64) & !0xFFFF)
+}
+
+/// Sets the title's category budgets to level `level` of [`BASE`]
+/// (`crate::cardmem`'s squeeze, 1.3.12), `f` the figures that moved it.
+///
+/// The budgets are ten eight-byte words in the title's image, which its
+/// streaming fit reads as it runs: each is written whole, as
+/// [`lower_categories`] writes them at init, and the title's lock is not
+/// taken (this runs at a frame's begin, on a thread that may hold it). The
+/// fit lowers the level caps of the lowest-priority owners of a category
+/// over its budget; required loads are admitted as before (the native pool
+/// is not touched).
+pub(crate) fn squeeze(level: u8, f: crate::cardmem::Figures) {
+    let Some(t) = TITLE.get() else { return };
+    if t.categories == 0 {
+        return;
+    }
+    let mut base = BASE.lock().unwrap_or_else(|e| e.into_inner());
+    let base = *base.get_or_insert_with(|| {
+        // SAFETY: the title's ten budgets, eight bytes each, in its image.
+        std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() })
+    });
+    let to = squeezed(&base, level);
+    for (i, v) in to.iter().enumerate() {
+        // SAFETY: as above; an aligned eight-byte store, never seen torn.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*v) };
+    }
+    SQUEEZE.store(level.min(SQUEEZE_MOST), Relaxed);
+    let mb = |v: &[u64; CATEGORIES]| v.iter().map(|b| format!("{:.0}", *b as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    tracing::info!(
+        level,
+        percent = SQUEEZE_PERCENT[usize::from(level.min(SQUEEZE_MOST))],
+        used_mb = f.used >> 20,
+        budget_mb = f.budget >> 20,
+        target_mb = f.target() >> 20,
+        "streamed memory: the title's category budgets set to {} MB (from {} MB) (LARP_STREAM_SQUEEZE)",
+        mb(&to),
+        mb(&base)
+    );
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1912,6 +2023,29 @@ mod tests {
             assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 0);
             assert_eq!(map, before);
         });
+    }
+
+    #[test]
+    fn squeeze_levels_scale_the_base_budgets() {
+        const MIB: u64 = 1 << 20;
+        let base = [881 * MIB, 117 * MIB, 95 * MIB, 38 * MIB, 47 * MIB, 30 * MIB, 4 * MIB, 30 * MIB, MIB / 2, 0];
+        assert_eq!(squeezed(&base, 0), base.map(|b| b & !0xFFFF));
+        let s1 = squeezed(&base, 1);
+        assert_eq!(s1[0], (881 * MIB * 85 / 100) & !0xFFFF);
+        assert_eq!(s1[9], 0);
+        assert_eq!(squeezed(&base, 9), squeezed(&base, SQUEEZE_MOST));
+        assert!(squeezed(&base, 2)[0] < s1[0]);
+    }
+
+    #[test]
+    fn features_room_lowers_the_automatic_target_for_rr_and_fg_down_to_a_floor() {
+        const MIB: u64 = 1 << 20;
+        let auto = 2962 * MIB;
+        assert_eq!(features_room(auto, false, false), auto);
+        assert_eq!(features_room(auto, true, false), (auto - RR_ROOM) & !0xFFFF);
+        assert_eq!(features_room(auto, true, true), (auto - RR_ROOM - FG_ROOM) & !0xFFFF);
+        assert_eq!(features_room(1800 * MIB, true, true), ROOM_FLOOR);
+        assert_eq!(features_room(1000 * MIB, true, true), 1000 * MIB);
     }
 
     #[test]

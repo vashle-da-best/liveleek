@@ -2,9 +2,9 @@
 
 <p align="center"><img src="Liveleek-logo.png" alt="Liveleek" width="560"></p>
 
-Liveleek is a Windows x64 launcher and NVIDIA-focused build of the [LarpCity Xbox Series compatibility layer](https://github.com/larpcity/larp). Choose a Series X or Series S profile, tune display and NVIDIA rendering options, and keep saves and shader caches on the drives you choose. This release is **1.3.10.kangaroo**.
+Liveleek is a Windows x64 launcher and NVIDIA-focused build of the [LarpCity Xbox Series compatibility layer](https://github.com/larpcity/larp). Choose a Series X or Series S profile, tune display and NVIDIA rendering options, and keep saves and shader caches on the drives you choose. This release is **1.3.12.kangaroo**.
 
-[Download the release](https://github.com/vashle-da-best/liveleek/releases/tag/1.3.10.kangaroo) · [Launcher guide](docs/liveleek-launcher.md) · [Patch notes and known issues](RELEASE-NOTES-1.3.10.kangaroo.md) · [Runtime options](docs/environment-variables.md)
+[Download the release](https://github.com/vashle-da-best/liveleek/releases/tag/1.3.12.kangaroo) · [Launcher guide](docs/liveleek-launcher.md) · [Patch notes and known issues](RELEASE-NOTES-1.3.12.kangaroo.md) · [Runtime options](docs/environment-variables.md)
 
 ## First run
 
@@ -36,4 +36,4 @@ Close the game. Use **Updates → Apply update** with the **UPDATE** ZIP and its
 
 Liveleek is based on LarpCity, descended from VIctory and CNF's larp. This release adapts specific ideas from Vodka, including pressure-aware texture packing and bounded pipeline work. See the [source audit](docs/vodka-source-audit.md), [upstream notes](README-LarpCity.md), [source identity](SOURCE-COMMIT.txt), and [license](LICENSE).
 
-The runtime uses Rust 1.98.1 on Windows x64 with Visual Studio C++ Build Tools and the Windows SDK. From the repository root, set `$env:LARP_BUILD = '1.3.10.kangaroo'` and run `cargo +1.98.1 build --locked --release -p larp`. The runtime output is `target/release/larp.exe`. Use the Windows x64 release's matching replacement shaders for a run. To publish the launcher from source, install the .NET 10 SDK and run `./launcher/Build.ps1 -OutputDirectory ./launcher-build`. This runs the launcher and Photino bridge self-tests.
+The runtime uses Rust 1.98.1 on Windows x64 with Visual Studio C++ Build Tools and the Windows SDK. From the repository root, set `$env:LARP_BUILD = '1.3.12.kangaroo'` and run `cargo +1.98.1 build --locked --release -p larp`. The runtime output is `target/release/larp.exe`. Use the Windows x64 release's matching replacement shaders for a run. To publish the launcher from source, install the .NET 10 SDK and run `./launcher/Build.ps1 -OutputDirectory ./launcher-build`. This runs the launcher and Photino bridge self-tests.

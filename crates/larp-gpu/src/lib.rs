@@ -73,6 +73,7 @@ pub mod fsr;
 mod fsrfg;
 mod mvfg;
 mod rrguide;
+mod hitch;
 pub mod capture;
 pub mod console;
 pub mod copyback;

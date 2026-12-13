@@ -1994,6 +1994,14 @@ struct Stored {
 }
 
 static KEPT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The kept textures' bytes at the store's last look (`Store::sync_flags`),
+/// read with no lock by the texture pressure (`crate::cardmem`).
+static KEPT_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// The kept textures' bytes at the store's last look, with no lock.
+pub(crate) fn kept_bytes_seen() -> u64 {
+    KEPT_SEEN.load(Relaxed)
+}
 static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[derive(Clone, Copy)]
@@ -2079,6 +2087,7 @@ struct Store {
 impl Store {
     fn sync_flags(&self) {
         KEPT_NONEMPTY.store(!self.kept.is_empty(), Relaxed);
+        KEPT_SEEN.store(self.kept_bytes, Relaxed);
     }
 
     /// The texture of `name` for a change of a handle of description `key`

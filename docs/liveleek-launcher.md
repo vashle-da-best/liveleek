@@ -12,6 +12,8 @@ Choose Xbox Series X or Xbox Series S in the profile selector. Check the readine
 - Fresh installs start with upscaling, frame generation, adaptive texture pressure and Ray Reconstruction disabled. To use DLSS, add the supported production DLLs under the DLSS folder, select DLSS, then restart the game. To try Ray Reconstruction, enable RT and DLSS first, add `nvngx_dlssd.dll`, then enable the Ray Reconstruction option. If NGX rejects it, check **Activity** for the fallback reason.
 - Updating keeps saved settings and Advanced overrides. If you previously enabled an experiment, turn it off in the launcher or remove its entry under **Advanced** to return to the release defaults.
 
+With adaptive texture pressure enabled, 1.3.12 can temporarily lower streaming targets during sustained VRAM pressure. Set `LARP_STREAM_SQUEEZE=0` in **Advanced** to disable that response while keeping texture pressure enabled. The bounded hitch recorder is on by default and can be turned off with `LARP_HITCH_LOG=0`.
+
 ## Setup and Game files
 
 **Setup** detects hardware and offers optional Windows/NVIDIA setup actions. Review each action before applying it. Actions marked as administrator-level can cause a UAC prompt. Set your actual VRAM when entering it manually. Use a current driver and verify the dedicated GPU in Windows Graphics settings if the wrong adapter starts.

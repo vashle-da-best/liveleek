@@ -8,9 +8,9 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 
-#if KANGAROO1310
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3.10.kangaroo")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.10.0")]
+#if KANGAROO1312
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.12.kangaroo")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.12.0")]
 #elif KANGAROO137
 [assembly: System.Reflection.AssemblyInformationalVersion("1.3.7.kangaroo")]
 [assembly: System.Reflection.AssemblyFileVersion("1.3.7.0")]
@@ -201,8 +201,8 @@ using System.Xml;
 
 namespace Liveleek {
     internal static class BuildIdentity {
-#if KANGAROO1310
-        internal const string Version="1.3.10.kangaroo";
+#if KANGAROO1312
+        internal const string Version="1.3.12.kangaroo";
 #elif KANGAROO137
         internal const string Version="1.3.7.kangaroo";
 #elif KANGAROO134

@@ -2720,6 +2720,11 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// [`SUBMISSION_US`] now, not emptied (`crate::hitch`).
+pub(crate) fn submission_us() -> [u64; 2] {
+    [0, 1].map(|i| SUBMISSION_US[i].load(Ordering::Relaxed))
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.

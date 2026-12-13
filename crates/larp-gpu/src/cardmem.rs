@@ -586,6 +586,15 @@ fn pressure_mode() -> PressureMode {
 /// over [`CARD_ESCALATE`] later, stage 2; at or under the target (the budget
 /// less its margin) for [`CARD_EXIT`], one stage back. Between the target
 /// and the budget the stage holds, so detail does not flap at the line.
+///
+/// 1.3.11: also stage 1 *before* the budget, once the use has stayed over
+/// the target for [`CARD_NEAR`] with the kept textures used up (`spent`):
+/// nothing is then left to give back, and the next rise of the title's
+/// demand goes over the budget. In the 1.3.10 run the use sat at the target
+/// with the store empty from about 06:12; at 06:17 the title's geometry rose
+/// 556 MB and ray tracing 200 MB in 90 s, the use passed the budget and the
+/// frame rate fell from 24-26 to 13-15 (Windows demoting heaps). Stage 1 at
+/// the target leaves the streamed textures' share of that headroom free.
 #[derive(Default)]
 struct CardPressure {
     stage: u8,
@@ -596,11 +605,24 @@ struct CardPressure {
 const CARD_ENTER: Duration = Duration::from_secs(1);
 const CARD_ESCALATE: Duration = Duration::from_secs(10);
 const CARD_EXIT: Duration = Duration::from_secs(30);
+/// Over the target with the kept textures used up this long: stage 1.
+const CARD_NEAR: Duration = Duration::from_secs(3);
+/// The kept textures' bytes at or under which they count as used up.
+const KEPT_SPENT: u64 = 128 << 20;
 
 impl CardPressure {
+    #[cfg(test)]
     fn observe(&mut self, now: Instant, over_budget: bool, under_target: bool) {
+        self.observe_near(now, over_budget, under_target, false);
+    }
+
+    /// [`CardPressure::observe`] with `spent`: over the target with the kept
+    /// textures used up, which takes stage 0 to 1 after [`CARD_NEAR`].
+    fn observe_near(&mut self, now: Instant, over_budget: bool, under_target: bool, spent: bool) {
         let (rising, delay) = if over_budget && self.stage < 2 {
             (true, if self.stage == 0 { CARD_ENTER } else { CARD_ESCALATE })
+        } else if spent && self.stage == 0 {
+            (true, CARD_NEAR)
         } else if under_target && self.stage > 0 {
             (false, CARD_EXIT)
         } else {
@@ -676,6 +698,78 @@ impl StreamPressure {
 
 static STREAM_PRESSURE_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// The texture pressure's stage now (`crate::hitch`).
+pub(crate) fn pressure_stage() -> u8 {
+    STREAM_PRESSURE_STAGE.load(Relaxed)
+}
+
+/// 1.3.12: the use counts as at the budget for the texture pressure within
+/// this much of it. In the 1.3.11 run the use sat 0-150 MB under the budget
+/// with stage 2 on from 06:44, and the system's budget dropped by up to
+/// 160 MB for a moment five times (10,551 to 10,391 MB): each put the use
+/// over and a frame took 550-620 ms (all five hitches of 200 ms or more were
+/// over the budget; none in 187 windows under it).
+const BUDGET_SAFETY: u64 = 256 << 20;
+
+/// Whether the use is within [`BUDGET_SAFETY`] of the budget, or over it.
+fn near_budget(f: Figures) -> bool {
+    f.budget > 0 && f.used.saturating_add(BUDGET_SAFETY) > f.budget
+}
+
+/// The streaming budget squeeze (1.3.12, `LARP_STREAM_SQUEEZE`, default on
+/// with `LARP_TEXTURE_PRESSURE` on; `0` off): with texture pressure at stage
+/// 2 and the use still near the budget ([`near_budget`]) for
+/// [`SQUEEZE_ENTER`], the title's category budgets are lowered a step
+/// (`crate::pager::squeeze`), then again after [`SQUEEZE_STEP`]; at or under
+/// the target for [`SQUEEZE_EXIT`], a step back. The textures' two stages
+/// free little (in the 1.3.11 run the use stayed at 10.5 GB for five minutes
+/// at stage 2); the title's own budgets are its means to stream less.
+#[derive(Default)]
+struct Squeeze {
+    level: u8,
+    rising: Option<bool>,
+    since: Option<Instant>,
+}
+
+const SQUEEZE_ENTER: Duration = Duration::from_secs(5);
+const SQUEEZE_STEP: Duration = Duration::from_secs(15);
+const SQUEEZE_EXIT: Duration = Duration::from_secs(45);
+
+impl Squeeze {
+    fn observe(&mut self, now: Instant, pressed: bool, under_target: bool, most: u8) {
+        let (rising, delay) = if pressed && self.level < most {
+            (true, if self.level == 0 { SQUEEZE_ENTER } else { SQUEEZE_STEP })
+        } else if under_target && self.level > 0 {
+            (false, SQUEEZE_EXIT)
+        } else {
+            self.rising = None;
+            self.since = None;
+            return;
+        };
+        if self.rising != Some(rising) {
+            self.rising = Some(rising);
+            self.since = Some(now);
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= delay {
+            self.level = if rising { self.level + 1 } else { self.level - 1 };
+            self.since = Some(now);
+        }
+    }
+}
+
+fn squeeze_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_STREAM_SQUEEZE").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Ok("0" | "off")
+        );
+        tracing::info!(on, "card memory: the title's streaming budgets lowered in play while textures alone do not hold the budget (LARP_STREAM_SQUEEZE)");
+        on
+    })
+}
+
 pub(crate) fn stream_pressure_tick() {
     if !TEXTURE_DROP_PLACED.load(Relaxed) {
         return;
@@ -690,7 +784,19 @@ pub(crate) fn stream_pressure_tick() {
         static CARD: std::sync::LazyLock<Mutex<CardPressure>> =
             std::sync::LazyLock::new(|| Mutex::new(CardPressure::default()));
         let Ok(mut card) = CARD.try_lock() else { return };
-        card.observe(Instant::now(), is_over_budget(f), f.used <= f.target());
+        let spent = f.used > f.target() && crate::mips::kept_bytes_seen() <= KEPT_SPENT;
+        let now = Instant::now();
+        card.observe_near(now, near_budget(f), f.used <= f.target(), spent);
+        if squeeze_on() {
+            static SQUEEZE: std::sync::LazyLock<Mutex<Squeeze>> = std::sync::LazyLock::new(|| Mutex::new(Squeeze::default()));
+            if let Ok(mut sq) = SQUEEZE.try_lock() {
+                let before = sq.level;
+                sq.observe(now, card.stage >= 2 && near_budget(f), f.used <= f.target(), crate::pager::SQUEEZE_MOST);
+                if sq.level != before {
+                    crate::pager::squeeze(sq.level, f);
+                }
+            }
+        }
         card.stage
     } else {
         static PRESSURE: std::sync::LazyLock<Mutex<StreamPressure>> =
@@ -771,6 +877,71 @@ mod stream_pressure_tests {
         for v in [None, Some(""), Some("auto"), Some("2")] {
             assert_eq!(parse_pressure_mode(v), PressureMode::Auto);
         }
+    }
+
+    #[test]
+    fn near_budget_keeps_a_safety_margin() {
+        let f = |used: u64, budget: u64| Figures { budget: budget << 20, system: budget << 20, used: used << 20, small: true };
+        assert!(!near_budget(f(10_200, 10_551)));
+        assert!(near_budget(f(10_300, 10_551)));
+        assert!(near_budget(f(10_507, 10_404)));
+        assert!(!near_budget(f(10_000, 0)));
+    }
+
+    #[test]
+    fn squeeze_steps_down_under_pressure_and_back_when_clear() {
+        let t = Instant::now();
+        let mut s = Squeeze::default();
+        s.observe(t, true, false, 2);
+        s.observe(t + SQUEEZE_ENTER / 2, true, false, 2);
+        assert_eq!(s.level, 0);
+        s.observe(t + SQUEEZE_ENTER, true, false, 2);
+        assert_eq!(s.level, 1);
+        s.observe(t + SQUEEZE_ENTER + SQUEEZE_STEP, true, false, 2);
+        assert_eq!(s.level, 2);
+        s.observe(t + SQUEEZE_ENTER + SQUEEZE_STEP * 9, true, false, 2);
+        assert_eq!(s.level, 2, "at most");
+        // Between the target and near the budget: held.
+        let c = t + SQUEEZE_ENTER + SQUEEZE_STEP * 10;
+        s.observe(c, false, false, 2);
+        s.observe(c + SQUEEZE_EXIT * 3, false, false, 2);
+        assert_eq!(s.level, 2);
+        s.observe(c + SQUEEZE_EXIT * 4, false, true, 2);
+        s.observe(c + SQUEEZE_EXIT * 5, false, true, 2);
+        assert_eq!(s.level, 1);
+        s.observe(c + SQUEEZE_EXIT * 6, false, true, 2);
+        assert_eq!(s.level, 0);
+    }
+
+    #[test]
+    fn card_pressure_steps_up_at_the_target_once_the_kept_textures_are_spent() {
+        let t = Instant::now();
+        let mut c = CardPressure::default();
+        // Over the target with kept textures left: nothing.
+        c.observe_near(t, false, false, false);
+        c.observe_near(t + CARD_NEAR * 4, false, false, false);
+        assert_eq!(c.stage, 0);
+        // Spent: stage 1 after CARD_NEAR, held there (stage 2 needs the budget).
+        let s = t + CARD_NEAR * 5;
+        c.observe_near(s, false, false, true);
+        c.observe_near(s + CARD_NEAR / 2, false, false, true);
+        assert_eq!(c.stage, 0);
+        c.observe_near(s + CARD_NEAR, false, false, true);
+        assert_eq!(c.stage, 1);
+        c.observe_near(s + CARD_NEAR * 20, false, false, true);
+        assert_eq!(c.stage, 1);
+        // Over the budget from there: stage 2 after CARD_ESCALATE.
+        let o = s + CARD_NEAR * 21;
+        c.observe_near(o, true, false, true);
+        c.observe_near(o + CARD_ESCALATE, true, false, true);
+        assert_eq!(c.stage, 2);
+        // Back under the target: one stage a CARD_EXIT.
+        let u = o + CARD_ESCALATE * 2;
+        c.observe_near(u, false, true, false);
+        c.observe_near(u + CARD_EXIT, false, true, false);
+        assert_eq!(c.stage, 1);
+        c.observe_near(u + CARD_EXIT * 2, false, true, false);
+        assert_eq!(c.stage, 0);
     }
 
     #[test]
@@ -1025,6 +1196,12 @@ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
+}
+
+/// The count of `what` now, not emptied (`crate::hitch`; emptied by each
+/// account line).
+pub(crate) fn count_now(what: usize) -> u64 {
+    COUNT[what].load(Relaxed)
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
