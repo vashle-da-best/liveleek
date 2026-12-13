@@ -11,12 +11,23 @@
 //! with it, and the stage goes on after it: zones end in the order they
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
+//!
+//! 1.3.15.kangaroo: the same places and stages are also timed in every
+//! build (`LARP_PREP_ZONES`, default on; `0` off): per thread, a place's or
+//! stage's own time (not what is entered inside it) is added to its counter
+//! at each [`to`], [`enter`], [`submission`] and the end of what they
+//! opened, one clock read each. `crate::hitch` says, for a long frame, the
+//! places that took more than their usual. The 1.3.14 run's 1% lows went
+//! with the submissions' "preparing" time (0.83 across 20 s windows), whose
+//! single frames reached 20-41 ms with nothing new made: this says where.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -68,6 +79,69 @@ pub(crate) enum Place {
     Signal,
     /// The title's queue `Wait`.
     Wait,
+    // 1.3.16: inside `Host::texture_send` (in the 1.3.15 run it was the
+    // preparing's spikes: 8-47 ms where it is usually 1-3).
+    /// `crate::mips::submission`: the kept store's trim once a frame (and
+    /// the evicted textures it drops).
+    TexTrim,
+    /// `Host::mips_send`: the mip handles' uploads and copies, recorded.
+    TexMips,
+    /// `Host::texture_drain`: the streamed textures' uploads, recorded.
+    TexDrain,
+    /// A registry texture made by a drain (`texevents::Hosted::texture`
+    /// with `Maker::Drain`), or a drain's wait for one being made early.
+    TexMake,
+    /// Slots made again, mirrored or nulled after the uploads.
+    TexSlots,
+    // 1.3.17: inside `Host::mips_send` (in the 1.3.16 run mip uploads took
+    // 33-49 ms of single frames, with no texture made and no heap grown).
+    /// `crate::mips::take`: the queued mip work taken.
+    MipTake,
+    /// The work's textures looked up and its copies planned.
+    MipPlan,
+    /// GRAPHICS made to wait for COMPUTE before the copies.
+    MipSync,
+    /// A host list (and its allocator) taken for the copies.
+    MipList,
+    /// The copies and barriers recorded (helper threads waited for).
+    MipRecord,
+    /// The lists closed into the batch, or executed.
+    MipSend,
+    /// The handles marked sent (`texevents::handle_sent`, `mips::sent`).
+    MipShows,
+    /// The upload buffers retired and the work's references let go.
+    MipRelease,
+    /// 1.3.18: the wait for the kept helper threads' lists
+    /// (`crate::recordpool`, `LARP_PARALLEL_MIP_RECORD`).
+    MipHelpers,
+    /// 1.3.18: copy-queue mip uploads of earlier submissions made the
+    /// handles' textures (`LARP_MIP_COPY_QUEUE`).
+    MipPublish,
+    /// 1.3.18, inside small send: the zeroing and the owned sends taken.
+    SmallTake,
+    /// 1.3.18, inside small send: the copies recorded and sent on the copy queue.
+    SmallCopy,
+    /// 1.3.18, inside small send: the sent buffers retired.
+    SmallRetire,
+    /// 1.3.20, inside small send (the batched path, `LARP_OPT_COPY_BATCH`):
+    /// the pieces taken.
+    SmallPieces,
+    /// 1.3.20, inside small send: the fed heap's copies taken and scattered
+    /// (`crate::heapscatter`).
+    SmallHeap,
+    /// 1.3.20, inside small send: the sparse tiles sent ahead of the pieces.
+    SmallTiles,
+    /// 1.3.19, on the mip stream's thread (off the frame): taking queued
+    /// mip uploads, and making their textures.
+    StreamPlan,
+    /// 1.3.19, on the mip stream's thread (off the frame): recording them.
+    StreamRecord,
+    /// 1.3.19, on the mip stream's thread: waiting for the submission lock;
+    /// 1.3.21: for the frame's mip step (the order lock).
+    StreamLock,
+    /// 1.3.19, on the mip stream's thread: sending them; 1.3.21: on its own
+    /// copy queue, off the frame.
+    StreamSend,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
 }
@@ -87,6 +161,152 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// The place or stage this thread is timed in, and since when.
+    static TIMED: Cell<Option<(Place, Instant)>> = const { Cell::new(None) };
+}
+
+/// How many places there are ([`Place`] as an index).
+pub(crate) const PLACES: usize = Place::FrameWait as usize + 1;
+
+/// Each place's own time so far, in microseconds, over every thread (never
+/// emptied: readers take differences).
+static TIMES_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+/// Of the submissions' preparing: the time it waited for earlier flights to
+/// land (settles inside the write-watch asking, the steps and the
+/// snapshots), in microseconds, never emptied. The stages' times include it;
+/// the frame line's "preparing" does not.
+static SETTLED_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether places are timed (`LARP_PREP_ZONES`).
+fn timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_PREP_ZONES").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Ok("0" | "off")
+        );
+        tracing::info!(on, "submission stages: timed for the hitch lines (LARP_PREP_ZONES)");
+        on
+    })
+}
+
+thread_local! {
+    /// 1.3.19: this thread works off the frame ([`off_frame`]).
+    static OFF_FRAME: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 1.3.19: this thread works off the frame (the mip stream's): only the
+/// places of its own are timed on it, so what it does inside the shared
+/// code (making textures, recording) is not counted as the submission's.
+pub(crate) fn off_frame() {
+    OFF_FRAME.with(|o| o.set(true));
+}
+
+/// Whether `place` is timed on this thread ([`off_frame`]).
+fn counted(place: Place) -> bool {
+    !OFF_FRAME.with(|o| o.get())
+        || matches!(place, Place::StreamPlan | Place::StreamRecord | Place::StreamLock | Place::StreamSend)
+}
+
+/// This thread's timed place ends now (its time added); `next` begins.
+/// Returns the place that ended.
+fn switch(next: Option<Place>) -> Option<Place> {
+    let now = Instant::now();
+    let was = TIMED.with(|t| t.replace(next.map(|p| (p, now))));
+    if let Some((place, since)) = was {
+        let us = now.saturating_duration_since(since).as_micros() as u64;
+        TIMES_US[place as usize].fetch_add(us, Ordering::Relaxed);
+        #[cfg(test)]
+        HERE_US.with(|h| h[place as usize].set(h[place as usize].get() + us));
+    }
+    was.map(|(p, _)| p)
+}
+
+// This thread's share of [`TIMES_US`]: tests run side by side and other
+// tests' submissions add to the global counters meanwhile.
+#[cfg(test)]
+thread_local! {
+    static HERE_US: [std::cell::Cell<u64>; PLACES] = const { [const { std::cell::Cell::new(0) }; PLACES] };
+}
+
+/// Each place's own time so far on this thread alone, microseconds.
+#[cfg(test)]
+pub(crate) fn times_us_here() -> [u64; PLACES] {
+    HERE_US.with(|h| std::array::from_fn(|i| h[i].get()))
+}
+
+/// Each place's own time so far, microseconds (`crate::hitch`).
+pub(crate) fn times_us() -> [u64; PLACES] {
+    std::array::from_fn(|i| TIMES_US[i].load(Ordering::Relaxed))
+}
+
+/// The preparing's waits for flights so far, microseconds (`crate::hitch`).
+pub(crate) fn settled_us() -> u64 {
+    SETTLED_US.load(Ordering::Relaxed)
+}
+
+/// A submission's preparing waited `us` for flights (`Host::submit_locked`).
+pub(crate) fn add_settled(us: u64) {
+    SETTLED_US.fetch_add(us, Ordering::Relaxed);
+}
+
+/// A short name for a place, for the hitch lines.
+pub(crate) fn name(i: usize) -> &'static str {
+    const NAMES: [&str; PLACES] = [
+        "the submission lock",
+        "planning the card order",
+        "waiting for earlier flights",
+        "the view sweep",
+        "make_waiting",
+        "the write-watch asking",
+        "steps (copies, refreshes, fills)",
+        "preludes",
+        "flushes",
+        "snapshots",
+        "pieces send",
+        "texture send",
+        "small send",
+        "card_before",
+        "execute and signal",
+        "after the send",
+        "waited-for submission",
+        "the title's ExecuteCommandLists (rest)",
+        "joining the line of flights",
+        "the wait under 256 lists",
+        "landing: lists reset",
+        "release_held",
+        "the title's present",
+        "the title's queue Signal",
+        "the title's queue Wait",
+        "texture send: the kept mips' trim",
+        "texture send: mip uploads",
+        "texture send: streamed uploads",
+        "texture send: textures made",
+        "texture send: slots",
+        "mip uploads: taking the work",
+        "mip uploads: planning",
+        "mip uploads: graphics waits for compute",
+        "mip uploads: taking a list",
+        "mip uploads: recording",
+        "mip uploads: sending",
+        "mip uploads: marking sent",
+        "mip uploads: releasing buffers",
+        "mip uploads: waiting for helpers",
+        "mip uploads: publishing copy-queue uploads",
+        "small send: taking the sends",
+        "small send: copies on the copy queue",
+        "small send: retiring buffers",
+        "small send: taking the pieces",
+        "small send: the fed heap's copies",
+        "small send: sparse tiles",
+        "mip stream (off the frame): taking and making textures",
+        "mip stream (off the frame): recording",
+        "mip stream (off the frame): waiting for the frame's mip step",
+        "mip stream (off the frame): sending on its own copy queue",
+        "the frame-rate wait",
+    ];
+    NAMES.get(i).copied().unwrap_or("?")
 }
 
 fn of(place: Place) -> Zone {
@@ -120,6 +340,31 @@ fn of(place: Place) -> Zone {
         Place::Present => at!("the title's present"),
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
+        Place::TexTrim => at!("texture send: the kept store's trim"),
+        Place::TexMips => at!("texture send: mip handles"),
+        Place::TexDrain => at!("texture send: the drain"),
+        Place::TexMake => at!("texture send: a texture made"),
+        Place::TexSlots => at!("texture send: slots"),
+        Place::MipTake => at!("mip uploads: taking the work"),
+        Place::MipPlan => at!("mip uploads: planning"),
+        Place::MipSync => at!("mip uploads: graphics waits for compute"),
+        Place::MipList => at!("mip uploads: taking a list"),
+        Place::MipRecord => at!("mip uploads: recording"),
+        Place::MipSend => at!("mip uploads: sending"),
+        Place::MipShows => at!("mip uploads: marking sent"),
+        Place::MipRelease => at!("mip uploads: releasing buffers"),
+        Place::MipHelpers => at!("mip uploads: waiting for helpers"),
+        Place::MipPublish => at!("mip uploads: publishing copy-queue uploads"),
+        Place::SmallTake => at!("small send: taking the sends"),
+        Place::SmallCopy => at!("small send: copies on the copy queue"),
+        Place::SmallRetire => at!("small send: retiring buffers"),
+        Place::SmallPieces => at!("small send: taking the pieces"),
+        Place::SmallHeap => at!("small send: the fed heap's copies"),
+        Place::SmallTiles => at!("small send: sparse tiles"),
+        Place::StreamPlan => at!("mip stream (off the frame): taking and making textures"),
+        Place::StreamRecord => at!("mip stream (off the frame): recording"),
+        Place::StreamLock => at!("mip stream (off the frame): waiting for the frame's mip step"),
+        Place::StreamSend => at!("mip stream (off the frame): sending on its own copy queue"),
         Place::FrameWait => at!("frame event wait"),
     })
 }
@@ -129,30 +374,37 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// Timed: the place this thread was timed in before (it goes on after).
+    timed: Option<Option<Place>>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let timed = (timing() && counted(place)).then(|| switch(Some(place)));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = timing().then(|| switch(Some(Place::Lock)));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if let Some(outer) = self.timed.take() {
+            switch(outer);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +419,11 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    // Only inside something opened ([`enter`], [`submission`]): a stray
+    // `to` outside one would leave this thread timed in it.
+    if timing() && TIMED.with(|t| t.get()).is_some() {
+        switch(Some(place));
+    }
     if !larp_tracy::ON {
         return;
     }

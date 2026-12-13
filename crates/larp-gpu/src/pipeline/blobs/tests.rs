@@ -541,12 +541,12 @@ fn skip_if_on_disk_sets_passed_over_only_when_warming_and_present() {
     // Warming with entry present: skips early before root signature / PSO build,
     // records LAST_NAME for the warm manifest, and leaves PASSED_OVER to `make`.
     let _ = take_last_name();
-    let before = PASSED_OVER.load(Relaxed);
+    let before = PASSED_OVER_HERE.with(std::cell::Cell::get);
     let (skipped, passed) = unless_on_disk(true, || skip_if_on_disk_in(Some(&store), PSO));
     assert!(skipped);
     assert!(passed);
     assert_eq!(take_last_name().as_deref(), Some(PSO));
-    assert_eq!(PASSED_OVER.load(Relaxed), before + 1);
+    assert_eq!(PASSED_OVER_HERE.with(std::cell::Cell::get), before + 1);
 }
 
 #[test]
@@ -586,11 +586,11 @@ fn skip_if_all_on_disk_requires_every_variant_on_disk() {
     assert!(!passed);
     assert_eq!(take_last_name(), None);
 
-    let before = PASSED_OVER.load(Relaxed);
+    let before = PASSED_OVER_HERE.with(std::cell::Cell::get);
     let (skipped, passed) =
         unless_on_disk(true, || skip_if_all_on_disk_in(Some(&store_gs_only), &[GS_PSO, FALLBACK_PSO]));
     assert!(skipped);
     assert!(passed);
     assert_eq!(take_last_name().as_deref(), Some(GS_PSO));
-    assert_eq!(PASSED_OVER.load(Relaxed), before + 1);
+    assert_eq!(PASSED_OVER_HERE.with(std::cell::Cell::get), before + 1);
 }

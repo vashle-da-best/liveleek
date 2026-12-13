@@ -1,5 +1,5 @@
-Liveleek 1.3.14.kangaroo
-Public baseline: 9a271b5257b541bb545ce5a6bdab9d0316c2c370 (1.3.12.kangaroo).
-Runtime build: dcd9f705814fe163f6b81bcfbc0d7d389bca9a7a, including 1.3.13 (47f26ab81bda611a7b52163bf576a8d2605d5fdf).
+Liveleek 1.3.24.wallaby
+Public baseline: 8924594eaa77b5754107a38f0ef8b5d2cbf9dd2e (1.3.14.kangaroo and its Windows diagnostics build fix).
+Runtime build: de486c2 (1.3.24.wallaby), including 1.3.15 to 1.3.23 (6b647e7..19d09f2), on 1.3.14 (dcd9f705814fe163f6b81bcfbc0d7d389bca9a7a).
 LarpCity common ancestor: 7c24b49b3ecb252393a9cce9dc21b18e5b36b869.
-The tag contains the public launcher, installer and runtime source for the release.
+The tag contains the public launcher, installer (Setup 2.0) and runtime source for the release.

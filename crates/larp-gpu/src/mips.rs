@@ -581,16 +581,411 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     let before = queued.len();
     queued.extend(ops);
     if queued.len() > before {
-        OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+        queued_now();
     }
 }
 
-/// What waits for the submission about to start, in order.
+/// What waits for the submission about to start, in order. (Unused since
+/// 1.3.19: submissions take with [`take_capped`]; kept as the plain form.)
+#[allow(dead_code)]
 pub(crate) fn take() -> Vec<Op> {
     if !OPS_NONEMPTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
         return Vec::new();
     }
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The most copies one submission records before the rest wait for the
+/// next (`LARP_MIP_COPY_CAP`, default 256; 0: no cap). 1.3.18: a batch of
+/// hundreds of copies recorded in one submission was a frame's spike;
+/// Unreal's streamer caps its per-frame uploads the same way.
+fn copy_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_MIP_COPY_CAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256)
+    })
+}
+
+/// Copies left for a later submission by [`take_capped`], so far.
+static CARRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Copies [`take_capped`] left for a later submission, so far (never
+/// emptied: `crate::hitch`).
+pub(crate) fn carried() -> u64 {
+    CARRIED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The copies an op records.
+fn copies_of(op: &Op) -> usize {
+    match op {
+        Op::Upload { copies, .. } => copies.len(),
+        Op::GpuUpload { .. } => 1,
+        Op::Copy { subresources, .. } => subresources.len(),
+        Op::Shows { .. } => 0,
+    }
+}
+
+/// Where [`take_capped`] cuts `ops`: just after the first [`Op::Shows`]
+/// at or past `cap` copies, so that each handle's copies go with its
+/// `Shows` and in order; `None`: all of it (no cap, or no such place
+/// before the end).
+fn cut_at(ops: &[Op], cap: usize) -> Option<usize> {
+    if cap == 0 {
+        return None;
+    }
+    let mut copies = 0;
+    for (i, op) in ops.iter().enumerate() {
+        copies += copies_of(op);
+        if copies >= cap && matches!(op, Op::Shows { .. }) {
+            return (i + 1 < ops.len()).then_some(i + 1);
+        }
+    }
+    None
+}
+
+/// [`take`], at most about [`copy_cap`] copies of it: the rest goes back
+/// ahead of anything queued since, for the next submission. 1.3.19:
+/// nothing while the mip stream holds what it took ([`take_for_stream`]):
+/// what was queued after it waits until that is sent.
+pub(crate) fn take_capped() -> Vec<Op> {
+    if !OPS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if STREAMING.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
+    // 1.3.20: what the mip stream would take is left to it while it runs
+    // (1.3.21: by the rule the stream itself uses, with a backstop).
+    if leave_to_stream(&queued, true) {
+        return Vec::new();
+    }
+    DECLINED.store(false, std::sync::atomic::Ordering::Relaxed);
+    OPS_NONEMPTY.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut ops = std::mem::take(&mut *queued);
+    if !ops.is_empty() {
+        TAKES.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(cut) = cut_at(&ops, copy_cap()) {
+        let rest = ops.split_off(cut);
+        CARRIED.fetch_add(rest.iter().map(copies_of).sum::<usize>() as u64, std::sync::atomic::Ordering::Relaxed);
+        *queued = rest;
+        OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    ops
+}
+
+/// 1.3.19: the mip stream (`crate::host`'s, `LARP_MIP_STREAM`) holds ops
+/// it took ([`take_for_stream`]) until [`stream_done`]; set and cleared
+/// under [`OPS`]'s lock.
+static STREAMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ops queued so far (each queueing, not each op): the mip stream tries
+/// again when it changes.
+static QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The mip stream's thread, woken when ops are queued.
+static STREAM: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// Under [`OPS`]'s lock, after ops were queued: [`OPS_NONEMPTY`], and the
+/// mip stream woken.
+fn queued_now() {
+    OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+    QUEUED.fetch_add(1, std::sync::atomic::Ordering::Release);
+    if let Some(stream) = STREAM.get() {
+        stream.unpark();
+    }
+}
+
+/// 1.3.19: the mip stream's thread, to be woken when ops are queued.
+pub(crate) fn set_stream(thread: std::thread::Thread) {
+    let _ = STREAM.set(thread);
+}
+
+/// Times ops were queued so far ([`QUEUED`]).
+pub(crate) fn queued_count() -> u64 {
+    QUEUED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether ops may be waiting.
+pub(crate) fn waiting() -> bool {
+    OPS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether the mip stream holds ops it took.
+pub(crate) fn streaming() -> bool {
+    STREAMING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 1.3.19, for the mip stream: what waits (at most about [`copy_cap`]
+/// copies of it, cut as [`take_capped`] cuts), held by the stream until
+/// [`stream_done`]: [`take_capped`] takes nothing meanwhile, so what is
+/// queued after it never goes ahead of it. `None`: nothing waits.
+pub(crate) fn take_for_stream() -> Option<Vec<Op>> {
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if queued.is_empty() || STREAMING.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    STREAMING.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut ops = std::mem::take(&mut *queued);
+    if let Some(cut) = cut_at(&ops, copy_cap().saturating_mul(4)) {
+        *queued = ops.split_off(cut);
+    }
+    OPS_NONEMPTY.store(!queued.is_empty(), std::sync::atomic::Ordering::Release);
+    Some(ops)
+}
+
+/// 1.3.20: the ops the mip stream sends: CPU uploads into textures no
+/// graphics-queue list has had (not `ready`), and their handles' `Shows`.
+pub(crate) fn stream_takes(op: &Op) -> bool {
+    match op {
+        Op::Upload { into, .. } => !into.ready(),
+        Op::Shows { hosted, .. } => !hosted.ready(),
+        _ => false,
+    }
+}
+
+/// Times a submission took ops ([`take_capped`]).
+static TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// When the mip stream last looked in (milliseconds of [`clock_ms`]; 0:
+/// never).
+static STREAM_BEAT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The mip stream gave back what it took and cannot send: the next
+/// submission takes it, whatever it is.
+static DECLINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// 1.3.20: the mip stream is running (looked in within the last 300 ms).
+pub(crate) fn stream_beat() {
+    STREAM_BEAT_MS.store(clock_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn stream_alive() -> bool {
+    let beat = STREAM_BEAT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    beat != 0 && clock_ms().saturating_sub(beat) < 300
+}
+
+/// Times a submission took ops so far.
+pub(crate) fn takes() -> u64 {
+    TAKES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 1.3.20: the mip stream cannot send what it took (given back with
+/// [`stream_done`]): the next submission takes it.
+pub(crate) fn stream_declined() {
+    DECLINED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 1.3.21: what the mip stream makes of what waits, by the one rule the
+/// stream and the submissions both go by.
+pub(crate) enum StreamPrefix {
+    /// It sends the first `n` ops: whole handles' ops, each ending at its
+    /// `Shows`, all [`stream_takes`].
+    Ready(usize),
+    /// What comes first is its, but no handle's `Shows` has come yet (a
+    /// change still under way): it waits for more to be queued.
+    Waiting,
+    /// What comes first is not its: a submission takes it.
+    NotMine,
+}
+
+/// [`StreamPrefix`] of `ops`.
+pub(crate) fn stream_prefix(ops: &[Op]) -> StreamPrefix {
+    prefix_of(ops.iter().map(|op| (stream_takes(op), matches!(op, Op::Shows { .. }))))
+}
+
+/// [`stream_prefix`] of ops given as (the stream's, a `Shows`).
+fn prefix_of(ops: impl Iterator<Item = (bool, bool)>) -> StreamPrefix {
+    let mut cut = 0;
+    let mut any = false;
+    for (k, (takes, shows)) in ops.enumerate() {
+        if !takes {
+            return if cut > 0 { StreamPrefix::Ready(cut) } else { StreamPrefix::NotMine };
+        }
+        any = true;
+        if shows {
+            cut = k + 1;
+        }
+    }
+    if cut > 0 {
+        StreamPrefix::Ready(cut)
+    } else if any {
+        StreamPrefix::Waiting
+    } else {
+        StreamPrefix::NotMine
+    }
+}
+
+#[cfg(test)]
+mod stream_prefix_tests {
+    use super::{prefix_of, StreamPrefix};
+
+    fn of(ops: &[(bool, bool)]) -> StreamPrefix {
+        prefix_of(ops.iter().copied())
+    }
+
+    /// 1.3.20 stalled on uploads queued ahead of their `Shows`: the stream
+    /// must wait for more (not leave them to the submissions, which left
+    /// them to it), while what is not its goes to a submission.
+    #[test]
+    fn uploads_ahead_of_their_shows_wait_for_the_stream() {
+        const UP: (bool, bool) = (true, false);
+        const SHOWS: (bool, bool) = (true, true);
+        const NOT: (bool, bool) = (false, false);
+        assert!(matches!(of(&[UP, UP]), StreamPrefix::Waiting));
+        assert!(matches!(of(&[UP, SHOWS, UP]), StreamPrefix::Ready(2)));
+        assert!(matches!(of(&[UP, SHOWS, UP, SHOWS]), StreamPrefix::Ready(4)));
+        assert!(matches!(of(&[UP, SHOWS, NOT, UP, SHOWS]), StreamPrefix::Ready(2)));
+        assert!(matches!(of(&[NOT, UP, SHOWS]), StreamPrefix::NotMine));
+        assert!(matches!(of(&[UP, NOT, SHOWS]), StreamPrefix::NotMine));
+        assert!(matches!(of(&[]), StreamPrefix::NotMine));
+    }
+
+    /// 1.3.21's backstop fired on the eighth submission: many submissions
+    /// in one frame must never trip it, only work waiting `frames`
+    /// presented frames (or 500 ms) with no stream batch; a batch resets it.
+    #[test]
+    fn the_backstop_ages_by_frames_not_submissions() {
+        let mut a = super::Aging::default();
+        for _ in 0..100 {
+            assert!(!a.left(10, 1000, 4));
+        }
+        assert!(!a.left(13, 1100, 4));
+        assert!(a.left(14, 1130, 4));
+        // The wait starts again after a take.
+        assert!(!a.left(15, 1160, 4));
+        assert!(a.left(18, 1250, 4));
+        // A stream batch resets it.
+        a.sent();
+        assert!(!a.left(30, 2000, 4));
+        assert!(!a.left(33, 2100, 4));
+        a.sent();
+        assert!(!a.left(34, 2130, 4));
+        assert!(!a.left(37, 2230, 4));
+        // No frames presented (loading): 500 ms.
+        a.sent();
+        assert!(!a.left(50, 3000, 4));
+        assert!(!a.left(50, 3499, 4));
+        assert!(a.left(50, 3500, 4));
+    }
+}
+
+/// 1.3.22: how long work left to the mip stream has waited with no batch
+/// of its sent: aging, the usual cure for starvation, goes by how long
+/// work waited, not how often it was passed over. 1.3.21 counted
+/// submissions (eight in a row), and a frame has several, so the backstop
+/// took the stream's work back to the frame every frame or two (1,343
+/// times in six minutes) while the stream was sending once a frame.
+#[derive(Default)]
+struct Aging {
+    /// The presented frame and the clock (ms) when work was first left to
+    /// the stream since its last batch.
+    since: Option<(u64, u64)>,
+}
+
+impl Aging {
+    /// A submission leaves work to the stream at presented frame `frame`,
+    /// clock `ms`: whether it should take it all the same, the work having
+    /// waited `frames` presented frames (or 500 ms, should frames not be
+    /// presented) with no batch of the stream's. Then the wait starts again,
+    /// so a stalled stream costs a submission one capped take each time.
+    fn left(&mut self, frame: u64, ms: u64, frames: u64) -> bool {
+        match self.since {
+            None => {
+                self.since = Some((frame, ms));
+                false
+            }
+            Some((f, t)) if frame.saturating_sub(f) >= frames || ms.saturating_sub(t) >= 500 => {
+                self.since = Some((frame, ms));
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// The stream sent a batch.
+    fn sent(&mut self) {
+        self.since = None;
+    }
+}
+
+static AGING: std::sync::Mutex<Aging> = std::sync::Mutex::new(Aging { since: None });
+
+/// Presented frames work left to the mip stream may wait with no batch of
+/// its sent before a submission takes it (`LARP_MIP_STREAM_BACKSTOP_FRAMES`,
+/// default 4, 1 to 120).
+fn backstop_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        let frames = std::env::var("LARP_MIP_STREAM_BACKSTOP_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4)
+            .clamp(1, 120);
+        tracing::info!(frames, "mip stream: a submission takes what waited this many frames with no stream batch (LARP_MIP_STREAM_BACKSTOP_FRAMES)");
+        frames
+    })
+}
+
+/// Times a submission took what it had left to the mip stream
+/// ([`leave_to_stream`]'s backstop, [`Aging`]).
+static BACKSTOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 1.3.21: the mip stream sent a batch.
+pub(crate) fn stream_sent() {
+    AGING.lock().unwrap_or_else(|e| e.into_inner()).sent();
+}
+
+/// Times the backstop took what was left to the mip stream, so far.
+pub(crate) fn backstops() -> u64 {
+    BACKSTOPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a submission leaves `queued` to the mip stream: it runs, and by
+/// [`stream_prefix`] what comes first is its. With `count` (a submission's
+/// take), once it has waited [`backstop_frames`] with no batch of the
+/// stream's sent it is taken all the same ([`Aging`]; 1.3.20 stalled with
+/// the stream and the submissions each leaving it to the other).
+fn leave_to_stream(queued: &[Op], count: bool) -> bool {
+    if !stream_alive() || DECLINED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    if matches!(stream_prefix(queued), StreamPrefix::NotMine) {
+        return false;
+    }
+    if count
+        && AGING.lock().unwrap_or_else(|e| e.into_inner()).left(crate::queue::presented(), clock_ms(), backstop_frames())
+    {
+        BACKSTOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Whether what waits is left to the mip stream ([`take_capped`] takes
+/// nothing).
+pub(crate) fn left_for_stream() -> bool {
+    leave_to_stream(&OPS.lock().unwrap_or_else(|e| e.into_inner()), false)
+}
+
+/// 1.3.19: the mip stream is done with what it took: `back` (what it did
+/// not send, in order) goes ahead of anything queued since.
+pub(crate) fn stream_done(back: Vec<Op>) {
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if !back.is_empty() {
+        let newer = std::mem::replace(&mut *queued, back);
+        queued.extend(newer);
+    }
+    if !queued.is_empty() {
+        OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    STREAMING.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1937,7 +2332,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
     if !queued.is_empty() {
-        OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+        queued_now();
     }
 }
 
@@ -3471,7 +3866,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
                 queued.extend(ops);
                 if !queued.is_empty() {
-                    OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+                    queued_now();
                 }
             }
         }

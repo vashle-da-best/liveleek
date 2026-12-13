@@ -3009,8 +3009,16 @@ mod tests {
         std::thread::scope(|scope| {
             let slot_w = Arc::clone(&slot);
             let done_w = Arc::clone(&done);
+            let obs_w = Arc::clone(&observed);
             scope.spawn(move || {
-                for step in 0..10_000u32 {
+                // At least 10,000 flaps, and on until the reader has decoded
+                // one (up to 10 s): with the whole suite running, the reader
+                // was sometimes not scheduled before 10,000 were done.
+                let start = std::time::Instant::now();
+                let mut step = 0u32;
+                while step < 10_000
+                    || (obs_w.load(Ordering::Relaxed) == 0 && start.elapsed() < std::time::Duration::from_secs(10))
+                {
                     let target = if step % 2 == 0 { rec_b } else { rec_a };
                     let _guard = writing(handle);
                     for k in 0..4 {
@@ -3024,6 +3032,7 @@ mod tests {
                     for k in 4..8 {
                         slot_w.0[k].store(target[k], Ordering::Relaxed);
                     }
+                    step = step.wrapping_add(1);
                 }
                 done_w.store(true, Ordering::Release);
             });

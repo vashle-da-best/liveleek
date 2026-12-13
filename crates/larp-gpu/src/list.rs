@@ -436,6 +436,11 @@ fn keep_spare_state(state: crate::draw::State) {
     keep_spare_states(std::iter::once(state));
 }
 
+/// 1.3.23: host lists kept ready for reuse ([`IDLE`]), for the hitch lines.
+pub(crate) fn idle_count() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
 fn idle_list() -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());

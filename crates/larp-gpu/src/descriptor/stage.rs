@@ -249,11 +249,27 @@ pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
 #[cfg(test)]
 static TEST_HEAP: AtomicPtr<Heap> = AtomicPtr::new(std::ptr::null_mut());
 
+// Only the threads of the test that installed `TEST_HEAP` see it: tests run
+// side by side, and another test's thread taking slots from it, or giving
+// its own back to it (`Mine::drop`), broke that test's counts. A const
+// thread local with no destructor, so a Mine dropped while its thread's
+// locals are torn down still reads it.
+#[cfg(test)]
+thread_local! {
+    static SEES_TEST_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread sees the installed test heap (`TestHeapGuard`).
+#[cfg(test)]
+fn see_test_heap(on: bool) {
+    SEES_TEST_HEAP.with(|s| s.set(on));
+}
+
 fn heap() -> Option<&'static Heap> {
     #[cfg(test)]
     {
         let ptr = TEST_HEAP.load(Acquire);
-        if !ptr.is_null() {
+        if !ptr.is_null() && SEES_TEST_HEAP.try_with(std::cell::Cell::get).unwrap_or(false) {
             // SAFETY: `TestHeapGuard` installs a valid heap pointer for the
             // duration of the guarded test before any worker thread exits.
             return Some(unsafe { &*ptr });
@@ -2856,12 +2872,14 @@ mod tests {
             let ptr = Box::into_raw(heap);
             let prev = TEST_HEAP.swap(ptr, AcqRel);
             assert!(prev.is_null(), "nested TestHeapGuard is not supported");
+            see_test_heap(true);
             Self { ptr, prev, _lock: lock }
         }
     }
 
     impl Drop for TestHeapGuard {
         fn drop(&mut self) {
+            see_test_heap(false);
             let cur = TEST_HEAP.swap(self.prev, AcqRel);
             assert!(std::ptr::eq(cur, self.ptr));
         }
@@ -2893,6 +2911,7 @@ mod tests {
 
         // 1. Thread 1 reserves all BLOCK staging slots and exits without consuming them.
         std::thread::spawn(move || {
+            see_test_heap(true);
             with_mine(|m| {
                 let first = m.slot(heap).expect("initial block reservation");
                 m.slots.push(first);
@@ -2919,6 +2938,7 @@ mod tests {
         let (t2, weak_t2) = {
             let (tx, rx) = std::sync::mpsc::channel();
             let handle = std::thread::spawn(move || {
+                see_test_heap(true);
                 with_mine(|m| {
                     let first = m.slot(heap).expect("re-reserve slots returned to heap.free");
                     m.slots.push(first);
@@ -2939,6 +2959,7 @@ mod tests {
             "re-reserved slots must drain heap.free",
         );
         std::thread::spawn(move || {
+            see_test_heap(true);
             with_mine(|m| {
                 assert!(m.slot(heap).is_none(), "no staging slots should remain unreserved");
             });
@@ -2992,6 +3013,7 @@ mod tests {
 
         // 3. Thread 4 can re-reserve every returned slot exactly once without duplicates.
         std::thread::spawn(move || {
+            see_test_heap(true);
             with_mine(|m| {
                 let mut re_reserved: Vec<u32> = (0..BLOCK).filter_map(|_| m.slot(heap)).collect();
                 assert!(m.slot(heap).is_none(), "slots must not be returned twice to heap.free");

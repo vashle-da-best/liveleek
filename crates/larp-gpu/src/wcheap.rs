@@ -1589,7 +1589,9 @@ mod tests {
 
     #[test]
     fn read_unlock_preserves_open_write_lock_and_finalization() {
-        const BASE: usize = 0x7000_1000_0000;
+        // Its own address: `descriptor::host`'s heap-drop test registers and
+        // clears 0x7000_1000_0000 and ran over this one side by side.
+        const BASE: usize = 0x7000_1170_0000;
         const LEN: usize = 0x1000;
         // Register a synthetic WC-heap reservation matching `regions::WC_HEAP`.
         crate::regions::reserved(BASE, LEN, 0x2000_3000, 0x283, 0x2404, false);

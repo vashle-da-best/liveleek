@@ -23,6 +23,10 @@ namespace LiveleekSetup {
         public string Id, Title, Detail, Source, Url, BlobSha1, Sha256, Destination, ZipEntry, Arguments;
         public long Size;
         public bool Default, Microsoft;
+        /// Liveleek does not run without it: always installed when missing (no switch), and the
+        /// player accepts its maker's license `Terms` before Setup installs anything.
+        public bool Required;
+        public string Terms;
         /// Shown instead of the switch when nothing needs doing ("Installed", "Included").
         public string Present;
         public bool Selected;
@@ -199,12 +203,11 @@ namespace LiveleekSetup {
             bool rtx = gpus.Any(g => g.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 && g.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0);
             bool rtx4050 = gpus.Any(g => Regex.IsMatch(g, @"RTX\s*(PRO\s*)?[45]0\d\d", RegexOptions.IgnoreCase));
             string dlss = IsInstall(target) ? DlssFolder(target) : Path.Combine(target ?? "", "bin", "dlss");
-            bool vcCarried = payload.HasVcRuntime || CarriesVcRuntime(target);
             var list = new List<Component> {
                 new Component {
                     Id = "webview2", Title = "Microsoft Edge WebView2 Runtime",
-                    Detail = "Draws the Liveleek launcher window. Windows 11 usually has it already.",
-                    Source = "Microsoft", Size = 2 << 20, Microsoft = true,
+                    Detail = "Required · draws the Liveleek launcher window. Windows 11 usually has it already.",
+                    Source = "Microsoft", Size = 2 << 20, Microsoft = true, Required = true, Terms = WebView2Terms,
                     Url = "https://go.microsoft.com/fwlink/p/?LinkId=2124703", Arguments = "/silent /install",
                     Present = WebView2Version() is string v ? "Installed · " + v : null, Default = true,
                 },
@@ -240,10 +243,8 @@ namespace LiveleekSetup {
                 },
                 new Component {
                     Id = "vcredist", Title = "Microsoft Visual C++ runtime (x64)",
-                    Detail = vcCarried
-                        ? "This Liveleek carries the DLLs it needs. Install this only if larp.exe reports a missing DLL."
-                        : "larp.exe needs it (VCRUNTIME140.dll, MSVCP140.dll), and this package does not carry those DLLs.",
-                    Source = "Microsoft", Size = 25 << 20, Microsoft = true, Default = !vcCarried,
+                    Detail = "Required · larp.exe runs on it (VCRUNTIME140.dll, MSVCP140.dll).",
+                    Source = "Microsoft", Size = 25 << 20, Microsoft = true, Default = true, Required = true, Terms = VcRuntimeTerms,
                     Url = "https://aka.ms/vs/17/release/vc_redist.x64.exe", Arguments = "/install /passive /norestart",
                     Present = VcRuntimeInstalled() ? "Installed" : null,
                 },
@@ -252,9 +253,19 @@ namespace LiveleekSetup {
                 if (c.Present == null && c.BlobSha1 != null && File.Exists(c.Destination))
                     c.Present = GitBlobSha1(c.Destination) == c.BlobSha1 ? "Installed" : "Your copy is kept";
                 if (c.Present == null && c.Id == "sdl3" && File.Exists(c.Destination)) c.Present = "Installed";
-                c.Selected = c.Present == null && c.Default;
+                c.Selected = c.Present == null && (c.Default || c.Required);
             }
-            return list;
+            // The required runtimes last, together, just above their license terms.
+            return list.OrderBy(c => c.Required).ToList();
+        }
+
+        /// Microsoft's license terms for the two required runtimes, shown before Setup installs them.
+        internal const string WebView2Terms = "https://developer.microsoft.com/microsoft-edge/api/eula/webview2";
+        internal const string VcRuntimeTerms = "https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/";
+
+        /// The required components this plan installs (whose terms the player must accept).
+        internal static List<Component> RequiredToInstall(IEnumerable<Component> catalog) {
+            return catalog.Where(c => c.Required && c.Present == null).ToList();
         }
 
         internal static string WebView2Version() {
@@ -320,6 +331,8 @@ namespace LiveleekSetup {
 
         internal sealed class Report {
             public readonly List<string> Warnings = new List<string>();
+            /// Required components that did not install: Liveleek will not run until they do.
+            public readonly List<string> RequiredFailed = new List<string>();
             public string BackupFolder;
             public bool Updated;
             public string Previous;
@@ -355,7 +368,7 @@ namespace LiveleekSetup {
                     try {
                         Fetch(c, temp, target, (f, line) => progress(start + span * f, line), cancel);
                     } catch (OperationCanceledException) { throw; }
-                    catch (Exception e) { report.Warnings.Add(c.Title + ": " + e.GetBaseException().Message); }
+                    catch (Exception e) { (c.Required ? report.RequiredFailed : report.Warnings).Add(c.Title + ": " + e.GetBaseException().Message); }
                     at = start + span;
                 }
             } finally { try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch (Exception) { } }

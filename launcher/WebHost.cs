@@ -66,7 +66,7 @@ namespace Liveleek {
                 ?? throw new InvalidOperationException("Missing launcher skyline");
             using var bytes=new MemoryStream();
             image.CopyTo(bytes);
-            return "data:image/png;base64,"+Convert.ToBase64String(bytes.ToArray());
+            return "data:image/webp;base64,"+Convert.ToBase64String(bytes.ToArray());
         }
         internal static int Run(Install install,Profile profile,string notice) {
             // Native dialogs, timers and the existing async setup handlers must stay on the

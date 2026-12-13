@@ -204,6 +204,8 @@ namespace Liveleek {
             Action<bool,string> check=(ok,what)=>{ if(!ok) throw new InvalidOperationException("Auto-update check: "+what); };
             check(AutoUpdate.Newer("1.3.15.kangaroo","1.3.14.kangaroo"),"newer patch");
             check(AutoUpdate.Newer("1.4.0.wombat","1.3.14.kangaroo"),"newer minor");
+            check(AutoUpdate.Newer("1.3.19.wallaby","1.3.18.kangaroo"),"newer patch, new suffix");
+            check(!AutoUpdate.Newer("1.3.18.kangaroo","1.3.19.wallaby"),"older patch, old suffix");
             check(AutoUpdate.Newer("v1.3.14.1","1.3.14.kangaroo"),"longer version");
             check(!AutoUpdate.Newer("1.3.14.kangaroo","1.3.14.kangaroo"),"same version");
             check(!AutoUpdate.Newer("1.3.12.kangaroo","1.3.14.kangaroo"),"older version");

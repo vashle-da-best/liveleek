@@ -133,7 +133,8 @@ namespace LiveleekSetup {
         public ComponentCard(Component item) {
             Item = item; Height = 62;
             Switch.Checked = item.Selected;
-            Switch.Visible = item.Present == null;
+            // A required component has no switch: it is installed (or already there).
+            Switch.Visible = item.Present == null && !item.Required;
             Switch.Changed += (s, e) => { Item.Selected = Switch.Checked; Invalidate(); };
             Controls.Add(Switch);
         }
@@ -149,25 +150,30 @@ namespace LiveleekSetup {
             if (Item.Selected) using (var bar = new LinearGradientBrush(new RectangleF(0, 10, 3, Height - 20), Theme.Cyan, Theme.Violet, LinearGradientMode.Vertical))
                 g.FillRectangle(bar, 0, 12, 3, Height - 24);
             int right = Width - Switch.Width - 34;
-            if (Item.Present != null) using (var f = Theme.Semibold(8.5f)) right = Width - TextRenderer.MeasureText(Item.Present, f).Width - 50;
+            string badgeText = Badge;
+            if (badgeText != null) using (var f = Theme.Semibold(8.5f)) right = Width - TextRenderer.MeasureText(badgeText, f).Width - 50;
             using (var title = Theme.Semibold(10.5f)) TextRenderer.DrawText(g, Item.Title, title, new Rectangle(18, 7, right - 18, 22), Theme.Text, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             using (var small = Theme.Font(8.5f)) {
                 TextRenderer.DrawText(g, Item.Detail, small, new Rectangle(18, 27, right - 18, 18), Theme.Muted, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 string from = Item.Source + (Item.Present == null ? " · " + Mb(Item.Size) : "");
                 TextRenderer.DrawText(g, from, small, new Rectangle(18, 42, right - 18, 18), Color.FromArgb(130, Theme.Cyan), TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
-            if (Item.Present != null) {
+            if (badgeText != null) {
+                // Green for what is there already, violet for a required one Setup installs.
+                Color tone = Item.Present != null ? Theme.Good : Theme.Violet;
                 using (var f = Theme.Semibold(8.5f)) {
-                    var size = TextRenderer.MeasureText(Item.Present, f);
+                    var size = TextRenderer.MeasureText(badgeText, f);
                     var badge = new RectangleF(Width - size.Width - 34, (Height - 26) / 2f, size.Width + 18, 26);
                     using (var path = Theme.Round(badge, 13)) {
-                        using (var fill = new SolidBrush(Color.FromArgb(40, Theme.Good))) g.FillPath(fill, path);
-                        using (var pen = new Pen(Color.FromArgb(120, Theme.Good))) g.DrawPath(pen, path);
+                        using (var fill = new SolidBrush(Color.FromArgb(40, tone))) g.FillPath(fill, path);
+                        using (var pen = new Pen(Color.FromArgb(140, tone))) g.DrawPath(pen, path);
                     }
-                    TextRenderer.DrawText(g, Item.Present, f, Rectangle.Round(badge), Theme.Good, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    TextRenderer.DrawText(g, badgeText, f, Rectangle.Round(badge), Item.Present != null ? Theme.Good : Theme.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 }
             }
         }
+        /// "Installed" (and the like), "Will be installed" for a required one, else none (a switch).
+        string Badge => Item.Present ?? (Item.Required ? "Will be installed" : null);
         internal static string Mb(long bytes) { return bytes < (1 << 20) ? "1 MB" : (bytes >> 20) + " MB"; }
     }
 
@@ -214,6 +220,29 @@ namespace LiveleekSetup {
             var done = new RectangleF(r.X, r.Y, Math.Max(r.Height, (float)(r.Width * value)), r.Height);
             using (var path = Theme.Round(done, r.Height / 2))
             using (var fill = new LinearGradientBrush(new RectangleF(r.X, r.Y, r.Width, r.Height), Theme.Cyan, Theme.Purple, LinearGradientMode.Horizontal)) g.FillPath(fill, path);
+        }
+    }
+
+    /// A link that opens its address in the player's browser (license terms).
+    internal sealed class Link : Painted {
+        public string Address;
+        bool hover;
+        public Link(string text, string address) {
+            Text = text; Address = address; Cursor = Cursors.Hand; TabStop = true; Font = Theme.Font(9);
+        }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override bool IsInputKey(Keys key) { return key == Keys.Enter || key == Keys.Space || base.IsInputKey(key); }
+        protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) OnClick(EventArgs.Empty); base.OnKeyDown(e); }
+        protected override void OnClick(EventArgs e) {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Address) { UseShellExecute = true })?.Dispose(); }
+            catch (Exception) { MessageBox.Show(FindForm(), "Open this address in your browser:\n\n" + Address, "Liveleek Setup", MessageBoxButtons.OK, MessageBoxIcon.Information); }
+            base.OnClick(e);
+        }
+        protected override void OnPaint(PaintEventArgs e) {
+            Theme.Smooth(e.Graphics);
+            using (var f = new Font(Font, hover || Focused ? FontStyle.Underline : FontStyle.Regular))
+                TextRenderer.DrawText(e.Graphics, Text + " ↗", f, ClientRectangle, Theme.Cyan, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
         }
     }
 

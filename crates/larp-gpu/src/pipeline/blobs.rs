@@ -632,6 +632,8 @@ pub(super) fn mark_passed_over() {
     let (warming, _, key) = WARMING.get();
     WARMING.set((warming, true, key));
     PASSED_OVER.fetch_add(1, Relaxed);
+    #[cfg(test)]
+    PASSED_OVER_HERE.with(|n| n.set(n.get() + 1));
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -852,6 +854,14 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// and nothing asked for them: counted by `super::make` once released, so one
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
+
+// [`mark_passed_over`]'s count on this thread alone: tests run side by side
+// and others add to [`PASSED_OVER`] meanwhile, so a test asserting on it
+// failed now and then.
+#[cfg(test)]
+thread_local! {
+    static PASSED_OVER_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Parameters for loading or creating a host pipeline through the
 /// `ID3D12PipelineLibrary1` backend when available.

@@ -498,6 +498,12 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// another description than the one their footprints were worked out from
 /// (must be 0).
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Registry textures made so far by drains ([`Maker::Drain`]), never
+/// emptied (`crate::hitch`, 1.3.16).
+pub(crate) fn made_by_drains() -> u64 {
+    MADE_BY[Maker::Drain as usize].load(Relaxed)
+}
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 
 /// A thing made early, ahead of the one that needs it
@@ -859,6 +865,9 @@ impl Hosted {
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.made
             .get_or_init(|| {
+                // 1.3.16: a drain's making (or wait) is timed for the hitch lines.
+                let _made = matches!(by, Maker::Drain)
+                    .then(|| crate::submitzones::enter(crate::submitzones::Place::TexMake));
                 // One made early is taken; one being made early is waited
                 // for. From here on none is made early.
                 let (early, waited) = self.early.close_timed();
@@ -6157,11 +6166,16 @@ mod early_tests {
         };
         has_started.recv().unwrap();
         let made: Arc<OnceLock<Option<u32>>> = Arc::default();
+        // The drain says when it asks, and is given 100 ms from then: with
+        // the whole suite running it sometimes had not asked yet when the
+        // making was let go, and its wait was shorter than the test's 40 ms.
+        let (asking, has_asked) = mpsc::channel::<()>();
         let drain = {
             let (early, made, makings) = (early.clone(), made.clone(), makings.clone());
             std::thread::spawn(move || {
                 let mut waited = None;
                 let made = *made.get_or_init(|| {
+                    asking.send(()).unwrap();
                     let (early, w) = early.close_timed();
                     waited = w;
                     early.or_else(|| {
@@ -6172,7 +6186,8 @@ mod early_tests {
                 (made, waited)
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        has_asked.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!drain.is_finished(), "the drain waits for the making early");
         go.send(()).unwrap();
         assert_eq!(maker.join().unwrap(), MadeEarly::Made);

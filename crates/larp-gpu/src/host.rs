@@ -698,6 +698,229 @@ pub(crate) fn planned_mip_recording_enabled() -> bool {
     *ENABLED.get_or_init(|| larp_core::switch::on("LARP_PLANNED_MIP_RECORD"))
 }
 
+/// 1.3.18: independent mip uploads into fresh textures go on the copy
+/// queue (`LARP_MIP_COPY_QUEUE`, default on; `0` keeps them on the graphics
+/// queue as before). AMD's and Microsoft's guidance for streamed uploads:
+/// the copy engine runs beside the graphics queue (the card is at 100% in
+/// play), and the handles take the textures a submission later, once the
+/// copies have run, so the graphics queue does not wait for them in the
+/// submission that sends them ([`MIP_PENDING`], `Host::mips_publish`).
+fn mip_copy_queue_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = matches!(
+            std::env::var("LARP_MIP_COPY_QUEUE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        );
+        tracing::info!(on = !off, "mip uploads on the copy queue (LARP_MIP_COPY_QUEUE)");
+        !off
+    })
+}
+
+/// Mip uploads sent on the copy queue whose handles take their textures at
+/// a later submission (`Host::mips_publish`): what the end of
+/// `Host::mips_send` does for uploads on the graphics queue, kept until then.
+struct MipPending {
+    /// The copy queue's fence value behind the copies.
+    value: u64,
+    /// The copy lists, kept with the submission that publishes them.
+    lists: Vec<Small>,
+    /// Each texture, its resting state, and whether the copies wrote it: the
+    /// copy queue leaves one it wrote in COMMON (state decay); one it did
+    /// not (a handle's `Shows` alone) is still in COPY_DEST, as made
+    /// (1.3.20). The publishing list moves each to its resting state.
+    textures: Vec<(std::sync::Arc<crate::texevents::Hosted>, ID3D12Resource, D3D12_RESOURCE_STATES, bool)>,
+    shows: Vec<(u64, std::sync::Arc<crate::texevents::Hosted>)>,
+    /// The upload buffers, retired with the publishing submission.
+    buffers: Vec<ID3D12Resource>,
+    /// 1.3.19: submissions that left it for later, its copies not done.
+    deferred: u32,
+    /// 1.3.21: sent on the mip stream's own copy queue ([`StreamQueue`]),
+    /// `value` of its fence; else on the host's copy queue.
+    stream: bool,
+}
+
+// SAFETY: D3D12 objects are free-threaded; taken only on the submit path,
+// under the submission lock.
+unsafe impl Send for MipPending {}
+
+static MIP_PENDING: std::sync::Mutex<Vec<MipPending>> = std::sync::Mutex::new(Vec::new());
+
+/// Copy-queue mip uploads: batches sent, copies in them, publications
+/// whose copies had not finished (the graphics queue waited for them), and
+/// submissions that left them for later (1.3.19).
+static MIP_COPY_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// 1.3.19: the mip stream (`LARP_MIP_STREAM`, default on; with
+/// `LARP_MIP_COPY_QUEUE` off it is off too). A thread of its own takes
+/// queued mip uploads as they are queued, makes their textures and records
+/// their copies off the frame, and takes the submission lock only to send
+/// them on the copy queue (the copy queue's fence and lists are kept under
+/// it); the handles take them at a later submission (`Host::mips_publish`).
+/// NVIDIA's advice: no heavy recording on the thread that submits. `0`:
+/// recorded at the submission, as in 1.3.18.
+fn mip_stream_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = matches!(
+            std::env::var("LARP_MIP_STREAM").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        );
+        let on = !off && mip_copy_queue_enabled();
+        tracing::info!(on, "mip uploads recorded off the frame (LARP_MIP_STREAM)");
+        on
+    })
+}
+
+/// The mip stream: batches sent, copies in them, batches given back because
+/// a texture of theirs went to the graphics queue while they were recorded,
+/// takes with nothing it could send, tries for the submission lock that
+/// found it held (1.3.20), and batches it could not record (1.3.20).
+static MIP_STREAM_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// 1.3.20: how long the mip stream gathers queued uploads after a batch
+/// before it takes the next (`LARP_MIP_STREAM_GATHER_MS`, default 16, at
+/// most 100; 0: at once, as in 1.3.19). 1.3.21: used only with
+/// `LARP_MIP_STREAM_PER_FRAME=0`.
+fn mip_stream_gather() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = std::env::var("LARP_MIP_STREAM_GATHER_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16).min(100);
+        tracing::info!(ms, "mip stream: gathering uploads between batches (LARP_MIP_STREAM_GATHER_MS)");
+        ms
+    });
+    std::time::Duration::from_millis(ms)
+}
+
+/// An on/off switch of the environment, on unless `0`/`off`/`false`/`no`.
+fn env_on(name: &str) -> bool {
+    !matches!(
+        std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// 1.3.21: the mip stream sends at most one batch a presented frame
+/// (`LARP_MIP_STREAM_PER_FRAME`, default on; `0`: [`mip_stream_gather`]
+/// apart). Intel's Sampler Feedback Streaming sample takes its work once a
+/// frame and drains all of it into one submission and one fence signal.
+fn mip_stream_per_frame() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = env_on("LARP_MIP_STREAM_PER_FRAME");
+        tracing::info!(on, "mip stream: one batch a frame (LARP_MIP_STREAM_PER_FRAME)");
+        on
+    })
+}
+
+/// 1.3.21: the mip stream's own copy queue and fence. Intel's Sampler
+/// Feedback Streaming sample and The Division keep streaming copies on copy
+/// queues of their own; sharing the host's copy queue made the stream take
+/// the submission lock (its fence is kept under it), and a submission
+/// waited on the stream (1.3.19: up to 14 ms). Only the stream's thread
+/// sends to it and signals its fence (one timeline, one signaller).
+struct StreamQueue {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    /// The last value signalled.
+    sent: AtomicU64,
+}
+
+// SAFETY: D3D12 queues and fences are free-threaded.
+unsafe impl Send for StreamQueue {}
+unsafe impl Sync for StreamQueue {}
+
+static STREAM_QUEUE: std::sync::OnceLock<Option<StreamQueue>> = std::sync::OnceLock::new();
+
+/// The mip stream's copy queue, made the first time it is asked for (on
+/// the stream's thread); `None`: it could not be made (the stream gives
+/// its work to the submissions).
+fn stream_queue(device: &ID3D12Device) -> Option<&'static StreamQueue> {
+    STREAM_QUEUE
+        .get_or_init(|| {
+            // SAFETY: plain object creation on our device.
+            let made = unsafe {
+                (|| -> windows::core::Result<StreamQueue> {
+                    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    })?;
+                    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                    Ok(StreamQueue { queue, fence, sent: AtomicU64::new(0) })
+                })()
+            };
+            match made {
+                Ok(q) => {
+                    tracing::info!("mip stream: a copy queue of its own made");
+                    Some(q)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "mip stream: no copy queue of its own; its work goes to the submissions");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// The stream's fence's completed value (`u64::MAX` with no queue: nothing
+/// of it waits).
+fn stream_done() -> u64 {
+    match STREAM_QUEUE.get() {
+        // SAFETY: a plain query.
+        Some(Some(q)) => unsafe { q.fence.GetCompletedValue() },
+        _ => u64::MAX,
+    }
+}
+
+/// 1.3.21: the order between the mip stream and a submission's mip step.
+/// A submission holds it through its mip step, taken without waiting (held
+/// by the stream: the step waits for the next submission); the stream holds
+/// it to check its textures, send its batch and queue it for publication.
+static MIP_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Submissions whose mip step waited for the next because the stream held
+/// [`MIP_ORDER`].
+static MIP_ORDER_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+/// What a turn of the mip stream came to ([`Host::mips_stream_once`]).
+enum StreamTurn {
+    /// It sent a batch.
+    Sent,
+    /// What comes first is not its to send: it waits for a submission to
+    /// take it.
+    NotMine,
+    /// A handle's ops are under way, its `Shows` not queued yet: it tries
+    /// again when more is queued.
+    Waiting,
+    /// Nothing waited.
+    Nothing,
+}
+
+/// Starts the mip stream's thread, once ([`mip_stream_enabled`]).
+fn start_mip_stream() {
+    // (Not in tests: their hosts are not the run's.)
+    if cfg!(test) {
+        return;
+    }
+    {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let spawned = std::thread::Builder::new().name("liveleek-mip-stream".into()).spawn(|| {
+                crate::submitzones::off_frame();
+                crate::mips::set_stream(std::thread::current());
+                if let Some(host) = host() {
+                    host.mips_stream_run();
+                }
+            });
+            match spawned {
+                Ok(_) => tracing::info!("mip stream started: mip uploads recorded off the frame (LARP_MIP_STREAM)"),
+                Err(e) => tracing::warn!(error = %e, "the mip stream could not start; mip uploads are recorded at the submission"),
+            }
+        });
+    }
+}
+
 /// Partition by copy count while keeping every destination on one list.
 /// Fall back to fewer lists if any contiguous group would be too small.
 fn mip_record_ranges(weights: &[usize]) -> Option<Vec<std::ops::Range<usize>>> {
@@ -8893,6 +9116,17 @@ pub(crate) fn set_thread_priority(delta: i32) {
     }
 }
 
+/// 1.3.23: the lander's priority (`LARP_LAND_PRIORITY`, -2 to 2, default
+/// 0, normal; 1.3.22 and before: 2, the highest). Nothing waits for it but
+/// the kept lists' refilling ([`crate::list::recycle`]); it ran 3 to 9 ms a
+/// frame at the level of the title's render threads, and the usual advice
+/// is to lower a background thread rather than have it vie with those.
+fn land_priority() -> i32 {
+    let p = std::env::var("LARP_LAND_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0).clamp(-2, 2);
+    tracing::info!(priority = p, "landed lists reset at this thread priority (LARP_LAND_PRIORITY)");
+    p
+}
+
 /// Starts the threads of [`late`], once: the one that looks at what
 /// queues hold, the lander, and the one that lands flights.
 fn late_threads() {
@@ -8906,7 +9140,7 @@ fn late_threads() {
         }
         // Without it landed lists would never come back for reuse.
         if let Err(e) = std::thread::Builder::new().name("larp-land".into()).spawn(|| {
-            set_thread_priority(2);
+            set_thread_priority(land_priority());
             lander();
         }) {
             fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
@@ -9887,7 +10121,12 @@ impl Host {
     /// original position after `texture_send` ([`Host::send_readback_owned`]).
     fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_and_heap_send");
+        // 1.3.20: its parts timed apart for the hitch lines (1.3.18 timed
+        // `small_send`, which this path does not call).
+        let pieces_step = crate::submitzones::enter(crate::submitzones::Place::SmallPieces);
         let pieces = crate::pieces::take(number);
+        drop(pieces_step);
+        let take_step = crate::submitzones::enter(crate::submitzones::Place::SmallTake);
         // Copies placed in reused memory, zeroed ahead of this submission's
         // lists (`crate::shadow::zero_on_card`), first among the copies.
         let (zeroing, zeros) = if crate::shadow::zeroing_waiting() {
@@ -9904,6 +10143,8 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
+        drop(take_step);
+        let heap_step = crate::submitzones::enter(crate::submitzones::Place::SmallHeap);
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
@@ -9921,6 +10162,7 @@ impl Host {
             }
             _ => false,
         };
+        drop(heap_step);
         // #3900: an update sends only its dirty spans, one copy each.
         let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
         let copy_total = zero_copies
@@ -9932,9 +10174,11 @@ impl Host {
             );
         if copy_total > 0 {
             if !pieces.is_empty() {
+                let _step = crate::submitzones::enter(crate::submitzones::Place::SmallTiles);
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
+            let copy_step = crate::submitzones::enter(crate::submitzones::Place::SmallCopy);
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(copy_total);
             if let Some(from) = &zeros {
                 for (to, len) in &zeroing {
@@ -9981,7 +10225,9 @@ impl Host {
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
+            drop(copy_step);
         }
+        let _retire_step = crate::submitzones::enter(crate::submitzones::Place::SmallRetire);
         if copy_total > 0 || heap.is_some() || !zeroing.is_empty() {
             let mut retired_bytes: usize = 0;
             let mut retired_up: Vec<ID3D12Resource> = zeroing.into_iter().map(|(to, _)| to).collect();
@@ -10021,12 +10267,15 @@ impl Host {
     /// [`Host::send_readback_owned`].
     fn small_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_send");
+        // 1.3.18: its parts timed apart for the hitch lines (`crate::submitzones`).
+        let take_step = crate::submitzones::enter(crate::submitzones::Place::SmallTake);
         let (zeroing, zeros) = if crate::shadow::zeroing_waiting() {
             crate::shadow::take_zeroing()
         } else {
             (Vec::new(), None)
         };
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
+        drop(take_step);
         if owned.is_empty() && zeroing.is_empty() {
             return Vec::new();
         }
@@ -10063,7 +10312,11 @@ impl Host {
                     });
                 });
             }
-            self.copy_send(number, &copies);
+            {
+                let _step = crate::submitzones::enter(crate::submitzones::Place::SmallCopy);
+                self.copy_send(number, &copies);
+            }
+            let _retire_step = crate::submitzones::enter(crate::submitzones::Place::SmallRetire);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -10529,11 +10782,17 @@ impl Host {
             Some(b) => b,
             None => &mut local,
         };
-        self.mips_send(number, Some(batch));
+        // 1.3.16: each part timed apart for the hitch lines (`crate::submitzones`).
+        {
+            let _part = crate::submitzones::enter(crate::submitzones::Place::TexMips);
+            self.mips_send(number, Some(batch));
+        }
         if let Some(drained) = crate::texevents::take() {
+            let _part = crate::submitzones::enter(crate::submitzones::Place::TexDrain);
             self.texture_drain(number, drained, Some(batch));
         }
         local.flush(self);
+        let _slots = crate::submitzones::enter(crate::submitzones::Place::TexSlots);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -10669,6 +10928,7 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.into_buffer().map(|(b, _)| b)),
         );
+        let _slots = crate::submitzones::enter(crate::submitzones::Place::TexSlots);
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -10692,12 +10952,583 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
+    /// 1.3.18: records `uploads` (texture index, upload buffer, copies) into
+    /// `textures`, all fresh and in COPY_DEST, on copy lists (with
+    /// `helpers`, the kept helper threads record all but the first,
+    /// `crate::recordpool`; without, one list on this thread). The lists,
+    /// closed, and the copies; `None`: nothing recorded.
+    fn mips_copy_record(
+        &self,
+        textures: &[&ID3D12Resource],
+        uploads: &[(usize, &ID3D12Resource, &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)])],
+        helpers: bool,
+    ) -> Option<(Vec<Small>, usize)> {
+        if uploads.is_empty() {
+            return None;
+        }
+        let distinct: std::collections::HashSet<_> = textures.iter().map(|t| t.as_raw() as usize).collect();
+        if distinct.len() != textures.len() {
+            return None;
+        }
+        let mut weights = vec![0usize; textures.len()];
+        for &(i, _, copies) in uploads {
+            weights[i] += copies.len();
+        }
+        let ranges = if helpers { mip_record_ranges(&weights) } else { None }.unwrap_or_else(|| vec![0..textures.len()]);
+        let mut group_for = vec![0usize; textures.len()];
+        for (group, range) in ranges.iter().enumerate() {
+            group_for[range.clone()].fill(group);
+        }
+        let mut jobs = vec![Vec::new(); ranges.len()];
+        for &(i, buffer, copies) in uploads {
+            jobs[group_for[i]].push((i, buffer, copies));
+        }
+        let mut lists: Vec<Small> = Vec::with_capacity(ranges.len());
+        for _ in &ranges {
+            let taken = {
+                let _step = crate::submitzones::enter(crate::submitzones::Place::MipList);
+                self.copy_list()
+            };
+            let Some(small) = taken else {
+                for (_, list) in &lists {
+                    // SAFETY: open lists of ours, never sent.
+                    let _ = unsafe { list.Close() };
+                }
+                return None;
+            };
+            lists.push(small);
+        }
+        let record = |group: usize, list: &ID3D12GraphicsCommandList| -> bool {
+            // SAFETY: each list has its own allocator; destinations are
+            // disjoint across lists; the caller keeps textures and upload
+            // buffers until the copies have run ([`MIP_PENDING`]).
+            unsafe {
+                for &(i, buffer, copies) in &jobs[group] {
+                    for &(subresource, footprint) in copies {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(textures[i]),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(buffer),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    }
+                }
+                list.Close().is_ok()
+            }
+        };
+        let recorded = {
+            let _step = crate::submitzones::enter(crate::submitzones::Place::MipRecord);
+            let record = &record;
+            let helpers: Vec<Box<dyn FnOnce() -> bool + Send + '_>> = lists
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(group, (_, list))| Box::new(move || record(group, list)) as Box<dyn FnOnce() -> bool + Send + '_>)
+                .collect();
+            crate::recordpool::run(helpers, || record(0, &lists[0].1))
+        };
+        if !recorded {
+            return None;
+        }
+        Some((lists, weights.iter().sum()))
+    }
+
+    /// 1.3.18: sends closed copy lists of mip uploads on the copy queue,
+    /// under the submission lock (the copy queue's fence is kept under it):
+    /// the fence value behind them, or `None` with nothing sent. 1.3.21:
+    /// with `stream`, on the mip stream's own copy queue instead, from its
+    /// thread alone (no lock).
+    fn mips_copy_execute(
+        &self,
+        lists: &[Small],
+        copies: usize,
+        textures: usize,
+        stream: Option<&StreamQueue>,
+    ) -> Option<u64> {
+        let commands: windows::core::Result<Vec<Option<ID3D12CommandList>>> =
+            lists.iter().map(|(_, list)| list.cast().map(Some)).collect();
+        let Ok(commands) = commands else { return None };
+        let _step = crate::submitzones::enter(crate::submitzones::Place::MipSend);
+        let value = match stream {
+            Some(q) => {
+                let value = q.sent.load(Ordering::Relaxed) + 1;
+                // SAFETY: closed copy lists; textures and buffers held until
+                // the copies have run; this thread alone signals the fence.
+                let signalled = crate::submitzones::host(|| unsafe {
+                    q.queue.ExecuteCommandLists(&commands);
+                    q.queue.Signal(&q.fence, value)
+                });
+                if let Err(e) = signalled {
+                    fail(format_args!("the mip stream's copy queue could not be signalled ({e})"));
+                }
+                q.sent.store(value, Ordering::Relaxed);
+                value
+            }
+            None => {
+                crate::submitzones::host(|| {
+                    // SAFETY: closed lists of the copy queue's type; textures
+                    // and buffers held until the copies have run.
+                    unsafe { self.copy_queue.ExecuteCommandLists(&commands) };
+                });
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                self.copies_signalled().1
+            }
+        };
+        let batches = MIP_COPY_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+        MIP_COPY_STATS[1].fetch_add(copies as u64, Ordering::Relaxed);
+        if batches.is_power_of_two() {
+            tracing::info!(
+                batches,
+                copies,
+                lists = lists.len(),
+                textures,
+                by = if stream.is_some() { "stream" } else { "submission" },
+                waited = MIP_COPY_STATS[2].load(Ordering::Relaxed),
+                left_for_later = MIP_COPY_STATS[3].load(Ordering::Relaxed),
+                streamed = MIP_STREAM_STATS[0].load(Ordering::Relaxed),
+                stream_gave_back = MIP_STREAM_STATS[2].load(Ordering::Relaxed),
+                stream_not_its = MIP_STREAM_STATS[3].load(Ordering::Relaxed),
+                stream_waiting_for_shows = MIP_STREAM_STATS[4].load(Ordering::Relaxed),
+                stream_could_not_record = MIP_STREAM_STATS[5].load(Ordering::Relaxed),
+                frame_steps_skipped = MIP_ORDER_SKIPS.load(Ordering::Relaxed),
+                backstops = crate::mips::backstops(),
+                "mip uploads sent on a copy queue (LARP_MIP_COPY_QUEUE, LARP_MIP_STREAM)"
+            );
+        }
+        Some(value)
+    }
+
+    /// 1.3.18, at the submission: [`Host::mips_copy_record`] (with the
+    /// helpers) and [`Host::mips_copy_execute`].
+    fn mips_copy_queue_send(
+        &self,
+        textures: &[&ID3D12Resource],
+        uploads: &[(usize, &ID3D12Resource, &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)])],
+    ) -> Option<(u64, Vec<Small>)> {
+        let (lists, copies) = self.mips_copy_record(textures, uploads, true)?;
+        let value = self.mips_copy_execute(&lists, copies, textures.len(), None)?;
+        Some((value, lists))
+    }
+
+    /// 1.3.19: the mip stream's thread, for the run: a turn
+    /// ([`Host::mips_stream_once`]) when ops were queued since the last
+    /// (woken by `crate::mips`). When what comes first is not its, it waits
+    /// for a submission to take that; while a handle's `Shows` is not queued
+    /// yet, it tries again when more is (at most every 4 ms). 1.3.21: after a
+    /// batch, the next waits for the next presented frame (at most 50 ms;
+    /// [`mip_stream_per_frame`]).
+    fn mips_stream_run(&self) {
+        let per_frame = mip_stream_per_frame();
+        let gather = mip_stream_gather();
+        let mut sent_at: Option<(std::time::Instant, u64)> = None;
+        let mut last_try = std::time::Instant::now();
+        let mut tried = u64::MAX;
+        let mut stuck: Option<u64> = None;
+        loop {
+            crate::mips::stream_beat();
+            let queued = crate::mips::queued_count();
+            let go = crate::mips::waiting()
+                && match stuck {
+                    Some(takes) => crate::mips::takes() != takes,
+                    None => queued != tried,
+                };
+            if !go {
+                let wait = if stuck.is_some() { 16 } else { 100 };
+                std::thread::park_timeout(std::time::Duration::from_millis(wait));
+                continue;
+            }
+            if let Some((at, frame)) = sent_at {
+                loop {
+                    let next = if per_frame {
+                        crate::queue::presented() != frame || at.elapsed() >= std::time::Duration::from_millis(50)
+                    } else {
+                        at.elapsed() >= gather
+                    };
+                    if next {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    crate::mips::stream_beat();
+                }
+            }
+            let since = last_try.elapsed();
+            if since < std::time::Duration::from_millis(4) {
+                std::thread::sleep(std::time::Duration::from_millis(4) - since);
+            }
+            last_try = std::time::Instant::now();
+            tried = crate::mips::queued_count();
+            stuck = None;
+            match self.mips_stream_once() {
+                StreamTurn::Sent => {
+                    sent_at = Some((std::time::Instant::now(), crate::queue::presented()));
+                    tried = u64::MAX;
+                }
+                StreamTurn::NotMine => stuck = Some(crate::mips::takes()),
+                StreamTurn::Waiting => {
+                    MIP_STREAM_STATS[4].fetch_add(1, Ordering::Relaxed);
+                }
+                StreamTurn::Nothing => {}
+            }
+        }
+    }
+
+    /// 1.3.19: one turn of the mip stream. Takes what waits
+    /// (`crate::mips::take_for_stream`; a submission takes nothing
+    /// meanwhile), and of it what `crate::mips::stream_prefix` gives it (the
+    /// one rule the submissions go by too: whole handles' CPU uploads into
+    /// textures no graphics-queue list has had, each ending at its `Shows`);
+    /// makes their textures and records their copies here, off the frame;
+    /// then, holding [`MIP_ORDER`], sends them on its own copy queue
+    /// ([`StreamQueue`]) behind the host copy queue's mip uploads not yet
+    /// published, unless a texture of theirs went to the graphics queue
+    /// meanwhile (all given back then, for a submission). What it does not
+    /// send goes back ahead of anything queued since.
+    fn mips_stream_once(&self) -> StreamTurn {
+        use crate::mips::Op;
+        use crate::texevents::Hosted;
+        let plan_step = crate::submitzones::enter(crate::submitzones::Place::StreamPlan);
+        let Some(mut ops) = crate::mips::take_for_stream() else { return StreamTurn::Nothing };
+        let cut = match crate::mips::stream_prefix(&ops) {
+            crate::mips::StreamPrefix::Ready(cut) => cut,
+            crate::mips::StreamPrefix::Waiting => {
+                crate::mips::stream_done(ops);
+                return StreamTurn::Waiting;
+            }
+            crate::mips::StreamPrefix::NotMine => {
+                MIP_STREAM_STATS[3].fetch_add(1, Ordering::Relaxed);
+                crate::mips::stream_done(ops);
+                return StreamTurn::NotMine;
+            }
+        };
+        let rest = ops.split_off(cut);
+        let give_back = |mut ops: Vec<Op>, rest: Vec<Op>| {
+            ops.extend(rest);
+            crate::mips::stream_done(ops);
+        };
+        let Some(queue) = stream_queue(&self.device) else {
+            MIP_STREAM_STATS[5].fetch_add(1, Ordering::Relaxed);
+            crate::mips::stream_declined();
+            give_back(ops, rest);
+            return StreamTurn::NotMine;
+        };
+        fn find(
+            textures: &mut Vec<(std::sync::Arc<Hosted>, ID3D12Resource)>,
+            index: &mut FastMap<usize, usize>,
+            hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = index.get(&key) {
+                return Some(i);
+            }
+            let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            let i = textures.len();
+            textures.push((hosted.clone(), texture));
+            index.insert(key, i);
+            Some(i)
+        }
+        let mut textures: Vec<(std::sync::Arc<Hosted>, ID3D12Resource)> = Vec::new();
+        let mut index: FastMap<usize, usize> = FastMap::default();
+        let mut uploads_at: Vec<(usize, usize)> = Vec::new();
+        for (k, op) in ops.iter().enumerate() {
+            match op {
+                Op::Upload { into, .. } => {
+                    if let Some(i) = find(&mut textures, &mut index, into) {
+                        uploads_at.push((k, i));
+                    }
+                }
+                Op::Shows { hosted, .. } => {
+                    let _ = find(&mut textures, &mut index, hosted);
+                }
+                _ => {}
+            }
+        }
+        drop(plan_step);
+        let written: std::collections::HashSet<usize> = uploads_at.iter().map(|&(_, i)| i).collect();
+        let (lists, copies) = if uploads_at.is_empty() {
+            (Vec::new(), 0)
+        } else {
+            let recorded = {
+                let _step = crate::submitzones::enter(crate::submitzones::Place::StreamRecord);
+                let resources: Vec<&ID3D12Resource> = textures.iter().map(|(_, t)| t).collect();
+                let uploads: Vec<(usize, &ID3D12Resource, &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)])> = uploads_at
+                    .iter()
+                    .filter_map(|&(k, i)| match &ops[k] {
+                        Op::Upload { buffer, copies, .. } => Some((i, buffer, copies.as_slice())),
+                        _ => None,
+                    })
+                    .collect();
+                self.mips_copy_record(&resources, &uploads, false)
+            };
+            let Some(recorded) = recorded else {
+                MIP_STREAM_STATS[5].fetch_add(1, Ordering::Relaxed);
+                crate::mips::stream_declined();
+                give_back(ops, rest);
+                return StreamTurn::NotMine;
+            };
+            recorded
+        };
+        let order = {
+            let _step = crate::submitzones::enter(crate::submitzones::Place::StreamLock);
+            MIP_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+        };
+        let send_step = crate::submitzones::enter(crate::submitzones::Place::StreamSend);
+        // A submission sent one of these textures on the graphics queue
+        // while they were recorded: its copies there must go first.
+        let sent = if textures.iter().any(|(hosted, _)| hosted.ready()) {
+            None
+        } else if lists.is_empty() {
+            Some(0)
+        } else {
+            // Behind the host copy queue's mip uploads not yet published
+            // (they may write these textures; another queue, no order).
+            let behind = MIP_PENDING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|p| !p.stream)
+                .map(|p| p.value)
+                .max();
+            // SAFETY: a plain query, and a wait on our own queue for a value
+            // already signalled on the host's copy queue.
+            if let Some(value) = behind
+                && unsafe { self.copy_fence.GetCompletedValue() } < value
+                && let Err(e) = unsafe { queue.queue.Wait(&self.copy_fence, value) }
+            {
+                fail(format_args!("the mip stream's copy queue could not wait for the host's ({e})"));
+            }
+            self.mips_copy_execute(&lists, copies, textures.len(), Some(queue))
+        };
+        let Some(value) = sent else {
+            for small in lists {
+                // Never sent: their allocators may be had again at once.
+                keep_copy(0, small);
+            }
+            MIP_STREAM_STATS[2].fetch_add(1, Ordering::Relaxed);
+            give_back(ops, rest);
+            drop(order);
+            drop(send_step);
+            return StreamTurn::NotMine;
+        };
+        let mut shows = Vec::new();
+        let mut buffers = Vec::new();
+        for op in &ops {
+            match op {
+                Op::Upload { buffer, .. } => buffers.push(buffer.clone()),
+                Op::Shows { handle, hosted } => shows.push((*handle, hosted.clone())),
+                _ => {}
+            }
+        }
+        let pending = MipPending {
+            value,
+            lists,
+            textures: textures
+                .into_iter()
+                .enumerate()
+                .map(|(i, (hosted, texture))| {
+                    let resting = hosted.rest();
+                    (hosted, texture, resting, written.contains(&i))
+                })
+                .collect(),
+            shows,
+            buffers,
+            deferred: 0,
+            stream: true,
+        };
+        MIP_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(pending);
+        crate::mips::stream_done(rest);
+        crate::mips::stream_sent();
+        drop(order);
+        drop(send_step);
+        MIP_STREAM_STATS[0].fetch_add(1, Ordering::Relaxed);
+        MIP_STREAM_STATS[1].fetch_add(copies as u64, Ordering::Relaxed);
+        StreamTurn::Sent
+    }
+
+    /// 1.3.18: the copy-queue mip uploads of earlier submissions
+    /// ([`MIP_PENDING`]) give their handles their textures: the textures
+    /// moved to their resting states on the graphics queue, then what the
+    /// end of `Host::mips_send` does. 1.3.19: only those whose copies are
+    /// done (in order), so the graphics queue does not wait for a copy
+    /// queue; the rest wait for a later submission, unless other mip work
+    /// waits behind them (not the stream's) or they waited three
+    /// submissions already (then all, behind the copies). 1.3.20: a batch
+    /// goes with every later one that shares a texture. 1.3.21: each by its
+    /// own queue's fence (the host's copy queue, or the stream's). Whether
+    /// some were left for later.
+    fn mips_publish(&self, number: u64, batch: Option<&mut PreGraphics>) -> bool {
+        let (pending, left, forced) = {
+            let mut queue = MIP_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.is_empty() {
+                return false;
+            }
+            // SAFETY: a plain query.
+            let copy_done = unsafe { self.copy_fence.GetCompletedValue() };
+            let stream_done = stream_done();
+            let done = |p: &MipPending| p.value <= if p.stream { stream_done } else { copy_done };
+            let ready = queue.iter().take_while(|p| done(p)).count();
+            let forced = ready < queue.len()
+                && ((crate::mips::waiting() && !crate::mips::streaming() && !crate::mips::left_for_stream())
+                    || queue[ready..].iter().any(|p| p.deferred >= 3));
+            let mut take = if forced { queue.len() } else { ready };
+            while take > 0 && take < queue.len() {
+                let later: std::collections::HashSet<usize> =
+                    queue[take..].iter().flat_map(|p| p.textures.iter().map(|t| t.1.as_raw() as usize)).collect();
+                if queue[..take].iter().any(|p| p.textures.iter().any(|t| later.contains(&(t.1.as_raw() as usize)))) {
+                    take -= 1;
+                } else {
+                    break;
+                }
+            }
+            for p in &mut queue[take..] {
+                p.deferred += 1;
+            }
+            let pending: Vec<MipPending> = queue.drain(..take).collect();
+            (pending, !queue.is_empty(), forced)
+        };
+        if left {
+            MIP_COPY_STATS[3].fetch_add(1, Ordering::Relaxed);
+        }
+        if pending.is_empty() {
+            return left;
+        }
+        let _step = crate::submitzones::enter(crate::submitzones::Place::MipPublish);
+        if forced {
+            // SAFETY: plain queries.
+            let copy_done = unsafe { self.copy_fence.GetCompletedValue() };
+            if pending.iter().any(|p| !p.stream && p.value > copy_done) {
+                self.behind_copies(crate::queues::GRAPHICS);
+            }
+            let stream_last = pending.iter().filter(|p| p.stream).map(|p| p.value).max().unwrap_or(0);
+            if stream_last > stream_done()
+                && let Some(Some(q)) = STREAM_QUEUE.get()
+            {
+                // SAFETY: our queue and the stream's fence, at a value whose
+                // signal is on the stream's queue.
+                if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Wait(&q.fence, stream_last) } {
+                    fail(format_args!("the graphics queue could not be told to wait for the mip stream ({e})"));
+                }
+            }
+            MIP_COPY_STATS[2].fetch_add(1, Ordering::Relaxed);
+        }
+        // One barrier a texture (several batches may have it): from COMMON
+        // where any of them wrote it on a copy queue, else from COPY_DEST,
+        // as it was made (1.3.20; 1.3.18 and 1.3.19 said COMMON for all).
+        let mut states: Vec<(&ID3D12Resource, D3D12_RESOURCE_STATES, bool)> = Vec::new();
+        let mut at: FastMap<usize, usize> = FastMap::default();
+        for (_, texture, rest, written) in pending.iter().flat_map(|p| p.textures.iter()) {
+            match at.get(&(texture.as_raw() as usize)) {
+                Some(&i) => states[i].2 |= *written,
+                None => {
+                    at.insert(texture.as_raw() as usize, states.len());
+                    states.push((texture, *rest, *written));
+                }
+            }
+        }
+        let barriers: Vec<_> = states
+            .iter()
+            .filter_map(|&(texture, rest, written)| {
+                let before = if written { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_COPY_DEST };
+                (before != rest).then(|| transition(texture, before, rest))
+            })
+            .collect();
+        if !barriers.is_empty() {
+            let Some((lease, list)) = self.small_list() else {
+                fail(format_args!("no host list for the copy queue's mip uploads' states"));
+            };
+            crate::cardzones::layer(&list, true, "layer: copy-queue mip uploads' states");
+            // SAFETY: the list's last submission finished; live textures
+            // (held by `pending` until below, then by their entries).
+            let sent = unsafe {
+                (|| -> windows::core::Result<()> {
+                    list.ResourceBarrier(&barriers);
+                    crate::cardzones::layer_close(&list);
+                    list.Close()?;
+                    if let Some(batch) = batch {
+                        batch.push(&list);
+                    } else {
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            Ok(())
+                        })?;
+                        self.card_sent(crate::queues::GRAPHICS);
+                    }
+                    Ok(())
+                })()
+            };
+            if let Err(e) = sent {
+                fail(format_args!("the copy queue's mip uploads' states could not be sent ({e})"));
+            }
+            keep_small(number, (lease, list), Vec::new());
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
+        let mut handles = Vec::new();
+        for p in pending {
+            for small in p.lists {
+                keep_copy(number, small);
+            }
+            for (hosted, ..) in &p.textures {
+                hosted.drained();
+            }
+            for (handle, hosted) in &p.shows {
+                hosted.set_sent(number);
+                crate::texevents::handle_sent(*handle, hosted);
+                crate::mips::sent(*handle);
+                handles.push(*handle);
+            }
+            // Until this submission has finished: it runs behind the copies.
+            retire_unique_upload_buffers(p.buffers);
+        }
+        let (slots, creation_slots) = crate::texevents::mip_slots_to_remake_batch(&handles);
+        crate::mips::remade((slots.len() + creation_slots.len()) as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        }
+        for slot in creation_slots {
+            crate::descriptor::mirror_now(slot);
+        }
+        left
+    }
+
     fn mips_send(&self, number: u64, mut batch: Option<&mut PreGraphics>) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
-        crate::mips::submission();
-        let ops = crate::mips::take();
+        {
+            let _trim = crate::submitzones::enter(crate::submitzones::Place::TexTrim);
+            crate::mips::submission();
+        }
+        // 1.3.19: the mip stream records mip uploads off the frame.
+        if mip_stream_enabled() {
+            start_mip_stream();
+        }
+        // 1.3.21: the mip step in order with the mip stream ([`MIP_ORDER`]),
+        // never waiting for it: while it sends, this step waits for the
+        // next submission.
+        let _order = match MIP_ORDER.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                MIP_ORDER_SKIPS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        // 1.3.18: earlier copy-queue uploads take their handles first, ahead
+        // of anything that might read or show those textures. 1.3.19: those
+        // whose copies are not done may wait; while one does, nothing more
+        // is taken (what follows may write or read its textures).
+        if self.mips_publish(number, batch.as_deref_mut()) {
+            return;
+        }
+        // 1.3.17: each step timed apart for the hitch lines (`crate::submitzones`).
+        let ops = {
+            let _step = crate::submitzones::enter(crate::submitzones::Place::MipTake);
+            crate::mips::take_capped()
+        };
         if ops.is_empty() {
             return;
         }
@@ -10734,6 +11565,7 @@ impl Host {
                 seen[i].state = state;
             }
         }
+        let plan_step = crate::submitzones::enter(crate::submitzones::Place::MipPlan);
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
@@ -10784,6 +11616,7 @@ impl Host {
                 }
             }
         }
+        drop(plan_step);
         if !seen.is_empty() {
             // Only stall GRAPHICS behind COMPUTE if any destination is already
             // `ready()` or an `Op::Copy` reads an existing (`ready()`) texture.
@@ -10795,9 +11628,47 @@ impl Host {
                 }),
             );
             if need_sync {
+                let _step = crate::submitzones::enter(crate::submitzones::Place::MipSync);
                 self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
             } else {
                 self.sends_made.store(true, Ordering::Relaxed);
+            }
+            // 1.3.18: independent CPU uploads into fresh textures on the copy
+            // queue, published a submission later (`mip_copy_queue_enabled`).
+            if !need_sync && !has_texture_copies && gpu_holds.is_empty()
+                && mip_copy_queue_enabled()
+                && seen.iter().all(|s| s.state == D3D12_RESOURCE_STATE_COPY_DEST)
+            {
+                let textures: Vec<&ID3D12Resource> = seen.iter().map(|s| &s.texture).collect();
+                let uploads: Vec<(usize, &ID3D12Resource, &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)])> = ops
+                    .iter()
+                    .zip(&op_indices)
+                    .filter_map(|(op, idx)| match (op, idx) {
+                        (Op::Upload { buffer, copies, .. }, Some((i, None))) => Some((*i, buffer, copies.as_slice())),
+                        _ => None,
+                    })
+                    .collect();
+                let sent = self.mips_copy_queue_send(&textures, &uploads);
+                let written: std::collections::HashSet<usize> = uploads.iter().map(|&(i, ..)| i).collect();
+                drop(uploads);
+                drop(textures);
+                if let Some((value, lists)) = sent {
+                    let pending = MipPending {
+                        value,
+                        lists,
+                        textures: seen
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| (s.hosted.clone(), s.texture.clone(), s.hosted.rest(), written.contains(&i)))
+                            .collect(),
+                        shows: std::mem::take(&mut shows),
+                        buffers: std::mem::take(&mut buffers),
+                        deferred: 0,
+                        stream: false,
+                    };
+                    MIP_PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(pending);
+                    return;
+                }
             }
             // Begin with independent CPU uploads into fresh textures. The
             // recorder never needs to infer the state of a previously sent
@@ -10843,7 +11714,11 @@ impl Host {
                 // Hold a separate allocator lease for each list and drop the list first.
                 let mut lists = Vec::with_capacity(ranges.len());
                 for _ in &ranges {
-                    let Some((lease, list)) = self.small_list() else {
+                    let taken = {
+                        let _step = crate::submitzones::enter(crate::submitzones::Place::MipList);
+                        self.small_list()
+                    };
+                    let Some((lease, list)) = taken else {
                         for (list, _) in &lists {
                             let _ = unsafe { ID3D12GraphicsCommandList::Close(list) };
                         }
@@ -10878,25 +11753,24 @@ impl Host {
                         list.Close().is_ok()
                     }
                 };
-                let recorded = std::thread::scope(|scope| {
-                    let mut workers = Vec::new();
-                    let mut ok = true;
-                    for (group, (list, _)) in lists.iter().enumerate().skip(1) {
-                        let record = &record;
-                        match std::thread::Builder::new().name("liveleek-mip-record".into())
-                            .spawn_scoped(scope, move || record(group, list))
-                        {
-                            Ok(worker) => workers.push(worker),
-                            Err(_) => ok &= record(group, list),
-                        }
-                    }
-                    ok &= record(0, &lists[0].0);
-                    for worker in workers {
-                        ok &= worker.join().unwrap_or(false);
-                    }
-                    ok
-                });
+                let record_step = crate::submitzones::enter(crate::submitzones::Place::MipRecord);
+                // 1.3.18: on helper threads kept for the run (`crate::recordpool`),
+                // not a thread started per list of every batch.
+                let recorded = {
+                    let record = &record;
+                    let helpers: Vec<Box<dyn FnOnce() -> bool + Send + '_>> = lists
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .map(|(group, (list, _))| {
+                            Box::new(move || record(group, list)) as Box<dyn FnOnce() -> bool + Send + '_>
+                        })
+                        .collect();
+                    crate::recordpool::run(helpers, || record(0, &lists[0].0))
+                };
+                drop(record_step);
                 if !recorded { return false; }
+                let _send_step = crate::submitzones::enter(crate::submitzones::Place::MipSend);
                 let commands: windows::core::Result<Vec<Option<ID3D12CommandList>>> =
                     lists.iter().map(|(list, _)| list.cast().map(Some)).collect();
                 let Ok(commands) = commands else { return false };
@@ -10921,13 +11795,18 @@ impl Host {
                 true
             })();
             if !parallel {
-            let Some((lease, list)) = self.small_list() else {
+            let taken = {
+                let _step = crate::submitzones::enter(crate::submitzones::Place::MipList);
+                self.small_list()
+            };
+            let Some((lease, list)) = taken else {
                 fail(format_args!("no host list for the mip handles' copies"));
             };
             crate::cardzones::layer(&list, true, "layer: mip handles' copies");
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held until then), footprints and
             // subresources inside them.
+            let record_step = crate::submitzones::enter(crate::submitzones::Place::MipRecord);
             let sent = unsafe {
                 (|| -> windows::core::Result<()> {
                     let mut barriers = Vec::new();
@@ -11076,6 +11955,7 @@ impl Host {
                         list.ResourceBarrier(&barriers);
                     }
                     crate::cardzones::layer_close(&list);
+                    let _send_step = crate::submitzones::enter(crate::submitzones::Place::MipSend);
                     list.Close()?;
                     if let Some(batch) = batch {
                         batch.push(&list);
@@ -11089,6 +11969,7 @@ impl Host {
                     Ok(())
                 })()
             };
+            drop(record_step);
             if let Err(e) = sent {
                 fail(format_args!("the mip handles' copies could not be sent ({e})"));
             }
@@ -11098,6 +11979,7 @@ impl Host {
                 s.hosted.drained();
             }
         }
+        let shows_step = crate::submitzones::enter(crate::submitzones::Place::MipShows);
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
             // One exchanged with no drain's copies behind it waited behind
@@ -11108,6 +11990,8 @@ impl Host {
             // sent from here on (`crate::mips::level_image`).
             crate::mips::sent(*handle);
         }
+        drop(shows_step);
+        let release_step = crate::submitzones::enter(crate::submitzones::Place::MipRelease);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
         if !gpu_holds.is_empty() {
@@ -11115,6 +11999,8 @@ impl Host {
         }
         drop(seen);
         drop(ops);
+        drop(release_step);
+        let _slots_step = crate::submitzones::enter(crate::submitzones::Place::TexSlots);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let (slots, creation_slots) = crate::texevents::mip_slots_to_remake_batch(&handles);
         crate::mips::remade((slots.len() + creation_slots.len()) as u64);
@@ -13903,6 +14789,7 @@ impl Host {
                 }
             }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            crate::submitzones::add_settled(settled.as_micros() as u64);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);

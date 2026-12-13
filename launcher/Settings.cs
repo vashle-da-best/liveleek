@@ -8,7 +8,34 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 
-#if KANGAROO1314
+#if WALLABY1324
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.24.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.24.0")]
+#elif WALLABY1323
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.23.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.23.0")]
+#elif WALLABY1322
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.22.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.22.0")]
+#elif WALLABY1321
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.21.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.21.0")]
+#elif WALLABY1320
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.20.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.20.0")]
+#elif WALLABY1319
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.19.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.19.0")]
+#elif KANGAROO1318
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.18.kangaroo")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.18.0")]
+#elif KANGAROO1317
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.17.kangaroo")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.17.0")]
+#elif KANGAROO1316
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.16.kangaroo")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.16.0")]
+#elif KANGAROO1314
 [assembly: System.Reflection.AssemblyInformationalVersion("1.3.14.kangaroo")]
 [assembly: System.Reflection.AssemblyFileVersion("1.3.14.0")]
 #elif KANGAROO137
@@ -201,7 +228,25 @@ using System.Xml;
 
 namespace Liveleek {
     internal static class BuildIdentity {
-#if KANGAROO1314
+#if WALLABY1324
+        internal const string Version="1.3.24.wallaby";
+#elif WALLABY1323
+        internal const string Version="1.3.23.wallaby";
+#elif WALLABY1322
+        internal const string Version="1.3.22.wallaby";
+#elif WALLABY1321
+        internal const string Version="1.3.21.wallaby";
+#elif WALLABY1320
+        internal const string Version="1.3.20.wallaby";
+#elif WALLABY1319
+        internal const string Version="1.3.19.wallaby";
+#elif KANGAROO1318
+        internal const string Version="1.3.18.kangaroo";
+#elif KANGAROO1317
+        internal const string Version="1.3.17.kangaroo";
+#elif KANGAROO1316
+        internal const string Version="1.3.16.kangaroo";
+#elif KANGAROO1314
         internal const string Version="1.3.14.kangaroo";
 #elif KANGAROO137
         internal const string Version="1.3.7.kangaroo";

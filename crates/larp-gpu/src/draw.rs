@@ -11414,6 +11414,13 @@ mod sampler_guards_tests {
 
         let readers_hold_first = Arc::new(Barrier::new(4));
         let both_readers_saw_writers = Arc::new(Barrier::new(2));
+        // Neither reader lets its first heap go until both have met the other
+        // heap's writer: otherwise one could roll back, its heap's writer
+        // finish, and the other reader find no writer there (it was flaky with
+        // the whole suite running). The result is asserted after the barrier,
+        // so a failure fails the test instead of leaving the other reader
+        // waiting.
+        let both_readers_contended = Arc::new(Barrier::new(2));
 
         let mut ordered = [(key_a, &sync_a), (key_b, &sync_b)];
         ordered.sort_unstable_by_key(|&(k, _)| k);
@@ -11426,6 +11433,7 @@ mod sampler_guards_tests {
             let iw_b_r1 = Arc::clone(&in_write_b);
             let b_r1 = Arc::clone(&readers_hold_first);
             let bw_r1 = Arc::clone(&both_readers_saw_writers);
+            let bc_r1 = Arc::clone(&both_readers_contended);
             scope.spawn(move || {
                 let mut guards = SamplerGuards::new();
                 assert!(matches!(guards.acquire_sync(key_a, &sa_r1), GuardAcquire::Guard(_)));
@@ -11434,7 +11442,9 @@ mod sampler_guards_tests {
                     std::thread::yield_now();
                 }
                 bw_r1.wait();
-                assert!(matches!(guards.acquire_sync(key_b, &sb_r1), GuardAcquire::Contended));
+                let contended = matches!(guards.acquire_sync(key_b, &sb_r1), GuardAcquire::Contended);
+                bc_r1.wait();
+                assert!(contended);
                 guards.release_all();
                 while !guards.acquire_all_ordered(&ordered) {
                     std::thread::yield_now();
@@ -11450,6 +11460,7 @@ mod sampler_guards_tests {
             let iw_b_r2 = Arc::clone(&in_write_b);
             let b_r2 = Arc::clone(&readers_hold_first);
             let bw_r2 = Arc::clone(&both_readers_saw_writers);
+            let bc_r2 = Arc::clone(&both_readers_contended);
             scope.spawn(move || {
                 let mut guards = SamplerGuards::new();
                 assert!(matches!(guards.acquire_sync(key_b, &sb_r2), GuardAcquire::Guard(_)));
@@ -11458,7 +11469,9 @@ mod sampler_guards_tests {
                     std::thread::yield_now();
                 }
                 bw_r2.wait();
-                assert!(matches!(guards.acquire_sync(key_a, &sa_r2), GuardAcquire::Contended));
+                let contended = matches!(guards.acquire_sync(key_a, &sa_r2), GuardAcquire::Contended);
+                bc_r2.wait();
+                assert!(contended);
                 guards.release_all();
                 while !guards.acquire_all_ordered(&ordered) {
                     std::thread::yield_now();
