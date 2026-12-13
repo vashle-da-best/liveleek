@@ -1804,7 +1804,7 @@ fn zero_on_card(size: u64) -> Option<ID3D12Resource> {
     let host = host()?;
     let buffer = crate::heaps::buffer(
         &host.device,
-        crate::heaps::Kind::Card,
+        crate::heaps::Kind::CardCopies,
         crate::hostmem::Pool::Copies,
         size,
         windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
@@ -2824,7 +2824,8 @@ impl Shadow {
     /// in the card's memory of the object's size on 64 KiB that no CPU
     /// maps, counted apart from the copies of memory the GPU owns.
     ///
-    /// Placed in the layer's reusable `heaps::Kind::Card` free-list pools
+    /// Placed in the layer's reusable `heaps::Kind::CardCopies` free-list pools (1.3.14: apart
+    /// from `Kind::Card`'s short-lived buffers)
     /// (#5119, pieces up to `heaps::most_bytes(Kind::Card)`, default 32 MiB)
     /// rather than bump-allocated in `ownedslab` so freed buffer-object slots
     /// are reused instead of pinning 16 MiB slabs and falling back to committed
@@ -5009,7 +5010,7 @@ static UPLOADED_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 static UPLOADED_UNFILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The buffer of an uploaded copy of `size` bytes ([`Shadow::uploaded_copy`]):
-/// a piece of one of the layer's reusable card heaps (`heaps::Kind::Card`),
+/// a piece of one of the layer's reusable card heaps (`heaps::Kind::CardCopies`),
 /// falling back to `committed` only when too large or refused.
 fn uploaded_buffer(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
@@ -5019,7 +5020,7 @@ fn uploaded_buffer(
 ) -> Option<ID3D12Resource> {
     let placed = crate::heaps::buffer(
         device,
-        crate::heaps::Kind::Card,
+        crate::heaps::Kind::CardCopies,
         crate::hostmem::Pool::Copies,
         size,
         windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,

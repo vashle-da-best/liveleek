@@ -1,5 +1,11 @@
 # Liveleek launcher guide
 
+## Install
+
+Extract the **FULL** ZIP and run **Install Liveleek.exe** beside the extracted `Liveleek` folder. Close the game and existing launcher first. **Welcome** recognizes an installed copy. **Folders** lets you confirm where your game is and where Liveleek should go. **Extras** offers WebView2, Visual C++ x64, DLSS and SDL3 when applicable. Keep the Microsoft dependencies enabled if Setup offers them on a new PC. Select **Install**, then **Open Liveleek**. Setup shows a separate warning if a component could not be installed. Shortcuts are optional.
+
+The installer skips unchanged package files and backs up changed files. It preserves existing settings, controls, saves, caches, logs and optional DLSS files. Choose a short destination if Windows reports a path-length error.
+
 ## Play
 
 Choose Xbox Series X or Xbox Series S in the profile selector. Check the readiness message, output resolution, pacing target and upscaler/frame-generation summary, then select **Play Game**. Open **Settings → Launch** to change ray tracing. The custom title bar supports drag, minimize, maximize, restore and close. With a supported controller, use the D-pad or stick to move focus and A to activate a control.
@@ -28,6 +34,8 @@ With adaptive texture pressure enabled, 1.3.12 can temporarily lower streaming t
 - For a baseline on older RTX cards, try Series S at 1080p, automatic budgets and frame generation off. If a long session slows down, save the log with the time when the drop started. Release notes list the current memory and verification limits.
 
 ## Update or roll back
+
+The launcher checks the latest GitHub release for up to four seconds on startup. The prompt lets you download and install, skip just that version, or defer. It verifies the **UPDATE** ZIP before applying it and reopening Liveleek. Use **Updates → Check for updates** to check immediately or disable **Check at start** to check manually. A manual alternative is below.
 
 1. Download the **UPDATE** ZIP and the corresponding SHA-256 file. Close the game.
 2. In **Updates**, browse to the unopened ZIP, paste the 64-character hash and select **Apply update**. Confirm closing the launcher. The helper verifies the archive and managed file hashes before replacing files.

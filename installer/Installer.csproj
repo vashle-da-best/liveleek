@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- .NET Framework 4.8 ships with Windows 10 (1903+) and 11, so Setup runs before anything
+       else is installed: it is what installs WebView2 for the launcher. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <AssemblyName>Install Liveleek</AssemblyName>
+    <RootNamespace>LiveleekSetup</RootNamespace>
+    <ApplicationIcon>..\launcher\Resources\Liveleek.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Product>Liveleek Setup</Product>
+    <Version>1.0.0</Version>
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Net.Http" />
+    <EmbeddedResource Include="..\launcher\Resources\Skyline.png" LogicalName="LiveleekSetup.Skyline.png" />
+    <EmbeddedResource Include="..\launcher\Resources\HeaderLogo.png" LogicalName="LiveleekSetup.HeaderLogo.png" />
+    <EmbeddedResource Include="..\launcher\Resources\Liveleek.ico" LogicalName="LiveleekSetup.Liveleek.ico" />
+  </ItemGroup>
+</Project>

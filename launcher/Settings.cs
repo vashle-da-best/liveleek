@@ -8,9 +8,9 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 
-#if KANGAROO1312
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3.12.kangaroo")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.12.0")]
+#if KANGAROO1314
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.14.kangaroo")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.14.0")]
 #elif KANGAROO137
 [assembly: System.Reflection.AssemblyInformationalVersion("1.3.7.kangaroo")]
 [assembly: System.Reflection.AssemblyFileVersion("1.3.7.0")]
@@ -201,8 +201,8 @@ using System.Xml;
 
 namespace Liveleek {
     internal static class BuildIdentity {
-#if KANGAROO1312
-        internal const string Version="1.3.12.kangaroo";
+#if KANGAROO1314
+        internal const string Version="1.3.14.kangaroo";
 #elif KANGAROO137
         internal const string Version="1.3.7.kangaroo";
 #elif KANGAROO134
@@ -364,6 +364,10 @@ namespace Liveleek {
         public string Dlss { get; set; }
         public string Fsr { get; set; }
         public string Controls { get; set; }
+        /// Look for a newer public release when Liveleek starts (AutoUpdate); a version the player
+        /// skipped is not offered again at start.
+        public bool CheckUpdates { get; set; }
+        public string SkippedUpdate { get; set; }
         public string StreamBudget { get; set; }
         public string CardBudget { get; set; }
         public string Warmup { get; set; }
@@ -399,6 +403,7 @@ namespace Liveleek {
             Display = "borderless"; Monitor = "Primary";
             Game = ""; Cache = "cache"; Pipelines = ""; Data = "data"; Logs = "logs"; Temp = "temp";
             Dlss = "bin/dlss"; Fsr = "bin/fsr"; Controls = "controls.ini";
+            CheckUpdates = true; SkippedUpdate = "";
             StreamBudget = "Profile default"; CardBudget = "Automatic";
             Warmup = "Selective"; MipEviction = "Report only";
             TexturePressure = false; DlssPreset = "M"; RayReconstruction = false;

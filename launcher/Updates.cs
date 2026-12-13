@@ -20,6 +20,15 @@ namespace Liveleek {
             var help=Label("Use the checksum published with the update. Liveleek closes while its files are replaced.",10,false,Theme.Muted);
             help.AutoSize=true; help.MaximumSize=new Size(480,0);
             Row(rows,"Before updating",help);
+            var automatic=new DarkCheck { Text=profile.CheckUpdates?"Enabled":"Disabled", AccessibleName="Check for updates when Liveleek starts",
+                Checked=profile.CheckUpdates, AutoSize=true, Font=Theme.Font(8.75f), SwitchStyle=true };
+            automatic.CheckedChanged+=(s,e)=>Apply(()=>{ automatic.Text=automatic.Checked?"Enabled":"Disabled"; profile.CheckUpdates=automatic.Checked; profile.SkippedUpdate=""; Save(); });
+            Row(rows,"Check at start",automatic,Action("Check for updates",()=>Apply(()=>{
+                if(Running) throw new InvalidOperationException("Close the game before updating Liveleek.");
+                if(!AutoUpdate.CheckNow(DialogOwner,install,profile)) return;
+                if(webBackend) webCloseRequested=true;
+                else Close();
+            }),true));
             Row(rows,"",Action("Apply update",()=>Apply(()=>{
                 if(Running) throw new InvalidOperationException("Close the game before applying an update.");
                 string zip=Path.GetFullPath(path.Text.Trim());
@@ -43,12 +52,13 @@ namespace Liveleek {
                 if(webBackend) webCloseRequested=true;
                 else Close();
             }),true));
-            return Page("Updates","Install a Liveleek update from a ZIP.",Scrolling(rows));
+            return Page("Updates","Liveleek checks GitHub for a newer release when it starts. You can also install an update ZIP by hand.",Scrolling(rows));
         }
     }
 
     internal static class UpdateWindow {
-        internal static int ApplyAndWait(string install,string zip,string checksum,int parentId) {
+        /// `reopen`: started by AutoUpdate, Liveleek opens again by itself once the files are in.
+        internal static int ApplyAndWait(string install,string zip,string checksum,int parentId,bool reopen=false) {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             int exitCode=1;
@@ -77,6 +87,12 @@ namespace Liveleek {
                             return PackageUpdate.Apply(install,zip,checksum,((IProgress<string>)messages).Report);
                         });
                         exitCode=0; status.Text=PackageUpdate.Summary(result); open.Visible=true;
+                        if(reopen) {
+                            AutoUpdate.CleanDownload(zip);
+                            updating=false;
+                            await Task.Delay(1200);
+                            open.PerformClick();
+                        }
                     } catch(Exception error) {
                         status.Text=error.Message;
                     } finally { updating=false; progress.Visible=false; }

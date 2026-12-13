@@ -1847,6 +1847,11 @@ fn reclaim_early_card_spare(now: u64) {
 
 /// Drains idle VRAM/RAM pools when DXGI card memory usage exceeds budget.
 /// Throttled to once every 5 s unless `force` is true (e.g. paging cliff).
+///
+/// 1.3.14.kangaroo: from 256 MB short of the budget on
+/// (`crate::cardmem::near_budget`), not only past it: in the 1.3.12 run the
+/// use sat within that margin for ten minutes before it went over and stayed
+/// over, and Windows moves the card's memory out once it is past.
 fn reclaim_over_budget(now: u64, force: bool) {
     if !crate::cardmem::overbudget_reclaim_enabled() {
         return;
@@ -1855,8 +1860,9 @@ fn reclaim_over_budget(now: u64, force: bool) {
         return;
     };
     let over_budget = crate::cardmem::is_over_budget(f);
+    let near = crate::cardmem::near_budget(f);
     let early_pressure = crate::cardmem::early_reclaim_pressure(f);
-    if !over_budget && (force || !early_pressure) {
+    if !near && (force || !early_pressure) {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1873,18 +1879,19 @@ fn reclaim_over_budget(now: u64, force: bool) {
         trim_host_list_spares(now);
         crate::allocators::trim_idle(now);
     }
-    let mips = if over_budget { crate::mips::drain_kept_now() } else { 0 };
-    let scratch = if over_budget { trim_spare_chunks() + crate::rt::drain_build_scratch() } else { 0 };
-    let (heaps_n, heaps_b) = crate::heaps::trim_empty();
+    let mips = if near { crate::mips::drain_kept_now() } else { 0 };
+    let scratch = if near { trim_spare_chunks() + crate::rt::drain_build_scratch() } else { 0 };
+    let [(heaps_n, heaps_b), (pc_heaps_n, pc_heaps_b)] = crate::heaps::trim_empty();
     let (texture_heaps_n, texture_heaps_b) = crate::texheap::trim_empty();
     let slabs_b = crate::ownedslab::trim_idle();
-    let detile_b = if over_budget { crate::detile_gpu::trim_idle() } else { 0 };
-    let snap = if over_budget { crate::shadow::trim_snapshot_pool() as u64 } else { 0 };
+    let detile_b = if near { crate::detile_gpu::trim_idle() } else { 0 };
+    let snap = if near { crate::shadow::trim_snapshot_pool() as u64 } else { 0 };
+    // The card's only: the PC's heaps are said apart (`crate::heaps::trim_empty`).
     let total = mips + heaps_b + texture_heaps_b + slabs_b + detile_b + scratch + snap;
-    if total > 0 {
+    if total > 0 || pc_heaps_b > 0 {
         tracing::info!(
-            "card memory: {} reclaim freed {} MB (kept mips {} MB, empty buffer heaps {} / {} MB, empty texture heaps {} / {} MB, copy slabs {} MB, gpu-detile scratch {} MB, scratch {} MB, snapshots {} MB); used {} / budget {} MB",
-            if over_budget { "over-budget" } else { "early" },
+            "card memory: {} reclaim freed {} MB of the card's (kept mips {} MB, empty buffer heaps {} / {} MB, empty texture heaps {} / {} MB, copy slabs {} MB, gpu-detile scratch {} MB, scratch {} MB, snapshots {} MB), and {} empty heaps of the PC's memory ({} MB); used {} / budget {} MB",
+            if over_budget { "over-budget" } else if near { "near-budget" } else { "early" },
             total >> 20,
             mips >> 20,
             heaps_n,
@@ -1895,6 +1902,8 @@ fn reclaim_over_budget(now: u64, force: bool) {
             detile_b >> 20,
             scratch >> 20,
             snap >> 20,
+            pc_heaps_n,
+            pc_heaps_b >> 20,
             f.used >> 20,
             f.budget >> 20,
         );

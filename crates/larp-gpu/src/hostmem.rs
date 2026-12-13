@@ -473,6 +473,25 @@ fn attribution() {
         made_compute,
         released,
     );
+    // 1.3.14.kangaroo: where the buffer heaps' free space lies, so a run
+    // shows whether it is held by copies of title memory or by the
+    // short-lived (`crate::heaps::Kind::CardCopies`).
+    let [general, copies] = crate::heaps::card_occupancy();
+    tracing::info!(
+        "card buffer heaps, MB: for what comes and goes (ray tracing, geometry's tiles, indirect arguments, \
+         copy buffers) {} heaps, {} held, {} free ({} heaps under a quarter held, {} free in them); for copies of \
+         title memory {} heaps, {} held, {} free ({} under a quarter held, {} free in them)",
+        general[0],
+        mb(general[1]),
+        mb(general[2]),
+        general[3],
+        mb(general[4]),
+        copies[0],
+        mb(copies[1]),
+        mb(copies[2]),
+        copies[3],
+        mb(copies[4]),
+    );
 }
 
 /// Whether [`second`] writes the line (`now` and `written`, the last

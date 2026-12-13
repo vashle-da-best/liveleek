@@ -135,11 +135,11 @@ fn card_heap_sizes() -> (u64, u64) {
 }
 
 fn heap_bytes(kind: Kind) -> u64 {
-    if kind == Kind::Card { card_heap_sizes().0 } else { HEAP }
+    if kind.on_card() { card_heap_sizes().0 } else { HEAP }
 }
 
 fn most_bytes(kind: Kind) -> u64 {
-    if kind == Kind::Card { card_heap_sizes().1 } else { MOST }
+    if kind.on_card() { card_heap_sizes().1 } else { MOST }
 }
 
 /// Where a buffer's memory is and how it is reached.
@@ -155,13 +155,38 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory, as [`Kind::Card`], for copies of title memory only
+    /// (`crate::shadow`'s reused and uploaded copies), which live as long as
+    /// the title's buffer does.
+    ///
+    /// 1.3.14.kangaroo: in their own heaps. In the 1.3.12 run on a 12 GB
+    /// card, 1.0-1.5 GB lay free inside part-used card heaps for the half
+    /// hour the use stood 0.4-1.2 GB over the budget: a heap is released only
+    /// once every piece is free, and one long-lived copy among ray tracing's
+    /// scratch, a list's indirect arguments and geometry's tiles, which come
+    /// and go, holds its whole heap. Kept apart, the heaps of the short-lived
+    /// empty and go back ([`card_occupancy`] says how full each kind's are).
+    CardCopies = 4,
 }
 
+/// How many kinds there are (`POOLS`, `MAKING`).
+const KINDS: usize = 5;
+
 impl Kind {
+    /// Whether its heaps lie in the card's memory.
+    fn on_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::CardCopies)
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self.on_card() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
+}
+
+/// Whether the kind numbered `kind` lies in the card's memory.
+fn on_card(kind: usize) -> bool {
+    kind == Kind::Card as usize || kind == Kind::CardCopies as usize
 }
 
 struct Heap {
@@ -253,7 +278,7 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-/// Cache-line-aligned wrapper so the 4 per-kind pool mutexes never false-share.
+/// Cache-line-aligned wrapper so the per-kind pool mutexes never false-share.
 #[repr(align(64))]
 struct PoolSlot(Mutex<Pool>);
 
@@ -261,9 +286,9 @@ const _: () = {
     assert!(std::mem::align_of::<PoolSlot>() == 64);
 };
 
-static POOLS: [PoolSlot; 4] = [const {
+static POOLS: [PoolSlot; KINDS] = [const {
     PoolSlot(Mutex::new(Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) }))
-}; 4];
+}; KINDS];
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -314,7 +339,7 @@ fn pick_fullest(heaps: &[Option<Heap>], len: u64) -> Option<(usize, u64, u64)> {
 /// Per kind: held over making a heap ([`take`]), so that takes short of room
 /// at once make one heap, not one each. Taken with no pool lock held; a pool
 /// lock may be taken under it, never the other way round.
-static MAKING: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+static MAKING: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
 
 /// Cuts `len` bytes from the fullest heap of `pool` with a free piece that
 /// long, first fit within it: the heap, its number and the offset.
@@ -339,7 +364,9 @@ fn create(device: &ID3D12Device, kind: Kind, attempt: Option<u64>) -> Option<(ID
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardCopies => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -385,7 +412,7 @@ fn create(device: &ID3D12Device, kind: Kind, attempt: Option<u64>) -> Option<(ID
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        if kind.on_card() { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     Some((heap, heap_size))
@@ -585,7 +612,7 @@ fn keeps_empty(kind: usize, ahead: bool, heaps: usize, ram_ok: bool) -> bool {
 /// A heap of ours let go (out of `POOLS`, every piece free): dropped here, then counted.
 fn release(heap: ID3D12Heap, kind: usize, size: u64) {
     drop(heap);
-    let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+    let place = if on_card(kind) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
     crate::hostmem::heap_of_pieces_gone(place, size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     if kind == Kind::Upload as usize {
@@ -707,12 +734,12 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        if kind == Kind::Card as usize && h.empty() {
+        if on_card(kind) && h.empty() {
             h.empty_since_ms = Some(crate::host::now_ms());
         }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         let release = if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
-            let keep_spare = if kind == Kind::Card as usize {
+            let keep_spare = if on_card(kind) {
                 let sz = pool.heaps[heap].as_ref().map_or(HEAP, |h| h.size);
                 crate::cardmem::has_card_headroom(sz)
             } else {
@@ -991,17 +1018,42 @@ pub(crate) fn counts() -> [u64; 5] {
 /// Allocation and removal use the same pool lock. Driver release happens
 /// after unlocking, as in the normal retirement path.
 pub(crate) fn trim_idle_card_spare(now_ms: u64) -> u64 {
-    let kind = Kind::Card as usize;
-    let released = {
-        let mut card = pool(kind);
-        card.heaps.iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|heap| idle_card_spare(heap.empty(), heap.empty_since_ms, now_ms)))
-            .and_then(Option::take)
-    };
-    let Some(heap) = released else { return 0 };
-    let size = heap.size;
-    release(heap.heap, kind, size);
-    size
+    for kind in [Kind::Card as usize, Kind::CardCopies as usize] {
+        let released = {
+            let mut card = pool(kind);
+            card.heaps.iter_mut()
+                .find(|slot| slot.as_ref().is_some_and(|heap| idle_card_spare(heap.empty(), heap.empty_since_ms, now_ms)))
+                .and_then(Option::take)
+        };
+        if let Some(heap) = released {
+            let size = heap.size;
+            release(heap.heap, kind, size);
+            return size;
+        }
+    }
+    0
+}
+
+/// How full the card's heaps of each kind are: for [`Kind::Card`] and
+/// [`Kind::CardCopies`], `[heaps, bytes held in pieces, bytes free, heaps
+/// under a quarter held, bytes free in those]`. The last two are what the
+/// pieces left in them keep from the card: memory no reclaim can give back.
+pub(crate) fn card_occupancy() -> [[u64; 5]; 2] {
+    let mut out = [[0u64; 5]; 2];
+    for (o, kind) in out.iter_mut().zip([Kind::Card, Kind::CardCopies]) {
+        let pool = pool(kind as usize);
+        for h in pool.heaps.iter().flatten() {
+            let held = h.size - h.free_bytes;
+            o[0] += 1;
+            o[1] += held;
+            o[2] += h.free_bytes;
+            if held > 0 && held < h.size / 4 {
+                o[3] += 1;
+                o[4] += h.free_bytes;
+            }
+        }
+    }
+    out
 }
 
 fn idle_card_spare(empty: bool, empty_since_ms: Option<u64>, now_ms: u64) -> bool {
@@ -1017,14 +1069,20 @@ fn card_spare_must_remain_empty_for_five_seconds() {
 }
 
 /// Releases every empty heap across all buffer pools instead of retaining one
-/// spare empty heap per kind (used under DXGI over-budget VRAM pressure).
-pub(crate) fn trim_empty() -> (usize, u64) {
+/// spare empty heap per kind (used under DXGI over-budget VRAM pressure):
+/// `[(count, bytes) on the card, (count, bytes) in the PC's memory]`.
+///
+/// 1.3.14.kangaroo: the two apart. The over-budget reclaim's line said the
+/// sum as "empty buffer heaps": in the 1.3.12 run each minute's "1 / 128 MB"
+/// was an upload heap (card heaps are 32 MiB there), which frees nothing of
+/// the card's.
+pub(crate) fn trim_empty() -> [(usize, u64); 2] {
     let mut released = Vec::new();
     {
         // #1795: one lock per kind, taken in turn.
         for kind in 0..POOLS.len() {
             let mut pool = pool(kind);
-            let place = if kind == Kind::Card as usize {
+            let place = if on_card(kind) {
                 crate::hostmem::Place::Card
             } else {
                 crate::hostmem::Place::Pc
@@ -1038,24 +1096,39 @@ pub(crate) fn trim_empty() -> (usize, u64) {
             }
         }
     }
-    let count = released.len();
-    let mut bytes = 0u64;
+    let mut out = [(0usize, 0u64); 2];
     for (place, h) in released {
-        bytes += h.size;
+        let o = &mut out[usize::from(place != crate::hostmem::Place::Card)];
+        o.0 += 1;
+        o.1 += h.size;
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
-    (count, bytes)
+    out
 }
 
 #[cfg(test)]
 mod trim_tests {
     use super::trim_empty;
 
+    /// 1.3.14: the copies' heaps are the card's, sized as its, apart in their own pool.
+    #[test]
+    fn copies_heaps_are_card_heaps_of_their_own() {
+        use super::{Kind, POOLS, card_occupancy, heap_bytes, most_bytes, on_card};
+        assert!(Kind::CardCopies.on_card() && Kind::Card.on_card());
+        assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
+        assert!(Kind::CardCopies.place() == crate::hostmem::Place::Card);
+        assert!(on_card(Kind::CardCopies as usize) && !on_card(Kind::Shared as usize));
+        assert_eq!(heap_bytes(Kind::CardCopies), heap_bytes(Kind::Card));
+        assert_eq!(most_bytes(Kind::CardCopies), most_bytes(Kind::Card));
+        assert_eq!(POOLS.len(), Kind::CardCopies as usize + 1);
+        assert_eq!(card_occupancy(), [[0; 5]; 2]);
+    }
+
     #[test]
     fn trim_empty_is_safe_on_empty_pools() {
-        assert_eq!(trim_empty(), (0, 0));
+        assert_eq!(trim_empty(), [(0, 0), (0, 0)]);
     }
 }
 
@@ -1150,7 +1223,7 @@ mod ahead_tests {
         assert!(!keeps_empty(up, true, UPLOAD_KEEP + 1, true));
         assert!(!keeps_empty(up, false, 1, true));
         assert!(!keeps_empty(up, true, 1, false));
-        for kind in [Kind::Card, Kind::ReadBack, Kind::Shared] {
+        for kind in [Kind::Card, Kind::ReadBack, Kind::Shared, Kind::CardCopies] {
             assert!(!keeps_empty(kind as usize, true, 1, true));
         }
     }

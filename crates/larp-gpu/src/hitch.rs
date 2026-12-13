@@ -20,10 +20,17 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// The shortest frame counted a hitch, whatever the usual.
-const FLOOR_MS: f64 = 100.0;
-/// How many times the usual frame a hitch takes at least.
-const TIMES: f64 = 2.5;
+/// The shortest frame counted a hitch, whatever the usual. 1.3.13: 45 ms
+/// (100 in 1.3.12), as the player asked: the 1.3.12 run's worst 1% windows
+/// in play had frames of 74-98 ms that no line named, and shorter ones were
+/// felt. With a usual of 37-42 ms in play roughly one frame in ten passes
+/// this in heavy scenes (the 95th percentile was ~49 ms): the spacing keeps
+/// the lines to one per [`SPACING`], a sample, and those not said are
+/// counted.
+const FLOOR_MS: f64 = 45.0;
+/// How many times the usual frame a hitch takes at least. 1.3.13: 1.2 (2.5
+/// in 1.3.12, which over a usual of 37 ms asked for 92 ms).
+const TIMES: f64 = 1.2;
 /// The least time between two lines.
 const SPACING: Duration = Duration::from_secs(2);
 
@@ -158,10 +165,10 @@ mod tests {
 
     #[test]
     fn a_hitch_is_long_against_the_usual_and_the_floor() {
-        assert!(!is_hitch(60.0, 40.0));
-        assert!(!is_hitch(99.0, 30.0), "under the floor");
-        assert!(is_hitch(120.0, 42.0));
-        assert!(!is_hitch(120.0, 50.0), "not 2.5 times the usual");
+        assert!(!is_hitch(44.0, 30.0), "under the floor");
+        assert!(is_hitch(45.0, 37.0));
+        assert!(is_hitch(78.9, 43.0));
+        assert!(!is_hitch(52.0, 45.0), "not 1.2 times the usual");
         assert!(is_hitch(560.0, 42.0));
     }
 

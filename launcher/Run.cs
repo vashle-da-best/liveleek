@@ -120,8 +120,8 @@ namespace Liveleek {
         [STAThread]
         static int Main(string[] args) {
             try {
-                if(args.Length==5 && args[0]=="--apply-liveleek-update")
-                    return UpdateWindow.ApplyAndWait(args[1],args[2],args[3],Int32.Parse(args[4]));
+                if((args.Length==5 || (args.Length==6 && args[5]=="--reopen")) && args[0]=="--apply-liveleek-update")
+                    return UpdateWindow.ApplyAndWait(args[1],args[2],args[3],Int32.Parse(args[4]),args.Length==6);
                 if(args.Length==2 && args[0]=="--wordmark") {
                     using(var image=new Bitmap(1160,238))
                     using(var graphics=Graphics.FromImage(image)) {
@@ -149,7 +149,12 @@ namespace Liveleek {
                         catch(System.Text.Json.JsonException) { }
                     }
                 }
-                if(!args.Contains("--legacy-ui") && !(args.Length>=2 && args[0]=="--preview")) return WebHost.Run(install,p,notice);
+                // A newer public release is offered before the window opens (AutoUpdate).
+                if(args.Length==0 && AutoUpdate.AtStart(install,p)) return 0;
+                if(!args.Contains("--legacy-ui") && !(args.Length>=2 && args[0]=="--preview")) {
+                    if(WebView2Installed()) return WebHost.Run(install,p,notice);
+                    AskForWebView2();
+                }
                 using(var launcher=new Launcher(install,p,notice)) {
                     if(args.Length>=2 && args[0]=="--preview") {
                         if(args.Length>=4 && args[3]=="compact") launcher.Size=launcher.MinimumSize;
@@ -165,8 +170,63 @@ namespace Liveleek {
                 return 1;
             }
         }
+        // The launcher's window is Microsoft Edge WebView2 (Photino); .NET is bundled and the
+        // runtime's VC++ DLLs ship in bin/, so WebView2 is the one thing a PC may lack (the
+        // installer offers it). Its Evergreen runtime registers its version under EdgeUpdate's
+        // client key (machine-wide, or per user); missing, the launcher says where to get it and
+        // opens its classic window.
+        const string WebView2Client=@"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+        const string WebView2Download="https://developer.microsoft.com/en-us/microsoft-edge/webview2/";
+        internal static bool WebView2Installed() {
+            foreach(var key in new[] {
+                @"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\"+WebView2Client,
+                @"HKEY_LOCAL_MACHINE\SOFTWARE\"+WebView2Client,
+                @"HKEY_CURRENT_USER\Software\"+WebView2Client }) {
+                try {
+                    if(WebView2Version(Microsoft.Win32.Registry.GetValue(key,"pv",null) as string)) return true;
+                } catch(System.Security.SecurityException) { } catch(IOException) { }
+            }
+            return false;
+        }
+        internal static bool WebView2Version(string pv) {
+            return !String.IsNullOrWhiteSpace(pv) && pv.Trim()!="0.0.0.0";
+        }
+        static void AskForWebView2() {
+            const string ask="Liveleek's launcher needs the Microsoft Edge WebView2 Runtime (Evergreen, x64), "+
+                "which this PC does not have.\n\nOpen Microsoft's download page now? Install the Evergreen "+
+                "Bootstrapper or Standalone x64 installer (or run Install Liveleek.exe again), then start Liveleek again.\n\n"+
+                "Until then the launcher opens in its classic window.";
+            if(MessageBox.Show(ask,"Liveleek needs WebView2",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes) return;
+            try { Process.Start(new ProcessStartInfo(WebView2Download) { UseShellExecute=true })?.Dispose(); }
+            catch(System.ComponentModel.Win32Exception) { }
+        }
+        static void TestAutoUpdate() {
+            Action<bool,string> check=(ok,what)=>{ if(!ok) throw new InvalidOperationException("Auto-update check: "+what); };
+            check(AutoUpdate.Newer("1.3.15.kangaroo","1.3.14.kangaroo"),"newer patch");
+            check(AutoUpdate.Newer("1.4.0.wombat","1.3.14.kangaroo"),"newer minor");
+            check(AutoUpdate.Newer("v1.3.14.1","1.3.14.kangaroo"),"longer version");
+            check(!AutoUpdate.Newer("1.3.14.kangaroo","1.3.14.kangaroo"),"same version");
+            check(!AutoUpdate.Newer("1.3.12.kangaroo","1.3.14.kangaroo"),"older version");
+            check(!AutoUpdate.Newer("release","1.3.14.kangaroo"),"unnumbered tag");
+            string hash=new string('a',64);
+            string sample="{\"tag_name\":\"1.3.15.kangaroo\",\"draft\":false,\"html_url\":\"https://github.com/"+AutoUpdate.Repository+"/releases/tag/1.3.15.kangaroo\",\"body\":\"notes\",\"assets\":["+
+                "{\"name\":\"Liveleek-Windows-x64-1.3.15.kangaroo-FULL.zip\",\"size\":9,\"digest\":\"sha256:"+new string('b',64)+"\",\"browser_download_url\":\"https://github.com/"+AutoUpdate.Repository+"/releases/download/1.3.15.kangaroo/Liveleek-Windows-x64-1.3.15.kangaroo-FULL.zip\"},"+
+                "{\"name\":\"Liveleek-Windows-x64-1.3.15.kangaroo-UPDATE.zip\",\"size\":52428800,\"digest\":\"sha256:"+hash+"\",\"browser_download_url\":\"https://github.com/"+AutoUpdate.Repository+"/releases/download/1.3.15.kangaroo/Liveleek-Windows-x64-1.3.15.kangaroo-UPDATE.zip\"},"+
+                "{\"name\":\"Liveleek-Windows-x64-1.3.15.kangaroo-UPDATE.zip.sha256\",\"size\":100,\"digest\":null,\"browser_download_url\":\"https://github.com/"+AutoUpdate.Repository+"/releases/download/1.3.15.kangaroo/Liveleek-Windows-x64-1.3.15.kangaroo-UPDATE.zip.sha256\"}]}";
+            var release=AutoUpdate.Parse(sample);
+            check(release!=null && release.Version=="1.3.15.kangaroo" && release.Digest==hash && release.Size==52428800 &&
+                release.ZipName.EndsWith("-UPDATE.zip") && release.ShaUrl.EndsWith(".sha256"),"release parse");
+            check(AutoUpdate.Parse(sample.Replace("https://github.com/"+AutoUpdate.Repository+"/releases/download/1.3.15.kangaroo/Liveleek-Windows-x64-1.3.15.kangaroo-UPDATE.zip\"","https://example.com/x.zip\""))==null,"foreign download host refused");
+            check(AutoUpdate.Parse(sample.Replace("sha256:"+hash,"md5:00"))==null,"missing digest refused");
+            check(AutoUpdate.ShaFile(hash.ToUpperInvariant()+"  Liveleek-UPDATE.zip\r\n")==hash,"sha256 file");
+            check(AutoUpdate.ShaFile("nothing here")==null,"sha256 file without a hash");
+            check(new Profile().CheckUpdates,"updates checked by default");
+        }
         static void Test(Install packaged,string report) {
             Launcher.TestControllerNavigation();
+            if(!WebView2Version("131.0.2903.70") || WebView2Version("0.0.0.0") || WebView2Version(" ") || WebView2Version(null))
+                throw new InvalidOperationException("WebView2 runtime version check");
+            TestAutoUpdate();
             string root=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(report)),"smoke-"+Guid.NewGuid().ToString("N"));
             var install=new Install(root);
             Directory.CreateDirectory(install.Shaders);

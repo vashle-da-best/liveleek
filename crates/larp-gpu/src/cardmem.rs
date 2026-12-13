@@ -712,7 +712,9 @@ pub(crate) fn pressure_stage() -> u8 {
 const BUDGET_SAFETY: u64 = 256 << 20;
 
 /// Whether the use is within [`BUDGET_SAFETY`] of the budget, or over it.
-fn near_budget(f: Figures) -> bool {
+/// 1.3.14.kangaroo: also where the over-budget reclaim starts
+/// (`crate::host`'s `reclaim_over_budget`).
+pub(crate) fn near_budget(f: Figures) -> bool {
     f.budget > 0 && f.used.saturating_add(BUDGET_SAFETY) > f.budget
 }
 

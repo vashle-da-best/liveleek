@@ -1,5 +1,5 @@
-Liveleek 1.3.12.kangaroo
-Public baseline: 059e924579661ce93db61a9fdab6b8c2eca849df (1.3.10.kangaroo).
-Runtime build: 8a9d0df532fe57f9f94a4127f2d6dfb4e7234676, including 1.3.11 (3a4fcfed8600aeaa2e124f40a274a01a3ea3ff4c).
+Liveleek 1.3.14.kangaroo
+Public baseline: 9a271b5257b541bb545ce5a6bdab9d0316c2c370 (1.3.12.kangaroo).
+Runtime build: dcd9f705814fe163f6b81bcfbc0d7d389bca9a7a, including 1.3.13 (47f26ab81bda611a7b52163bf576a8d2605d5fdf).
 LarpCity common ancestor: 7c24b49b3ecb252393a9cce9dc21b18e5b36b869.
-The public launcher is based on the 1.3.10 release launcher, with the 1.3.12 build identity.
+The tag contains the public launcher, installer and runtime source for the release.
