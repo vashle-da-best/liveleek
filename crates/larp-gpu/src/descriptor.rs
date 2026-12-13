@@ -1890,7 +1890,7 @@ pub(crate) const EVENT_WRITES_WAITED: usize = 2;
 #[cfg(feature = "diagnostics")]
 pub(crate) const LINGER_REFUSED: usize = 3;
 #[cfg(feature = "diagnostics")]
-pub(crate) const REMADE: usize = 4;
+pub(crate) const RECORDS_REMADE: usize = 4;
 #[cfg(feature = "diagnostics")]
 pub(crate) const REMADE_KEPT: usize = 5;
 

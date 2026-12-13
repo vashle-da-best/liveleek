@@ -2482,7 +2482,7 @@ impl HostHeap {
     /// ([`HostHeap::make_from`]'s `again`).
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
-        super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        super::RECORDS[super::RECORDS_REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.make_from(index, handle, by, true);
     }
 
@@ -7498,12 +7498,12 @@ mod tests {
                 }
             }
 
-            fn mirror_locked(&self) -> bool {
+            fn mirror_locked(&self) {
                 let mut guard = self.slot_lock.lock().unwrap();
                 // Pre-invalidation before waiting for active readers and rewriting host slot,
                 // matching HostHeap::make_from.
                 self.made.store(0, Ordering::Release);
-                let write = self.sync.begin_write();
+                let _write = self.sync.begin_write();
                 assert!(
                     !self.in_create_sampler.swap(true, Ordering::AcqRel),
                     "overlapping CreateSampler writers"
@@ -7519,7 +7519,6 @@ mod tests {
                 self.made.store(key, Ordering::Release);
                 assert_eq!(*guard, key);
                 assert_eq!(self.made.load(Ordering::Acquire), key);
-                write.waited
             }
 
             fn check_fast(&self, _guard: &super::SamplerReadGuard, key: u64) -> bool {
@@ -7529,9 +7528,8 @@ mod tests {
             /// Models the caller path (`bind` -> `Draw*`/`Dispatch*`): every returned hit must
             /// keep `host_key == key` invariant across a multi-step consumer use window while
             /// holding `SamplerReadGuard`.
-            fn bind_and_consume(&self) -> (bool, u64, u64) {
+            fn bind_and_consume(&self) -> bool {
                 let mut used_fast = true;
-                let mut writer_waits = 0u64;
                 loop {
                     let guard = self.sync.read();
                     let key = self.read_key();
@@ -7550,14 +7548,12 @@ mod tests {
                                 std::thread::yield_now();
                             }
                         }
-                        return (used_fast, 3, writer_waits);
+                        return used_fast;
                     }
                     // Never wait in `mirror_locked` -> `begin_write` while holding our own read guard.
                     drop(guard);
                     used_fast = false;
-                    if self.mirror_locked() {
-                        writer_waits += 1;
-                    }
+                    self.mirror_locked();
                 }
             }
         }
@@ -7579,12 +7575,10 @@ mod tests {
         let key1 = (1u64 << 32) | 1;
         let key2 = (2u64 << 32) | 1;
         let reader_checked = Arc::new(Barrier::new(2));
-        let writer_invalidated = Arc::new(AtomicBool::new(false));
         let writer_finished = Arc::new(AtomicBool::new(false));
         std::thread::scope(|scope| {
             let slot_r = slot.clone();
             let rc_r = reader_checked.clone();
-            let wi_r = writer_invalidated.clone();
             let wf_r = writer_finished.clone();
             scope.spawn(move || {
                 let guard = slot_r.sync.read();
@@ -7593,11 +7587,11 @@ mod tests {
                 assert!(slot_r.check_fast(&guard, key));
                 // Handshake: reader already completed its `made` load and entered use window.
                 rc_r.wait();
-                while !wi_r.load(Ordering::Acquire) {
+                while slot_r.sync.writers_active_count() == 0 {
+                    assert!(!wf_r.load(Ordering::Acquire), "writer finished before releasing the reader");
                     std::thread::yield_now();
                 }
-                // Give the writer time to reach `begin_write()` and verify it stays blocked.
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                assert!(slot_r.sync.try_read().is_none(), "new reader bypassed queued writer");
                 assert!(!wf_r.load(Ordering::Acquire), "writer bypassed active read guard");
                 assert!(!slot_r.in_create_sampler.load(Ordering::Acquire));
                 assert_eq!(slot_r.host_key.load(Ordering::Acquire), key1);
@@ -7608,9 +7602,7 @@ mod tests {
             slot.rec_gen.store(2, Ordering::Release);
             let mut slot_guard = slot.slot_lock.lock().unwrap();
             slot.made.store(0, Ordering::Release);
-            writer_invalidated.store(true, Ordering::Release);
             let write = slot.sync.begin_write();
-            assert!(write.waited, "writer should have quiesced for active read guard");
             *slot_guard = key2;
             slot.host_key.store(key2, Ordering::Release);
             slot.made.store(key2, Ordering::Release);
@@ -7621,25 +7613,26 @@ mod tests {
         assert_eq!(slot.host_key.load(Ordering::Acquire), key2);
         assert_eq!(slot.made.load(Ordering::Acquire), key2);
 
-        // Part 2: Concurrent multi-reader / writer stress verifying exact equality across
-        // consumer use windows under continuous rewrites and slow fallbacks.
+        // Cover both bind paths before the stress phase. Which path wins during
+        // concurrent rewrites depends on how the runner schedules the threads.
+        assert!(slot.bind_and_consume(), "published sampler should hit the fast path");
+        slot.made.store(0, Ordering::Release);
+        assert!(!slot.bind_and_consume(), "invalidated sampler should be mirrored");
+
+        // Part 2: Check every guarded use during concurrent rewrites.
         let done = Arc::new(AtomicBool::new(false));
-        let fast_hits = Arc::new(AtomicU64::new(0));
-        let slow_mirrors = Arc::new(AtomicU64::new(0));
-        let window_checks = Arc::new(AtomicU64::new(0));
-        let writer_waits = Arc::new(AtomicU64::new(0));
+        let start = Arc::new(Barrier::new(5));
 
         std::thread::scope(|scope| {
             let slot_w = slot.clone();
             let done_w = done.clone();
-            let ww_w = writer_waits.clone();
+            let start_w = start.clone();
             scope.spawn(move || {
+                start_w.wait();
                 for g in 3u32..=4_002 {
                     slot_w.rec_gen.store(g, Ordering::Release);
                     if g % 4 == 0 {
-                        if slot_w.mirror_locked() {
-                            ww_w.fetch_add(1, Ordering::Relaxed);
-                        }
+                        slot_w.mirror_locked();
                         for _ in 0..32 {
                             std::hint::spin_loop();
                         }
@@ -7651,19 +7644,13 @@ mod tests {
             for _ in 0..4 {
                 let slot_r = slot.clone();
                 let done_r = done.clone();
-                let fh = fast_hits.clone();
-                let sm = slow_mirrors.clone();
-                let wc = window_checks.clone();
-                let ww = writer_waits.clone();
+                let start_r = start.clone();
                 scope.spawn(move || {
-                    while !done_r.load(Ordering::Acquire) {
-                        let (hit, checks, waits) = slot_r.bind_and_consume();
-                        wc.fetch_add(checks, Ordering::Relaxed);
-                        ww.fetch_add(waits, Ordering::Relaxed);
-                        if hit {
-                            fh.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            sm.fetch_add(1, Ordering::Relaxed);
+                    start_r.wait();
+                    loop {
+                        slot_r.bind_and_consume();
+                        if done_r.load(Ordering::Acquire) {
+                            break;
                         }
                     }
                 });
@@ -7674,10 +7661,6 @@ mod tests {
         let final_key = (4_002u64 << 32) | 1;
         assert_eq!(slot.host_key.load(Ordering::Acquire), final_key);
         assert_eq!(slot.made.load(Ordering::Acquire), final_key);
-        assert!(fast_hits.load(Ordering::Relaxed) > 0, "expected fast-path hits");
-        assert!(slow_mirrors.load(Ordering::Relaxed) > 0, "expected slow fallback mirrors");
-        assert!(window_checks.load(Ordering::Relaxed) > 0, "expected consumer window checks");
-        assert!(writer_waits.load(Ordering::Relaxed) > 0, "expected writer waits on active guards");
     }
 
     #[test]

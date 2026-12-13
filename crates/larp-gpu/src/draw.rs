@@ -7261,6 +7261,8 @@ impl State {
                 _ => 0,
             };
             let part = self.part;
+            #[cfg(feature = "diagnostics")]
+            let pipeline = self.pipeline;
             if let Some(built) = self.built_mut_opt(compute, at)
                 && built.made
                 && built.part == part
@@ -7318,7 +7320,7 @@ impl State {
                             && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
                         {
                             let place = (std::ptr::from_ref(t) as usize, slot, dword);
-                            crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                            crate::constcheck::read_past(place, address, size, end, computed, || program_of(pipeline, t));
                         }
                     }
                 }
