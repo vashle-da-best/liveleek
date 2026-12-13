@@ -88,11 +88,18 @@ fn parse_card_heap_mb(raw: Option<&str>) -> (u64, u64, bool) {
 }
 
 /// Default `(heap_bytes, most_bytes)` for `Kind::Card` based on physical VRAM:
-/// - `<= 6 GiB`: 32 MiB blocks (16 MiB max piece)
-/// - `6..14 GiB` (8-12 GB cards): 64 MiB blocks (32 MiB max piece — halves trailing slack)
+/// - `<= 12.5 GiB` (up to 12 GB cards): 32 MiB blocks (16 MiB max piece; larger
+///   buffers are committed, as before)
+/// - `12.5..14 GiB`: 64 MiB blocks (32 MiB max piece — halves trailing slack)
 /// - `>= 14 GiB` or unknown: 128 MiB blocks (32 MiB max piece)
+///
+/// 1.3.3.kangaroo moved 8-12 GB cards from 64 to 32 MiB: on an RTX 5070
+/// (11,943 MiB) running 1.3.2, 500-650 MB sat free inside part-used card
+/// buffer heaps while DXGI usage stood 0.3-0.7 GB over budget, and frame
+/// times stalled for as long as it stayed over; a heap with one buffer left
+/// in it cannot be released.
 fn default_card_heap_for(physical: u64) -> (u64, u64) {
-    if physical > 0 && physical <= (6 << 30) {
+    if physical > 0 && physical <= (12 << 30) + (512 << 20) {
         (32 << 20, 16 << 20)
     } else if physical > 0 && physical < (14 << 30) {
         (64 << 20, MOST)
@@ -164,6 +171,7 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    empty_since_ms: Option<u64>,
 }
 
 impl Heap {
@@ -318,6 +326,7 @@ fn cut(pool: &mut Pool, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
         h.free.insert(at + len, n - len);
     }
     h.free_bytes -= len;
+    h.empty_since_ms = None;
     Some((h.heap.clone(), i, at))
 }
 
@@ -428,7 +437,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
     if heap_size > len {
         free.insert(len, heap_size - len);
     }
-    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len };
+    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, empty_since_ms: None };
     let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -535,7 +544,10 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
             // a waiting arena does.
             Some((heap, heap_size, has_room(pool)))
         } else {
-            put_in(pool, Heap { heap, size: heap_size, free: BTreeMap::from([(0, heap_size)]), free_bytes: heap_size });
+            put_in(pool, Heap {
+                heap, size: heap_size, free: BTreeMap::from([(0, heap_size)]), free_bytes: heap_size,
+                empty_since_ms: None,
+            });
             None
         }
     };
@@ -695,6 +707,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
+        if kind == Kind::Card as usize && h.empty() {
+            h.empty_since_ms = Some(crate::host::now_ms());
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         let release = if pool.heaps[heap].as_ref().is_some_and(Heap::empty) {
             let keep_spare = if kind == Kind::Card as usize {
@@ -972,6 +987,35 @@ pub(crate) fn counts() -> [u64; 5] {
     ]
 }
 
+/// Releases one GPU-local spare that has stayed empty between sweeps.
+/// Allocation and removal use the same pool lock. Driver release happens
+/// after unlocking, as in the normal retirement path.
+pub(crate) fn trim_idle_card_spare(now_ms: u64) -> u64 {
+    let kind = Kind::Card as usize;
+    let released = {
+        let mut card = pool(kind);
+        card.heaps.iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|heap| idle_card_spare(heap.empty(), heap.empty_since_ms, now_ms)))
+            .and_then(Option::take)
+    };
+    let Some(heap) = released else { return 0 };
+    let size = heap.size;
+    release(heap.heap, kind, size);
+    size
+}
+
+fn idle_card_spare(empty: bool, empty_since_ms: Option<u64>, now_ms: u64) -> bool {
+    empty && empty_since_ms.is_some_and(|since| now_ms.saturating_sub(since) >= 5_000)
+}
+
+#[test]
+fn card_spare_must_remain_empty_for_five_seconds() {
+    assert!(!idle_card_spare(true, None, 20_000));
+    assert!(!idle_card_spare(true, Some(10_000), 14_999));
+    assert!(idle_card_spare(true, Some(10_000), 15_000));
+    assert!(!idle_card_spare(false, Some(10_000), 20_000));
+}
+
 /// Releases every empty heap across all buffer pools instead of retaining one
 /// spare empty heap per kind (used under DXGI over-budget VRAM pressure).
 pub(crate) fn trim_empty() -> (usize, u64) {
@@ -1043,7 +1087,10 @@ mod tests {
         assert_eq!(parse_card_heap_mb(Some("128")), (128 << 20, 32 << 20, true));
         assert_eq!(parse_card_heap_mb(Some("256")), (128 << 20, 32 << 20, true));
         assert_eq!(default_card_heap_for(6 << 30), (32 << 20, 16 << 20));
-        assert_eq!(default_card_heap_for(12 << 30), (64 << 20, MOST));
+        assert_eq!(default_card_heap_for(12 << 30), (32 << 20, 16 << 20));
+        assert_eq!(default_card_heap_for(11_943 << 20), (32 << 20, 16 << 20));
+        assert_eq!(default_card_heap_for(8 << 30), (32 << 20, 16 << 20));
+        assert_eq!(default_card_heap_for(13 << 30), (64 << 20, MOST));
         assert_eq!(default_card_heap_for(16 << 30), (HEAP, MOST));
         assert_eq!(default_card_heap_for(0), (HEAP, MOST));
     }

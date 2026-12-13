@@ -539,6 +539,25 @@ fn drawn_commit_paused(paused: bool, headroom_bytes: u64) -> bool {
     }
 }
 
+/// Guard optional retention against both commit exhaustion and physical paging.
+/// The physical RAM thresholds follow Vodka's compile-memory guard in v0.5.4.
+fn drawn_retention_paused(paused: bool, headroom_bytes: u64, physical_available: Option<u64>) -> bool {
+    let physical_floor = if paused { 3 << 30 } else { 2 << 30 };
+    drawn_commit_paused(paused, headroom_bytes)
+        || physical_available.is_some_and(|bytes| bytes < physical_floor)
+}
+
+#[test]
+fn drawn_retention_waits_for_both_memory_pools_to_recover() {
+    const GIB: u64 = 1 << 30;
+    assert!(drawn_retention_paused(false, 8 * GIB, Some(2 * GIB - 1)));
+    assert!(!drawn_retention_paused(false, 8 * GIB, Some(2 * GIB)));
+    assert!(drawn_retention_paused(true, 8 * GIB, Some(3 * GIB - 1)));
+    assert!(drawn_retention_paused(true, 6 * GIB - 1, Some(4 * GIB)));
+    assert!(!drawn_retention_paused(true, 6 * GIB, Some(3 * GIB)));
+    assert!(!drawn_retention_paused(true, 6 * GIB, None));
+}
+
 /// Reads the system commit and pauses or resumes the drawn-pipeline and
 /// quad mask variant retention ([`drawn_commit_paused`]).
 fn refresh_drawn_commit_guard() {
@@ -555,11 +574,12 @@ fn refresh_drawn_commit_guard() {
 /// Serializes [`refresh_drawn_commit_guard`].
 static GUARD_REFRESH: Mutex<()> = Mutex::new(());
 
-/// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
+/// The pause or resume [`drawn_retention_paused`] gives for the memory sample, said in
 /// the log when it changes. Called with [`GUARD_REFRESH`] held.
 fn apply_drawn_commit_guard(commit: &SystemCommit) {
     let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-    let paused = drawn_commit_paused(was, commit.headroom());
+    let physical_available = crate::host::available_physical_ram();
+    let paused = drawn_retention_paused(was, commit.headroom(), physical_available);
     if paused == was {
         return;
     }
@@ -572,18 +592,20 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
             headroom_mib = commit.headroom() >> 20,
             floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
             resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
-            "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM until it is back to 6 GiB"
+            physical_available_mib = ?physical_available.map(|bytes| bytes >> 20),
+            "pipelines: pausing optional drawn-pipeline and quad mask variant retention under host memory pressure"
         );
     } else {
         tracing::info!(
             used_mib = commit.used >> 20,
             limit_mib = commit.limit >> 20,
             headroom_mib = commit.headroom() >> 20,
+            physical_available_mib = ?physical_available.map(|bytes| bytes >> 20),
             "pipelines: drawn-pipeline and quad mask variant retention {}",
             if paused {
-                "paused again (Windows commit headroom below 4 GiB)"
+                "paused again (host memory pressure)"
             } else {
-                "resumed (Windows commit headroom back to 6 GiB or more)"
+                "resumed (host memory recovered)"
             }
         );
     }
@@ -933,6 +955,20 @@ impl SystemCommit {
 /// pipelines (all kept), and the graphics pipelines released as soon as
 /// made because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines kept since the start: for draws, compute; graphics ones let go
+/// unasked; graphics and compute ones created (for the card memory line,
+/// `crate::hostmem`). Kept ones are never let go: the driver's code for
+/// each stays on the card.
+pub(crate) fn kept_counts() -> [u64; 5] {
+    [
+        KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        KEPT_COMPUTE.load(Ordering::Relaxed),
+        RELEASED.load(Ordering::Relaxed),
+        CREATED[0].load(Ordering::Relaxed),
+        CREATED[1].load(Ordering::Relaxed),
+    ]
+}
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 /// Graphics pipelines nothing asked for, not made for their blob on AMD
@@ -2653,10 +2689,17 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_with_background(worker, true)
+    }
+
+    fn pop_with_background(&mut self, worker: usize, allow_background: bool) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if requested.is_none() && !allow_background {
+            return None;
+        }
         // A queued entry can have been asked for since, and claimed.
         let p = requested
             .or_else(|| {
@@ -2735,13 +2778,62 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+const BULK_MEMORY_POLL: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct BulkAdmission {
+    sample: Option<Instant>,
+    paused: bool,
+}
+
+impl BulkAdmission {
+    fn allow_background(&mut self, worker: usize) -> bool {
+        // Preserve progress with a small worker pool. Outside the menu hold
+        // Liveleek already limits background worker concurrency.
+        if worker < 2 || !holding_input() {
+            return true;
+        }
+        if self.sample.is_none_or(|sample| sample.elapsed() >= BULK_MEMORY_POLL) {
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            // SAFETY: Windows fills a live structure whose size is supplied.
+            let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            self.paused = if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 {
+                bulk_memory_paused(self.paused, memory.ullAvailPageFile, memory.ullAvailPhys)
+            } else {
+                false
+            };
+            self.sample = Some(Instant::now());
+        }
+        !self.paused
+    }
+}
+
+fn bulk_memory_paused(paused: bool, commit: u64, physical: u64) -> bool {
+    // Thresholds adapted from Vodka's v0.5.4 bulk compile guard.
+    let floor = if paused { 3 << 30 } else { 2 << 30 };
+    commit.min(physical) < floor
+}
+
+fn next(worker: usize, admission: &mut BulkAdmission) -> Arc<Pending> {
     loop {
-        if let Some(p) = queue.pop(worker) {
+        // Sample outside the queue lock and defer admission before claiming
+        // anything. A newly requested pipeline can still use any worker.
+        let allow_background = admission.allow_background(worker);
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = if allow_background { queue.pop(worker) } else { queue.pop_with_background(worker, false) };
+        if let Some(p) = pending {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if !allow_background {
+            drop(AVAILABLE.wait_timeout(queue, BULK_MEMORY_POLL).unwrap_or_else(|e| e.into_inner()));
+        } else {
+            if worker >= 2 && holding_input() {
+                // The next wake may come long after the last memory sample.
+                admission.sample = None;
+            }
+            drop(AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner()));
+        }
     }
 }
 
@@ -2904,6 +2996,7 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut admission = BulkAdmission::default();
                     loop {
                         if leaves_for_phase(i, steady, in_play, holding_input(), PHASES_DONE.load(Ordering::Relaxed)) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
@@ -2911,7 +3004,7 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let p = next(i, &mut admission);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -3742,6 +3835,25 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn bulk_pressure_leaves_background_queued_but_admits_draw_requests() {
+        const GIB: u64 = 1 << 30;
+        assert!(bulk_memory_paused(false, 4 * GIB, 2 * GIB - 1));
+        assert!(bulk_memory_paused(true, 3 * GIB - 1, 4 * GIB));
+        assert!(!bulk_memory_paused(true, 3 * GIB, 3 * GIB));
+
+        let mut queue = Queue::new();
+        let background = pending("compute", "background");
+        let draw = pending("vertex", "draw");
+        queue.push(&background, QUEUED);
+        queue.push(&draw, QUEUED);
+        assert!(queue.pop_with_background(2, false).is_none());
+        assert_eq!(background.maker.load(Ordering::Acquire), 0);
+        queue.push(&draw, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop_with_background(2, false).unwrap(), &draw));
+        assert!(Arc::ptr_eq(&queue.pop(2).unwrap(), &background));
     }
 
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {

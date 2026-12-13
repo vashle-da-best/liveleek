@@ -85,6 +85,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_trim_empty(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_transient_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_pool_blocks(heaps: *mut c_void, count: *mut [u64; 3], bytes: *mut [u64; 3]);
@@ -215,6 +216,24 @@ const BLOCK_LOW_VRAM: u64 = 32 << 20;
 /// processes share the adapter, which is exactly when tighter blocks help most.
 const LOW_VRAM_BUDGET: u64 = 8 << 30;
 
+/// Dedicated VRAM at or below which the smaller pools are the default too
+/// (1.3.2.kangaroo), not only under the NVIDIA low VRAM profile: 12 GB cards
+/// (the RTX 5070 reports 12,227 MiB) with a margin. Physical memory, fixed for
+/// the run, not the DXGI budget (see the default-size test).
+///
+/// Why: on an RTX 5070 at 3440x1440 with ray tracing and DLSS 4x frame
+/// generation, three 1.3.1 runs held 0.4-0.8 GB free inside the layer's own
+/// heaps while DXGI usage stood 0.4-1.2 GB over the budget, and frame times
+/// collapsed while it stayed over. A heap with any texture left in it cannot
+/// be released; halving the block halves what one live texture can strand.
+const SMALL_BLOCK_VRAM: u64 = (12 << 30) + (512 << 20);
+
+/// Whether this card takes the smaller pools by default: the low VRAM
+/// profile, or dedicated memory at or below [`SMALL_BLOCK_VRAM`] (0: unknown).
+fn small_blocks_by_default(low_vram_profile: bool, dedicated: u64) -> bool {
+    low_vram_profile || (dedicated != 0 && dedicated <= SMALL_BLOCK_VRAM)
+}
+
 static ACTIVE_BLOCK: OnceLock<u64> = OnceLock::new();
 
 /// `LARP_TEX_BLOCK_MB`: `8..=256` MiB as given; `auto` sizes by the local
@@ -244,7 +263,15 @@ pub(crate) fn block_size(host: &crate::host::Host) -> u64 {
     *ACTIVE_BLOCK.get_or_init(|| {
         let env = std::env::var("LARP_TEX_BLOCK_MB").ok();
         let budget = host.video_memory().map(|[b, ..]| b);
-        select_block_size(env.as_deref(), budget, crate::cardmem::low_vram_profile(host))
+        let small = small_blocks_by_default(crate::cardmem::low_vram_profile(host), host.adapter_memory());
+        let block = select_block_size(env.as_deref(), budget, small);
+        tracing::info!(
+            block_mib = block >> 20,
+            dedicated_mib = host.adapter_memory() >> 20,
+            small_by_default = small,
+            "placed textures: pool block size (LARP_TEX_BLOCK_MB overrides; 32 MiB by default on cards of 12 GB or less)"
+        );
+        block
     })
 }
 
@@ -413,6 +440,15 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
+/// Releases empty GPU-local texture heaps and returns their count and bytes.
+pub(crate) fn trim_empty() -> (u64, u64) {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return (0, 0) };
+    let (mut count, mut bytes) = (0, 0);
+    // SAFETY: the allocator lives for the run, and the shim locks each pool.
+    unsafe { larp_d3d12ma_trim_empty(allocator.0, &mut count, &mut bytes) };
+    (count, bytes)
+}
+
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
@@ -469,6 +505,25 @@ mod tests {
             assert_eq!(select_block_size(None, budget, false), BLOCK, "{budget:?}");
             assert_eq!(select_block_size(None, budget, true), BLOCK_LOW_VRAM, "{budget:?}");
         }
+    }
+
+    #[test]
+    fn cards_of_12_gb_or_less_take_the_smaller_pools_by_default() {
+        use super::small_blocks_by_default;
+        const GIB: u64 = 1 << 30;
+        // RTX 5070 (12,227 MiB), a full 12 GiB, 8 GiB: smaller pools.
+        assert!(small_blocks_by_default(false, 12_227 * MIB));
+        assert!(small_blocks_by_default(false, 12 * GIB));
+        assert!(small_blocks_by_default(false, 8 * GIB));
+        // 16 GiB and 24 GiB cards keep 64 MiB; unknown memory keeps it too.
+        assert!(!small_blocks_by_default(false, 16 * GIB));
+        assert!(!small_blocks_by_default(false, 24 * GIB));
+        assert!(!small_blocks_by_default(false, 0));
+        // The low VRAM profile still selects them whatever the size.
+        assert!(small_blocks_by_default(true, 0));
+        assert!(small_blocks_by_default(true, 24 * GIB));
+        // An explicit LARP_TEX_BLOCK_MB still wins over the default.
+        assert_eq!(select_block_size(Some("64"), Some(10 * GIB), true), 64 * MIB);
     }
 
     #[test]
@@ -654,6 +709,31 @@ mod tests {
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: if target { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE },
         }
+    }
+
+    #[test]
+    fn pressure_trim_releases_empty_texture_heap_but_keeps_live_heap_on_warp() {
+        let mut shim = Shim::new(BLOCK_LOW_VRAM);
+        let desc = texture(512, 512, 1, false);
+        let pool = shim.place(&desc, true).unwrap().pool.expect("pooled texture");
+        let [count, bytes, pieces] = shim.pool(pool);
+        assert_eq!((count, pieces), (1, 1));
+
+        let trim = |heaps| {
+            let (mut count, mut bytes) = (0, 0);
+            // SAFETY: the shim owns the allocator and both output pointers are valid.
+            unsafe { super::larp_d3d12ma_trim_empty(heaps, &mut count, &mut bytes) };
+            (count, bytes)
+        };
+        assert_eq!(trim(shim.heaps), (0, 0));
+        assert_eq!(shim.pool(pool), [1, bytes, 1]);
+
+        shim.kept.clear();
+        assert_eq!(shim.pool(pool), [1, bytes, 0]);
+        assert_eq!(trim(shim.heaps), (1, bytes));
+        assert_eq!(shim.pool(pool), [0, 0, 0]);
+        assert_eq!(trim(shim.heaps), (0, 0));
+        assert_eq!(shim.place(&desc, true).unwrap().pool, Some(pool));
     }
 
     #[test]

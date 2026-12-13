@@ -245,6 +245,17 @@ pub(crate) fn copies_placed() -> bool {
     env_bool(&ON, "LARP_COPIES_PLACED", "copies placed in heaps made ahead")
 }
 
+/// `LARP_COPIES_REUSE`: copies of memory the GPU owns of 1 MiB or less are
+/// placed in the layer's reusable heaps (`crate::heaps`, as buffer objects'
+/// copies are), their bytes zeroed on the copy queue ahead of the next
+/// submission's lists, instead of bump-placed in heaps that never place a
+/// range twice (`crate::ownedslab`). `0` places them as before 1.3.9.
+#[inline]
+pub(crate) fn copies_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_COPIES_REUSE", "owned copies in reusable heaps, zeroed on the card")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{flag_on, flag_opt_in, opt_heap_scatter_for};

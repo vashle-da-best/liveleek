@@ -2730,15 +2730,26 @@ pub(crate) fn compact(most: u64) {
     static CURSOR: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     let sparse = |w: &crate::texheap::Where| w.size > 0 && w.used * 2 <= w.size;
     // 1. Under the lock: kept textures, and the handles that may move.
-    let (kept, candidates, busy) = with_mips(|m| {
+    let Some((kept, candidates)) = with_mips(|m| {
+        let busy = m.slots.iter()
+            .filter(|slot| slot.record.as_ref().is_some_and(|r| !r.changes.is_empty()))
+            .nth(BUSY_CHANGES)
+            .is_some();
+        {
+            let mut at = BUSY_AT.lock().unwrap_or_else(|e| e.into_inner());
+            if busy {
+                *at = Some(std::time::Instant::now());
+            }
+            if at.is_some_and(|t| t.elapsed() < QUIET) {
+                return None;
+            }
+        }
         let kept: Vec<(u64, Name, Arc<Hosted>)> =
             m.store.kept.iter().filter_map(|(&since, &name)| Some((since, name, m.store.by_name.get(&name)?.hosted.clone()))).collect();
-        let mut open = 0;
         let mut candidates: Vec<(u64, Arc<Hosted>)> = Vec::new();
         for (index, slot) in m.slots.iter().enumerate() {
             let Some(r) = &slot.record else { continue };
             if !r.changes.is_empty() {
-                open += 1;
                 continue;
             }
             if r.loaded.is_some() {
@@ -2755,20 +2766,11 @@ pub(crate) fn compact(most: u64) {
             }
             candidates.push((handle_of(index as u32, slot.generation), old.clone()));
         }
-        (kept, candidates, open > BUSY_CHANGES)
-    });
-    // 2. Without it, and only while the title is quiet: where they lie; the
-    // new textures.
-    let quiet = {
-        let mut at = BUSY_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if busy {
-            *at = Some(std::time::Instant::now());
-        }
-        at.is_none_or(|t| t.elapsed() >= QUIET)
-    };
-    if !quiet {
+        Some((kept, candidates))
+    }) else {
         return;
-    }
+    };
+    // 2. Without the lock: find where the textures lie and prepare moves.
     // Kept textures in under-half-full heaps (whether they go is decided
     // after the moves, step 3).
     let sparse_kept: Vec<(u64, Name, Arc<Hosted>)> =
@@ -3036,8 +3038,8 @@ pub(crate) fn packer_on() -> bool {
 /// Starts the thread that packs the streamed textures' heaps ([`compact`],
 /// #4113, over this tree's pools: a move stays in the pool of the heap it
 /// leaves, each pool's heaps of their own size)
-/// once a second while those heaps hold more than 192 MB free, 64 MB a
-/// second at most; once a run. Opt-in until measured on more cards:
+/// once a second near the card's budget target while those heaps have enough
+/// unused space to consolidate. Opt-in until measured on more cards:
 /// `LARP_TEX_COMPACT=1`.
 pub(crate) fn packer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -3050,11 +3052,15 @@ pub(crate) fn packer() {
             let mut said = [0u64; 5];
             for second in 1u64.. {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                let over = crate::cardmem::overbudget_reclaim_enabled()
-                    && crate::cardmem::figures().is_some_and(crate::cardmem::is_over_budget);
-                let (min_free, move_cap) = if over { (96 << 20, 128 << 20) } else { (192 << 20, 64 << 20) };
-                if crate::texheap::bytes().is_some_and(|[heaps, taken]| heaps.saturating_sub(taken) > min_free) {
-                    compact(move_cap);
+                // As in Vodka's packer, check pressure before sampling heaps.
+                if let Some(figures) = crate::cardmem::figures()
+                    && figures.budget > 0 && figures.used >= figures.target()
+                {
+                    let over = crate::cardmem::overbudget_reclaim_enabled() && crate::cardmem::is_over_budget(figures);
+                    let (min_free, move_cap) = if over { (96 << 20, 128 << 20) } else { (192 << 20, 64 << 20) };
+                    if crate::texheap::bytes().is_some_and(|[heaps, taken]| heaps.saturating_sub(taken) > min_free) {
+                        compact(move_cap);
+                    }
                 }
                 // A line a minute while it moves.
                 let now = moves();

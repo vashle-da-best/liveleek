@@ -4050,6 +4050,15 @@ impl State {
             crate::capture::note_target(record.resource);
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
         }
+        if crate::rrguide::capturing() {
+            // (Ray Reconstruction's G-buffer; off unless it was asked for.)
+            let mut targets = [(0usize, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0)); 8];
+            let count = self.target_views.len().min(targets.len());
+            for (at, record) in targets.iter_mut().zip(&self.target_views) {
+                *at = (record.resource as usize, record.desc().map(|d| d.Format).unwrap_or_default());
+            }
+            crate::rrguide::note_targets(&targets[..count]);
+        }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {

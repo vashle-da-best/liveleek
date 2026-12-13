@@ -178,6 +178,31 @@ pub(crate) fn overbudget_reclaim_enabled() -> bool {
     *ON.get_or_init(|| parse_reclaim_switch(std::env::var_os("LARP_OVERBUDGET_RECLAIM").as_deref()))
 }
 
+/// `LARP_OVERBUDGET_FG_RECREATE` (off by default; `1`/`on`/`true`/`yes` to enable): whether the
+/// over-budget paging-cliff recovery also recreates the DLSS frame-generation feature.
+///
+/// 1.3.2.kangaroo: off by default. The feature's surfaces already carry the highest residency
+/// tier (`crate::residency::Priority::Critical`), so WDDM demotes them last; in three 1.3.1 runs on
+/// a 12 GB card the cliff fired 26 times while usage stayed 0.4-1.2 GB over budget, frame rate did
+/// not recover after any of them, and each recreate re-allocated ~350 MB while over budget and
+/// added a hitch. The reclaim itself (empty heaps, scratch, kept mips) still runs.
+#[inline]
+pub(crate) fn overbudget_fg_recreate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_opt_in_switch(std::env::var_os("LARP_OVERBUDGET_FG_RECREATE").as_deref());
+        tracing::info!(on, "card memory: frame-generation recreate on over-budget cliffs (LARP_OVERBUDGET_FG_RECREATE)");
+        on
+    })
+}
+
+/// An opt-in switch: on only for `1`, `on`, `true` or `yes` (trimmed, any case).
+fn parse_opt_in_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
 /// Whether the process's reported card memory usage exceeds its DXGI budget.
 #[inline]
 pub(crate) fn is_over_budget(f: Figures) -> bool {
@@ -513,12 +538,86 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// Apply the player's detail setting and, under pressure, coarsen only
 /// the two intermediate bands by one level.
 pub fn streamed_texture_band(band: u32) -> u32 {
-    texture_band(band, TEXTURE_DROP.load(Relaxed) as u32, STREAM_PRESSURE_ACTIVE.load(Relaxed))
+    texture_band(band, TEXTURE_DROP.load(Relaxed) as u32, STREAM_PRESSURE_STAGE.load(Relaxed))
 }
 
-fn texture_band(band: u32, manual_drop: u32, pressured: bool) -> u32 {
-    let pressure_drop = u32::from(pressured && matches!(band, 1 | 2));
+/// `band` (0 the coarsest, 3 the nearest) after the player's drop and the
+/// pressure stage: stage 1 takes one level off the two intermediate bands,
+/// stage 2 ([`PressureMode::On`] only) the nearest band's as well. The
+/// coarsest band always stays.
+fn texture_band(band: u32, manual_drop: u32, stage: u8) -> u32 {
+    let pressure_drop = u32::from((stage >= 1 && matches!(band, 1 | 2)) || (stage >= 2 && band == 3));
     band.saturating_sub(manual_drop).saturating_sub(pressure_drop)
+}
+
+/// `LARP_TEXTURE_PRESSURE` (launcher: "Lower texture detail when VRAM is full").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PressureMode {
+    /// Unset: the relief of the low VRAM profile only (cards of 8 GB or
+    /// less: over budget while the title's stream pool refuses).
+    Auto,
+    /// Any card: by the card's own use against its DXGI budget
+    /// ([`CardPressure`]). Added in 1.3.4.kangaroo for 12 GB cards that sat
+    /// 0.3-0.7 GB over budget, with frame times stalled, for the rest of a
+    /// session.
+    On,
+    /// Never.
+    Off,
+}
+
+fn parse_pressure_mode(value: Option<&str>) -> PressureMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => PressureMode::On,
+        Some("0" | "off" | "false" | "no") => PressureMode::Off,
+        _ => PressureMode::Auto,
+    }
+}
+
+fn pressure_mode() -> PressureMode {
+    static MODE: std::sync::OnceLock<PressureMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_pressure_mode(std::env::var("LARP_TEXTURE_PRESSURE").ok().as_deref());
+        tracing::info!(?mode, "card memory: texture detail under memory pressure (LARP_TEXTURE_PRESSURE)");
+        mode
+    })
+}
+
+/// [`PressureMode::On`]: over the budget for [`CARD_ENTER`], stage 1; still
+/// over [`CARD_ESCALATE`] later, stage 2; at or under the target (the budget
+/// less its margin) for [`CARD_EXIT`], one stage back. Between the target
+/// and the budget the stage holds, so detail does not flap at the line.
+#[derive(Default)]
+struct CardPressure {
+    stage: u8,
+    rising: Option<bool>,
+    since: Option<Instant>,
+}
+
+const CARD_ENTER: Duration = Duration::from_secs(1);
+const CARD_ESCALATE: Duration = Duration::from_secs(10);
+const CARD_EXIT: Duration = Duration::from_secs(30);
+
+impl CardPressure {
+    fn observe(&mut self, now: Instant, over_budget: bool, under_target: bool) {
+        let (rising, delay) = if over_budget && self.stage < 2 {
+            (true, if self.stage == 0 { CARD_ENTER } else { CARD_ESCALATE })
+        } else if under_target && self.stage > 0 {
+            (false, CARD_EXIT)
+        } else {
+            self.rising = None;
+            self.since = None;
+            return;
+        };
+        if self.rising != Some(rising) {
+            self.rising = Some(rising);
+            self.since = Some(now);
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= delay {
+            self.stage = if rising { self.stage + 1 } else { self.stage - 1 };
+            self.since = Some(now);
+        }
+    }
 }
 
 const LOW_VRAM_LIMIT: u64 = 8 << 30;
@@ -575,24 +674,39 @@ impl StreamPressure {
     }
 }
 
-static STREAM_PRESSURE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STREAM_PRESSURE_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub(crate) fn stream_pressure_tick() {
     if !TEXTURE_DROP_PLACED.load(Relaxed) {
         return;
     }
     let Some(host) = crate::host::host_if_initialized() else { return };
-    if !low_vram_profile(host) {
+    let mode = pressure_mode();
+    if mode == PressureMode::Off || (mode == PressureMode::Auto && !low_vram_profile(host)) {
         return;
     }
-    static PRESSURE: std::sync::LazyLock<Mutex<StreamPressure>> =
-        std::sync::LazyLock::new(|| Mutex::new(StreamPressure::default()));
     let Some(f) = figures() else { return };
-    if let Ok(mut pressure) = PRESSURE.try_lock() {
+    let stage = if mode == PressureMode::On {
+        static CARD: std::sync::LazyLock<Mutex<CardPressure>> =
+            std::sync::LazyLock::new(|| Mutex::new(CardPressure::default()));
+        let Ok(mut card) = CARD.try_lock() else { return };
+        card.observe(Instant::now(), is_over_budget(f), f.used <= f.target());
+        card.stage
+    } else {
+        static PRESSURE: std::sync::LazyLock<Mutex<StreamPressure>> =
+            std::sync::LazyLock::new(|| Mutex::new(StreamPressure::default()));
+        let Ok(mut pressure) = PRESSURE.try_lock() else { return };
         pressure.observe(Instant::now(), is_over_budget(f), crate::pager::budget_refusals());
-        if STREAM_PRESSURE_ACTIVE.swap(pressure.active, Relaxed) != pressure.active {
-            tracing::info!(active = pressure.active, "card memory: distant texture pressure relief");
-        }
+        u8::from(pressure.active)
+    };
+    if STREAM_PRESSURE_STAGE.swap(stage, Relaxed) != stage {
+        tracing::info!(
+            stage,
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            target_mb = f.target() >> 20,
+            "card memory: texture detail under memory pressure (stage 1: middle distances one level coarser; 2: nearest too)"
+        );
     }
 }
 
@@ -635,9 +749,58 @@ mod stream_pressure_tests {
 
     #[test]
     fn pressure_preserves_nearest_and_coarsest_band() {
-        assert_eq!([0, 1, 2, 3].map(|band| texture_band(band, 0, true)), [0, 0, 1, 3]);
-        assert_eq!([0, 1, 2, 3].map(|band| texture_band(band, 1, false)), [0, 0, 1, 2]);
-        assert_eq!(texture_band(3, 1, true), 2);
+        assert_eq!([0, 1, 2, 3].map(|band| texture_band(band, 0, 1)), [0, 0, 1, 3]);
+        assert_eq!([0, 1, 2, 3].map(|band| texture_band(band, 1, 0)), [0, 0, 1, 2]);
+        assert_eq!(texture_band(3, 1, 1), 2);
+    }
+
+    #[test]
+    fn stage_two_takes_the_nearest_band_down_too() {
+        assert_eq!([0, 1, 2, 3].map(|band| texture_band(band, 0, 2)), [0, 0, 1, 2]);
+        assert_eq!([0, 1, 2, 3].map(|band| texture_band(band, 2, 2)), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn pressure_mode_parses_switch_words() {
+        for v in ["1", "on", "ON", " true ", "yes"] {
+            assert_eq!(parse_pressure_mode(Some(v)), PressureMode::On);
+        }
+        for v in ["0", "off", "false", "no"] {
+            assert_eq!(parse_pressure_mode(Some(v)), PressureMode::Off);
+        }
+        for v in [None, Some(""), Some("auto"), Some("2")] {
+            assert_eq!(parse_pressure_mode(v), PressureMode::Auto);
+        }
+    }
+
+    #[test]
+    fn card_pressure_steps_up_after_delays_holds_between_and_steps_back() {
+        let t = Instant::now();
+        let mut c = CardPressure::default();
+        c.observe(t, true, false);
+        assert_eq!(c.stage, 0);
+        c.observe(t + CARD_ENTER, true, false);
+        assert_eq!(c.stage, 1);
+        let s1 = t + CARD_ENTER;
+        c.observe(s1 + CARD_ESCALATE / 2, true, false);
+        assert_eq!(c.stage, 1);
+        c.observe(s1 + CARD_ESCALATE, true, false);
+        assert_eq!(c.stage, 2);
+        let s2 = s1 + CARD_ESCALATE;
+        c.observe(s2 + CARD_ESCALATE * 5, true, false);
+        assert_eq!(c.stage, 2, "two stages at most");
+        // Between the target and the budget: held, and the exit timer restarts.
+        c.observe(s2 + CARD_EXIT, false, true);
+        c.observe(s2 + CARD_EXIT * 2 - Duration::from_secs(1), false, false);
+        c.observe(s2 + CARD_EXIT * 2, false, true);
+        assert_eq!(c.stage, 2);
+        let clear = s2 + CARD_EXIT * 2;
+        c.observe(clear + CARD_EXIT, false, true);
+        assert_eq!(c.stage, 1);
+        c.observe(clear + CARD_EXIT * 2, false, true);
+        assert_eq!(c.stage, 0);
+        c.observe(clear + CARD_EXIT * 9, false, true);
+        assert_eq!(c.stage, 0);
     }
 }
 

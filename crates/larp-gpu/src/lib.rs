@@ -72,6 +72,7 @@ pub mod ffx;
 pub mod fsr;
 mod fsrfg;
 mod mvfg;
+mod rrguide;
 pub mod capture;
 pub mod console;
 pub mod copyback;

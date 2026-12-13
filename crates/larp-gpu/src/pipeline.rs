@@ -1085,6 +1085,11 @@ mod created;
 pub(crate) mod host;
 mod library;
 mod make;
+
+/// See `make::kept_counts`.
+pub(crate) fn kept_counts() -> [u64; 5] {
+    make::kept_counts()
+}
 mod manifest;
 pub(crate) mod samplers;
 pub(crate) mod pack;

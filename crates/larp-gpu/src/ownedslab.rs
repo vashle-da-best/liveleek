@@ -588,6 +588,15 @@ static SHARED_SLABS: Mutex<SharedSlabs<ID3D12Heap>> = Mutex::new(SharedSlabs {
     now: None,
 });
 
+/// The bytes of copies alive and of the heaps kept for them (with the one
+/// placed in now): `[[live, kept]; 2]`, the owned copies' (on the card) and
+/// the mirrored buffers' (in the PC's memory). Kept past live is space of
+/// copies gone that a live neighbour holds (module comment).
+pub(crate) fn figures() -> [[u64; 2]; 2] {
+    let of = |c: &Counts| [c.live.load(Relaxed), c.kept.load(Relaxed) + HEAP];
+    [of(&COUNTS), of(&SHARED_COUNTS)]
+}
+
 /// A CPU-visible `WRITE_BACK` L0 heap and offset in it, never placed before,
 /// for a mirrored buffer of `size` bytes; `None` to commit on its own.
 pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {

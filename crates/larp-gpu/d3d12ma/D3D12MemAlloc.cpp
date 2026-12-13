@@ -5829,6 +5829,7 @@ public:
         Allocation** pAllocations);
 
     void Free(Allocation* hAllocation);
+    UINT64 TrimEmptyBlock();
 
     HRESULT CreateResource(
         UINT64 size,
@@ -8758,6 +8759,35 @@ void BlockVector::Free(Allocation* hAllocation)
     }
 }
 
+// larp: an empty spare can persist under pressure when its pool stops freeing textures.
+UINT64 BlockVector::TrimEmptyBlock()
+{
+    NormalBlock* empty = NULL;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (!m_HasEmptyBlock || m_Blocks.size() <= m_MinBlockCount)
+            return 0;
+
+        for (size_t i = m_Blocks.size(); i > 0; --i)
+        {
+            NormalBlock* block = m_Blocks[i - 1];
+            if (block->m_pMetadata->IsEmpty())
+            {
+                empty = block;
+                m_Blocks.remove(i - 1);
+                m_HasEmptyBlock = false;
+                break;
+            }
+        }
+    }
+
+    if (empty == NULL)
+        return 0;
+    const UINT64 bytes = empty->m_pMetadata->GetSize();
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), empty);
+    return bytes;
+}
+
 HRESULT BlockVector::CreateResource(
     UINT64 size,
     UINT64 alignment,
@@ -10159,6 +10189,12 @@ void Pool::GetStatistics(Statistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->GetStatistics(*pStats);
+}
+
+UINT64 Pool::TrimEmptyBlock()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->GetBlockVector()->TrimEmptyBlock();
 }
 
 void Pool::CalculateStatistics(DetailedStatistics* pStats)

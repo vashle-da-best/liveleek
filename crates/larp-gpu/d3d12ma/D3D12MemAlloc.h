@@ -1013,6 +1013,9 @@ public:
     */
     void GetStatistics(Statistics* pStats);
 
+    // larp: releases a spare empty heap, respecting MinBlockCount.
+    UINT64 TrimEmptyBlock();
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

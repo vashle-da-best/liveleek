@@ -398,6 +398,18 @@ pub struct Camera {
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
+/// For DLSS Ray Reconstruction (`crate::dlss`): the title's camera now, as
+/// world-to-view and view-to-clip matrices in the layout larp gives NGX's
+/// frame generation (rows; translation in the fourth), if it reads as a
+/// camera whose projection is the dispatch's. Read on the thread recording
+/// the upscaler dispatch.
+pub(crate) fn ray_reconstruction_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
+    let m = [single(&view.from_world), single(&view.to_clip)];
+    m.iter().flatten().flatten().all(|v| v.is_finite()).then_some(m)
+}
+
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {

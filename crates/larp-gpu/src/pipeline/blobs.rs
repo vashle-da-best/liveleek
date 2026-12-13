@@ -1092,6 +1092,44 @@ pub(super) fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Ar
     Ok(Arc::from(bytes))
 }
 
+/// The fallback writer retains at most this many bytes, including its active
+/// write. Adapted from Vodka's byte budget. Cache writes are optional, so a
+/// full queue skips the blob without making the PSO producer wait for disk.
+const WRITE_QUEUE_LIMIT: u64 = 256 << 20;
+static WRITE_QUEUE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+struct WriteReservation<'a> {
+    counter: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl<'a> WriteReservation<'a> {
+    fn try_new(counter: &'a AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
+        counter.fetch_update(Relaxed, Relaxed, |queued| {
+            queued.checked_add(bytes).filter(|&total| total <= limit)
+        }).ok()?;
+        Some(Self { counter, bytes })
+    }
+}
+
+impl Drop for WriteReservation<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+#[test]
+fn writer_reservation_is_bounded_and_released_on_drop() {
+    let counter = AtomicU64::new(0);
+    let active = WriteReservation::try_new(&counter, 7, 10).unwrap();
+    assert!(WriteReservation::try_new(&counter, 4, 10).is_none());
+    let waiting = WriteReservation::try_new(&counter, 3, 10).unwrap();
+    assert_eq!(counter.load(Relaxed), 10);
+    drop((active, waiting));
+    assert_eq!(counter.load(Relaxed), 0);
+    assert!(WriteReservation::try_new(&counter, 11, 10).is_none());
+}
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
@@ -1103,6 +1141,7 @@ enum Job {
         name: String,
         blob: Arc<[u8]>,
         replace: bool,
+        reservation: WriteReservation<'static>,
     },
     /// The list of the title's creations, and the counts' line after it.
     Created,
@@ -1117,6 +1156,9 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    let Some(reservation) = WriteReservation::try_new(&WRITE_QUEUE_BYTES, blob.len() as u64, WRITE_QUEUE_LIMIT) else {
+        return;
+    };
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -1126,6 +1168,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         name: name.to_owned(),
         blob,
         replace,
+        reservation,
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
@@ -1166,9 +1209,11 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, known_on_disk, name, blob, replace } => {
+                    Job::Entry { dir, pending, known_on_disk, name, blob, replace, reservation } => {
                         write_with_index(&dir, &name, &blob, replace, Some(&known_on_disk));
                         forget(&pending, &name, &blob);
+                        drop(blob);
+                        drop(reservation);
                     }
                     Job::Created => {
                         save_created();

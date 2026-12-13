@@ -1,37 +1,39 @@
 # Liveleek
 
-<p align="center">
-  <img src="Liveleek-logo.png" alt="Liveleek" width="672">
-</p>
+<p align="center"><img src="Liveleek-logo.png" alt="Liveleek" width="560"></p>
 
-**A Windows launcher and NVIDIA-focused build of the LarpCity Xbox Series compatibility layer.** Liveleek brings game setup, display settings, GPU memory controls, and updates into one app. It keeps your saves and shader caches in locations you choose, so you can update the runtime without starting over.
+Liveleek is a Windows x64 launcher and NVIDIA-focused build of the [LarpCity Xbox Series compatibility layer](https://github.com/larpcity/larp). Choose a Series X or Series S profile, tune display and NVIDIA rendering options, and keep saves and shader caches on the drives you choose. This release is **1.3.10.kangaroo**.
 
-[Download Liveleek](https://github.com/vashle-da-best/liveleek/releases/latest) · [Runtime settings](docs/environment-variables.md) · [Upstream setup guide](docs/setup-and-quickstart.md)
+[Download the release](https://github.com/vashle-da-best/liveleek/releases/tag/1.3.10.kangaroo) · [Launcher guide](docs/liveleek-launcher.md) · [Patch notes and known issues](RELEASE-NOTES-1.3.10.kangaroo.md) · [Runtime options](docs/environment-variables.md)
 
-The current release uses the built-in NVIDIA NGX frame-generation path by default. The optional Streamline runtime and its DLL placement are documented in [docs/streamline-runtime.md](docs/streamline-runtime.md).
+## First run
 
-## Why use Liveleek?
+1. Download the **FULL** ZIP and its SHA-256 from Releases. Extract the ZIP into a writable folder. The package includes the launcher, compatibility runtime, replacement shaders, and supporting redistributables. Supply your own compatible game files.
+2. Use a current Windows x64 installation, an up-to-date NVIDIA driver, [Microsoft Edge WebView2 Evergreen x64](https://developer.microsoft.com/en-us/microsoft-edge/webview2/), and the [Visual C++ x64 redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The launcher bundles its .NET runtime.
+3. Open `Liveleek.exe`. In **Game files**, select the folder containing `game_scarlett_master.exe`, its archives, and its data. Keep `bin/larp.exe` beside the supplied `bin/shader-replace` directory.
+4. In **Settings → Launch**, pick the profile, display, window mode, and resolution. For an RTX 3060 or 3060 Ti, Series S at 1080p is a starting point. Use Automatic budgets first and watch **Activity** for the game log.
+5. On **Play**, check the selected profile and readiness, then press **Play Game**. Keep the shader and pipeline caches between sessions so they can be reused.
 
-- **Choose how you play.** Switch between Series S and Series X, choose your display and output resolution, toggle ray tracing, and set the frame cap. Configure DLSS or FSR and supported frame generation modes from the launcher.
-- **Keep the work your PC has already done.** Set separate paths for shader caches, compiled pipelines, logs, and save data. Updates verify a published SHA-256 and preserve your settings, caches, and saves.
-- **Work with your GPU's memory budget.** Discrete NVIDIA cards with up to 8 GiB get smaller texture heaps by default. When VRAM stays over budget and streaming allocations are refused, the runtime can temporarily request coarser distant textures. The nearest band keeps your selected detail.
-- **Reduce work at world entry.** Eligible DLSS features and depth texture resources can prepare during loading. Staged depth resources stay within a 128 MiB budget, with single-slice resources given priority.
+## Rendering and optional DLLs
 
-## Launcher walkthrough
+A fresh launcher profile has DLSS and frame generation off. Ray Reconstruction, adaptive texture-pressure quality changes, and texture compaction are opt-in. NGX is the standard NVIDIA backend when DLSS is enabled. Streamline, profiling, and over-budget frame-generation recreation are opt-in. Your previous saved settings carry forward.
 
-1. **Install.** Extract the Windows x64 full ZIP into a writable folder and run `Liveleek.exe`. You'll need your own compatible game files.
-2. **Point Liveleek at your game.** In the launcher, open **Files** and browse to your game folder, choose Series S or Series X, and check the readiness status on **Play**.
-3. **Set up your display.** In **Settings**, choose the monitor, resolution, refresh target, and frame cap. Use **Play** or **Settings** to toggle RT. Pick the upscaler and frame generation your GPU supports. RTX 30-series cards can use DLSS Super Resolution. Start with frame generation off if you're troubleshooting.
-4. **Choose storage.** Set your shader and pipeline cache paths on a drive with free space. Keep saves in their own data folder. Moving a cache without copying its contents causes a rebuild. **Setup** can help choose GPU memory settings.
-5. **Launch.** Check the active console profile on **Play**, then start the game. The first launch may spend longer preparing shaders. Keep the cache for later runs.
-6. **Update.** Close the game. In **Updates**, select the compressed update ZIP and paste the hash from its `.sha256` file. The launcher backs up replaced package files.
+| Feature | Optional Windows x64 DLL | Default folder |
+| --- | --- | --- |
+| DLSS Super Resolution | `nvngx_dlss.dll` | `bin/dlss/` |
+| DLSS Frame Generation | `nvngx_dlssg.dll` | `bin/dlss/` |
+| DLSS Ray Reconstruction | `nvngx_dlssd.dll` alongside the Super Resolution DLL | `bin/dlss/` |
+| FSR | `amd_fidelityfx_loader_dx12.dll` from a compatible runtime | `bin/fsr/` |
+| Streamline | The production DLLs in the [Streamline guide](docs/streamline-runtime.md) | `bin/streamline/` |
 
-### NVIDIA memory options
+Use production binaries from the vendor and choose a different DLL folder in **Game files** if needed. The release ZIPs leave those folders available for your own DLLs. The RTX 30 series supports DLSS Super Resolution. NVIDIA DLSS Frame Generation requires supported newer hardware, and 3×/4× Multi Frame Generation requires supported RTX 50 hardware. [NVIDIA DLSS releases](https://github.com/NVIDIA/DLSS/releases) · [NVIDIA DLSS feature and hardware guide](https://www.nvidia.com/en-us/geforce/technologies/dlss/)
 
-Use **Automatic** budgets as a starting point. The low-VRAM profile applies automatically to discrete NVIDIA cards with up to 8 GiB, including the 3060 Ti. To try it on a 12 GB RTX 3060, enter `LARP_LOW_VRAM=1` in **Advanced** and restart the game. Use `LARP_LOW_VRAM=0` to opt out. Larger NVIDIA cards keep the standard memory profile by default. If you report a crash, include the Liveleek version, exact GPU and driver, console profile, settings, and game log.
+## Updating Liveleek
 
-## Source, build, and credits
+Close the game. Use **Updates → Apply update** with the **UPDATE** ZIP and its published SHA-256. Liveleek closes while the updater replaces package files and keeps a rollback copy. Earlier Photino builds that only show **Verify checksum** can use the standalone updater in the separate updater ZIP. See the [launcher guide](docs/liveleek-launcher.md#update-or-roll-back) for both paths.
 
-Liveleek is based on [LarpCity's larp](https://github.com/larpcity/larp), descended from VIctory and CNF's original larp. Individual community ports and references are credited in the source and [upstream README](README-LarpCity.md). See the [license](LICENSE) and [source identity](SOURCE-COMMIT.txt).
+## Source and credits
 
-For a Windows source build, install the pinned Rust toolchain, Visual Studio C++ Build Tools, the Windows SDK, and DXC. Run `cargo build --release --locked -p larp` from this checkout. See the [upstream build and setup instructions](README-LarpCity.md) for runtime dependencies and setup. The source checkout contains the compatibility layer. Game files are supplied separately.
+Liveleek is based on LarpCity, descended from VIctory and CNF's larp. This release adapts specific ideas from Vodka, including pressure-aware texture packing and bounded pipeline work. See the [source audit](docs/vodka-source-audit.md), [upstream notes](README-LarpCity.md), [source identity](SOURCE-COMMIT.txt), and [license](LICENSE).
+
+The runtime uses Rust 1.98.1 on Windows x64 with Visual Studio C++ Build Tools and the Windows SDK. From the repository root, set `$env:LARP_BUILD = '1.3.10.kangaroo'` and run `cargo +1.98.1 build --locked --release -p larp`. The runtime output is `target/release/larp.exe`. Use the Windows x64 release's matching replacement shaders for a run. To publish the launcher from source, install the .NET 10 SDK and run `./launcher/Build.ps1 -OutputDirectory ./launcher-build`. This runs the launcher and Photino bridge self-tests.

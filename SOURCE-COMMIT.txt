@@ -1,4 +1,6 @@
-Liveleek 1.2.98.koala
-Runtime base: 98f8f263018235055c3fe61227f0ec9d282911b7
-LarpCity common ancestor: 7c24b49b3ecb252393a9cce9dc21b18e5b36b869
-Includes the working-tree runtime changes shipped with Liveleek 1.2.97.koala and the NGX-default release configuration for 1.2.98.koala.
+Liveleek 1.3.10.kangaroo
+Public baseline: 23e4ab2f7160be2b4a30ffe18d9ccc1987de0ba0 (1.2.98.koala source publication).
+Local runtime base: 1104325 (1.3.1.kangaroo snapshot).
+Local runtime through 1.3.9: d76feb2 plus the 1.3.10 working-tree texture heap trim.
+LarpCity common ancestor: 7c24b49b3ecb252393a9cce9dc21b18e5b36b869.
+This tag contains the exact runtime and Photino sources used for the release builds.

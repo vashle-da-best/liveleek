@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -1816,7 +1816,33 @@ fn sweep() {
     trim_host_list_spares(now);
     crate::rt::trim_build_scratch(now);
     crate::allocators::trim_idle(now);
+    reclaim_early_card_spare(now);
     reclaim_over_budget(now, false);
+}
+
+/// A separate opt-in experiment inspired by Vodka's cold DEFAULT heap trim.
+/// Sample the band before the existing over-budget recovery takes over.
+fn reclaim_early_card_spare(now: u64) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !*ENABLED.get_or_init(|| larp_core::switch::on("LARP_EARLY_GPU_LOCAL_RECLAIM")) {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else { return };
+    if f.budget == 0 || f.used < f.target() || crate::cardmem::is_over_budget(f) {
+        return;
+    }
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 5_000
+        || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let freed = crate::heaps::trim_idle_card_spare(now);
+    tracing::info!(
+        reclaimed_local_bytes = freed, used_bytes = f.used, target_bytes = f.target(),
+        budget_bytes = f.budget, "card memory: early GPU-local spare reclaim sample"
+    );
 }
 
 /// Drains idle VRAM/RAM pools when DXGI card memory usage exceeds budget.
@@ -1850,18 +1876,21 @@ fn reclaim_over_budget(now: u64, force: bool) {
     let mips = if over_budget { crate::mips::drain_kept_now() } else { 0 };
     let scratch = if over_budget { trim_spare_chunks() + crate::rt::drain_build_scratch() } else { 0 };
     let (heaps_n, heaps_b) = crate::heaps::trim_empty();
+    let (texture_heaps_n, texture_heaps_b) = crate::texheap::trim_empty();
     let slabs_b = crate::ownedslab::trim_idle();
     let detile_b = if over_budget { crate::detile_gpu::trim_idle() } else { 0 };
     let snap = if over_budget { crate::shadow::trim_snapshot_pool() as u64 } else { 0 };
-    let total = mips + heaps_b + slabs_b + detile_b + scratch + snap;
+    let total = mips + heaps_b + texture_heaps_b + slabs_b + detile_b + scratch + snap;
     if total > 0 {
         tracing::info!(
-            "card memory: {} reclaim freed {} MB (kept mips {} MB, empty heaps {} / {} MB, copy slabs {} MB, gpu-detile scratch {} MB, scratch {} MB, snapshots {} MB); used {} / budget {} MB",
+            "card memory: {} reclaim freed {} MB (kept mips {} MB, empty buffer heaps {} / {} MB, empty texture heaps {} / {} MB, copy slabs {} MB, gpu-detile scratch {} MB, scratch {} MB, snapshots {} MB); used {} / budget {} MB",
             if over_budget { "over-budget" } else { "early" },
             total >> 20,
             mips >> 20,
             heaps_n,
             heaps_b >> 20,
+            texture_heaps_n,
+            texture_heaps_b >> 20,
             slabs_b >> 20,
             detile_b >> 20,
             scratch >> 20,
@@ -9845,6 +9874,14 @@ impl Host {
     fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take(number);
+        // Copies placed in reused memory, zeroed ahead of this submission's
+        // lists (`crate::shadow::zero_on_card`), first among the copies.
+        let (zeroing, zeros) = if crate::shadow::zeroing_waiting() {
+            crate::shadow::take_zeroing()
+        } else {
+            (Vec::new(), None)
+        };
+        let zero_copies = if zeros.is_some() { zeroing.len() } else { 0 };
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -9872,18 +9909,24 @@ impl Host {
         };
         // #3900: an update sends only its dirty spans, one copy each.
         let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
-        let copy_total = small_and_heap_copy_total(
-            pieces.len(),
-            up_copies,
-            heap.as_ref().map_or(0, |(q, _)| q.len()),
-            scattered,
-        );
+        let copy_total = zero_copies
+            + small_and_heap_copy_total(
+                pieces.len(),
+                up_copies,
+                heap.as_ref().map_or(0, |(q, _)| q.len()),
+                scattered,
+            );
         if copy_total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(copy_total);
+            if let Some(from) = &zeros {
+                for (to, len) in &zeroing {
+                    copies.push(CopyRef { class: CopyClass::Taken, to, from, offset: 0, at: 0, len: *len });
+                }
+            }
             for c in &pieces {
                 copies.push(CopyRef {
                     class: c.class,
@@ -9925,9 +9968,9 @@ impl Host {
                 crate::pieces::sent(&pieces);
             }
         }
-        if copy_total > 0 || heap.is_some() {
+        if copy_total > 0 || heap.is_some() || !zeroing.is_empty() {
             let mut retired_bytes: usize = 0;
-            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            let mut retired_up: Vec<ID3D12Resource> = zeroing.into_iter().map(|(to, _)| to).collect();
             for c in pieces {
                 if c.arena.is_none() {
                     retired_bytes = retired_bytes.saturating_add(c.len as usize);
@@ -9964,14 +10007,34 @@ impl Host {
     /// [`Host::send_readback_owned`].
     fn small_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_send");
+        let (zeroing, zeros) = if crate::shadow::zeroing_waiting() {
+            crate::shadow::take_zeroing()
+        } else {
+            (Vec::new(), None)
+        };
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
-        if owned.is_empty() {
+        if owned.is_empty() && zeroing.is_empty() {
             return Vec::new();
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
-        if !up.is_empty() {
+        if !up.is_empty() || !zeroing.is_empty() {
             let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
-            let mut copies: Vec<CopyUp> = Vec::with_capacity(up_copies);
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up_copies + zeroing.len());
+            // Copies placed in reused memory, zeroed first
+            // (`crate::shadow::zero_on_card`).
+            if let Some(from) = &zeros {
+                for (to, len) in &zeroing {
+                    copies.push(CopyUp {
+                        class: CopyClass::Taken,
+                        to: to.clone(),
+                        from: from.clone(),
+                        offset: 0,
+                        at: 0,
+                        len: *len,
+                        arena: None,
+                    });
+                }
+            }
             for send in &up {
                 let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
                 send.spans.for_each(|at, offset, len| {
@@ -9992,7 +10055,7 @@ impl Host {
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
             let mut retired_bytes: usize = 0;
-            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+            let mut retired_up: Vec<ID3D12Resource> = zeroing.into_iter().map(|(to, _)| to).collect();
             let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
@@ -18421,10 +18484,13 @@ impl Meter {
                 tracing::warn!(
                     frame_ms = format_args!("{ms:.1}"),
                     gpu_ms = format_args!("{gpu:.1}"),
-                    "card memory: sustained over-budget slow frames detected; forcing pool reclaim and FG recreate"
+                    fg_recreate = crate::cardmem::overbudget_fg_recreate_enabled(),
+                    "card memory: sustained over-budget slow frames detected; forcing pool reclaim"
                 );
                 reclaim_over_budget(now, true);
-                crate::dlssfg::request_recreate();
+                if crate::cardmem::overbudget_fg_recreate_enabled() {
+                    crate::dlssfg::request_recreate();
+                }
             }
         }
         self.headline.add(

@@ -372,6 +372,9 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 const EVERY: Duration = Duration::from_secs(30);
 /// How often the line is written when `LARP_MEM_LOG=1` is set in release builds.
 const EVERY_MEM_LOG: Duration = Duration::from_secs(10);
+/// How often the line is written at info in every build while the card's
+/// use is under its budget: the growth before a pass shows in a plain log.
+const EVERY_UNDER: Duration = Duration::from_secs(60);
 
 fn mem_log_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -417,9 +420,6 @@ pub(crate) fn second() {
     let force_info = mem_log_enabled();
     let debug = tracing::enabled!(tracing::Level::DEBUG);
     let watch = over_log_on();
-    if !force_info && !debug && !watch {
-        return;
-    }
     let start = *START.get_or_init(Instant::now);
     let now = (start.elapsed().as_millis() as u64).max(1);
     let over = watch && crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
@@ -428,15 +428,51 @@ pub(crate) fn second() {
     } else {
         OVER.store(over, Ordering::Relaxed);
     }
-    let every = if force_info { EVERY_MEM_LOG } else { EVERY };
+    let every = if force_info {
+        EVERY_MEM_LOG
+    } else if over || debug {
+        EVERY
+    } else {
+        EVERY_UNDER
+    };
     let pass = over && PASS_UNSAID.load(Ordering::Relaxed);
-    if !wanted(over, pass, debug || force_info, now, WRITTEN.load(Ordering::Relaxed), every) {
+    // (Asked in every build now, at `EVERY_UNDER` under the budget.)
+    if !wanted(over, pass, true, now, WRITTEN.load(Ordering::Relaxed), every) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
     let passed = take_pass(over, &PASS_UNSAID);
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    line(groups, over, passed, force_info || over);
+    line(groups, over, passed, true);
+    attribution();
+}
+
+/// What the account's pools hold that only grows or is held past its use,
+/// with each account line: the copies' heaps against the copies alive in
+/// them, the pipelines kept (each keeps the driver's code on the card, in
+/// no pool), the layer's own heaps' free space.
+fn attribution() {
+    let mb = |b: u64| b >> 20;
+    let [[owned_live, owned_kept], [shared_live, shared_kept]] = crate::ownedslab::figures();
+    let [draws, compute, released, made_graphics, made_compute] = crate::pipeline::kept_counts();
+    let a = now();
+    tracing::info!(
+        "card memory attribution, MB: copies of title memory placed in shared heaps {} alive in heaps kept {} (on the \
+         card); mirrored buffers {} in {} (the PC's memory); free in the layer's buffer heaps {}, in the streamed \
+         textures' heaps {}; pipelines kept {} for draws and {} compute ({} graphics and {} compute made, {} let go \
+         unasked)",
+        mb(owned_live),
+        mb(owned_kept),
+        mb(shared_live),
+        mb(shared_kept),
+        mb(a.free[Place::Card as usize].saturating_sub(a.streamed_free)),
+        mb(a.streamed_free),
+        draws,
+        compute,
+        made_graphics,
+        made_compute,
+        released,
+    );
 }
 
 /// Whether [`second`] writes the line (`now` and `written`, the last

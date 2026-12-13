@@ -359,6 +359,8 @@ const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 const NGX_VERSION_API: u32 = 0x15;
 const NGX_ENGINE_CUSTOM: i32 = 0;
 const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
+/// `NVSDK_NGX_Feature_RayReconstruction` (`nvngx_dlssd.dll`).
+const NGX_FEATURE_RAY_RECONSTRUCTION: i32 = 13;
 const DLSS_IS_HDR: i32 = 1 << 0;
 const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
@@ -1030,8 +1032,18 @@ pub fn prepare() -> Result<String, String> {
     let available = map.get_i32(c"SuperSampling.Available");
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+    let rr = RayReconstructionCaps {
+        available: map.get_i32(c"SuperSamplingDenoising.Available"),
+        old_driver: map.get_i32(c"SuperSamplingDenoising.NeedsUpdatedDriver"),
+        min_driver: (
+            map.get_i32(c"SuperSamplingDenoising.MinDriverVersionMajor"),
+            map.get_i32(c"SuperSamplingDenoising.MinDriverVersionMinor"),
+        ),
+        init_result: map.get_i32(c"SuperSamplingDenoising.FeatureInitResult"),
+    };
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
+    rr.log(ray_reconstruction_wanted(), model.as_deref());
     if old_driver.is_some_and(|v| v != 0) {
         return Err("DLSS needs a newer driver".to_owned());
     }
@@ -1065,6 +1077,80 @@ pub fn prepare() -> Result<String, String> {
     ))
 }
 
+/// `LARP_RAY_RECONSTRUCTION` (1.3.5.kangaroo, groundwork): DLSS Ray
+/// Reconstruction (NGX feature "DLSSD", `nvngx_dlssd.dll`) in place of DLSS
+/// Super Resolution. Off unless set. NVIDIA's Streamline guide: RR
+/// "completely overrides" Super Resolution and needs, at render size, HDR
+/// colour, depth, motion vectors, diffuse and specular albedo, shading
+/// normals and linear roughness, plus specular motion vectors or a specular
+/// hit distance with the camera's matrices. The title's G-buffer is not yet
+/// mapped to those guides (`docs/ray-reconstruction.md`), so for now the
+/// switch only says so and Super Resolution stays.
+pub(crate) fn ray_reconstruction_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_RAY_RECONSTRUCTION"))
+}
+
+/// NGX's capability parameters for Ray Reconstruction, read with Super
+/// Resolution's at start (`NVSDK_NGX_Parameter_SuperSamplingDenoising_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RayReconstructionCaps {
+    available: Option<i32>,
+    old_driver: Option<i32>,
+    min_driver: (Option<i32>, Option<i32>),
+    init_result: Option<i32>,
+}
+
+impl RayReconstructionCaps {
+    /// Whether NGX says the feature can be made on this card and driver.
+    fn usable(&self) -> bool {
+        self.available == Some(1) && !self.old_driver.is_some_and(|v| v != 0)
+    }
+
+    fn log(&self, wanted: bool, model: Option<&str>) {
+        let usable = self.usable();
+        tracing::info!(
+            usable,
+            wanted,
+            available = ?self.available,
+            needs_updated_driver = ?self.old_driver,
+            min_driver = ?self.min_driver,
+            init_result = %init_result_text(self.init_result),
+            model_folder = model.unwrap_or("none"),
+            "DLSS Ray Reconstruction: NGX's answer (LARP_RAY_RECONSTRUCTION; nvngx_dlssd.dll in the model folder)"
+        );
+        if wanted {
+            if usable {
+                crate::rrguide::enable();
+            }
+            tracing::info!(
+                usable,
+                "DLSS Ray Reconstruction asked for: when usable, the title's G-buffer is unpacked into its guides \
+                 each frame and RR answers the upscaler in place of Super Resolution (Super Resolution if the \
+                 G-buffer is never found or NGX refuses the feature)"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod ray_reconstruction_tests {
+    use super::RayReconstructionCaps;
+
+    fn caps(available: Option<i32>, old_driver: Option<i32>) -> RayReconstructionCaps {
+        RayReconstructionCaps { available, old_driver, min_driver: (None, None), init_result: None }
+    }
+
+    #[test]
+    fn usable_only_when_available_and_the_driver_is_new_enough() {
+        assert!(caps(Some(1), None).usable());
+        assert!(caps(Some(1), Some(0)).usable());
+        assert!(!caps(Some(1), Some(1)).usable());
+        assert!(!caps(Some(0), None).usable());
+        assert!(!caps(None, None).usable());
+    }
+}
+
 /// `LARP_DLSS_JITTER=negate`, as [`larp_core::switch::word`] reads it.
 fn parse_negate_jitter(value: Option<&str>) -> bool {
     let value = value.map(std::ffi::OsStr::new);
@@ -1094,6 +1180,9 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// Ray Reconstruction (`LARP_RAY_RECONSTRUCTION`, [`crate::rrguide`]) in
+    /// place of Super Resolution.
+    rr: bool,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1150,7 +1239,7 @@ struct Context {
     /// What the last feature that could not be made was asked for (render
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, bool)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1273,7 +1362,7 @@ fn warm_upscaling(ctx: &Context) {
     let start = std::time::Instant::now();
     let feature = host.initialize_dlss(|list| {
         let _held = lock();
-        make_feature(ngx, ctx, list.as_raw(), ctx.max_render, ctx.max_upscale, true)
+        make_feature(ngx, ctx, list.as_raw(), ctx.max_render, ctx.max_upscale, true, false)
     });
     match feature {
         Ok(Some(feature)) => {
@@ -1486,6 +1575,7 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
+    rr: bool,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let init_start = std::time::Instant::now();
@@ -1524,6 +1614,14 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
+    if rr {
+        // As NVIDIA's `NGX_D3D12_CREATE_DLSSD_EXT`: the unified denoiser,
+        // roughness in the normals' .w (`crate::rrguide`), the title's depth
+        // buffer as it is. The RR model is NGX's default for the build.
+        map.set_i32(c"DLSS.Denoise.Mode", 1);
+        map.set_u32(c"DLSS.Roughness.Mode", 1);
+        map.set_u32(c"DLSS.Use.HW.Depth", 1);
+    }
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
@@ -1532,7 +1630,9 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        if !rr {
+            map.set_u32(hint, ngx.preset);
+        }
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1545,11 +1645,12 @@ fn make_feature(
     memory("right before the DLSS feature is made");
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let create_start = std::time::Instant::now();
-    let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    let id = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
+    let result = unsafe { (ngx.create)(list, id, params, &mut handle) };
     let created = create_start.elapsed();
     tracing::info!(
         frame = crate::frame::current(),
-        feature = "upscaling",
+        feature = if rr { "ray reconstruction" } else { "upscaling" },
         init_us = init_start.elapsed().as_micros() as u64,
         ngx_create_us = created.as_micros() as u64,
         success = succeeded(result) && !handle.is_null(),
@@ -1559,7 +1660,16 @@ fn make_feature(
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
-        once_failed("creating the feature", result);
+        if rr {
+            // Super Resolution from the next dispatch on.
+            crate::rrguide::disable();
+            tracing::warn!(
+                result = format_args!("{result:#x}"),
+                "DLSS Ray Reconstruction: NGX did not make the feature; DLSS Super Resolution from the next frame on"
+            );
+        } else {
+            once_failed("creating the feature", result);
+        }
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
@@ -1567,7 +1677,8 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = if rr { "RR default".to_owned() } else { preset_name(ngx.preset) },
+        ray_reconstruction = rr,
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1578,6 +1689,7 @@ fn make_feature(
         render,
         output,
         auto_exposure,
+        rr,
     })
 }
 
@@ -1741,6 +1853,37 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
+        // Ray Reconstruction's guides (LARP_RAY_RECONSTRUCTION only): this
+        // frame's, or the last ones made at this size when the G-buffer was
+        // not found this frame (one frame old, rather than switching
+        // features). The pass sets our heap, root signature and pipeline:
+        // the title's state is restored after, as for NGX's own.
+        let mut recorded = false;
+        let guides = if crate::rrguide::capturing() {
+            match crate::rrguide::prepare(list, render) {
+                Ok(guides) => {
+                    recorded = true;
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::info!(
+                            render = format_args!("{}x{}", render[0], render[1]),
+                            "DLSS Ray Reconstruction: the G-buffer was found and unpacked into its guides (said once)"
+                        );
+                    }
+                    Some(guides)
+                }
+                Err(why) => {
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Relaxed) < 3 {
+                        tracing::warn!(dispatch, "DLSS Ray Reconstruction: no guides this frame: {why} (said 3 times at most)");
+                    }
+                    crate::rrguide::existing(render)
+                }
+            }
+        } else {
+            None
+        };
+        let rr = guides.is_some();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
@@ -1755,8 +1898,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
+                    && f.rr == rr
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, rr);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
@@ -1767,7 +1911,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
                 };
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
@@ -1778,7 +1922,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
-            if made_here {
+            if made_here || recorded {
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
@@ -1818,6 +1962,33 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            // (Matrices read at the evaluation below: they live until then.)
+            let matrices = (feature.rr && guides.is_some())
+                .then(|| {
+                    crate::dlssfg::ray_reconstruction_matrices(
+                        [read(desc, 0x19C), read(desc, 0x1A0)],
+                        read(desc, 0x1A4),
+                        ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    )
+                })
+                .flatten();
+            if feature.rr
+                && let Some(guides) = &guides
+            {
+                map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
+                map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.diffuse.as_raw());
+                map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
+                let pointer = |m: Option<&[[f32; 4]; 4]>| m.map_or(std::ptr::null(), |m| m.as_ptr().cast());
+                map.set_pointer(c"WorldToViewMatrix", pointer(matrices.as_ref().map(|m| &m[0])));
+                map.set_pointer(c"ViewToClipMatrix", pointer(matrices.as_ref().map(|m| &m[1])));
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::info!(
+                        camera = matrices.is_some(),
+                        "DLSS Ray Reconstruction: evaluating with the G-buffer's guides (said once)"
+                    );
+                }
+            }
             // SAFETY: an open host list, a live feature and its map.
             let evaluate_start = first.map(|_| std::time::Instant::now());
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
@@ -1829,8 +2000,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // restoration until after NIS sharpening (if enabled) so fixed state is
         // emitted once and any title view heap bound by sharpen stays tracked.
         state.foreign_host_lost(list);
-        // The list's run needs the feature: released only after it.
+        // The list's run needs the feature (and the guides it read):
+        // released only after it.
         list.hold(Box::new(feature));
+        if let Some(guides) = guides {
+            list.hold(Box::new(guides));
+        }
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);

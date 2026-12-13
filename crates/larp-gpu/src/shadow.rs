@@ -113,6 +113,9 @@ pub(crate) struct Shadow {
     /// holder of the bytes; `data` is null and nothing is copied either way.
     owned: bool,
     owned_standalone: bool,
+    /// Placed in the layer's reusable heaps, zeroed on the card
+    /// ([`zero_on_card`]).
+    owned_reused: bool,
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
@@ -1744,6 +1747,74 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static OWNED_STANDALONE_BYTES: AtomicU64 = AtomicU64::new(0);
 static OWNED_SLAB_BYTES: AtomicU64 = AtomicU64::new(0);
+static OWNED_REUSED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Copies of memory the GPU owns placed in the layer's reusable heaps
+/// (`LARP_COPIES_REUSE`), and the bytes of each, whose zeroing is not yet
+/// taken by a submission. A piece of such a heap may have been another
+/// buffer's (unlike a range of `crate::ownedslab`, never placed twice), so
+/// its bytes are zeroed by the copy queue from [`zero_source`] ahead of the
+/// next submission's lists, as a committed buffer's were by the host.
+///
+/// Queued in [`Shadow::owned_copy`], before the copy is stored in the table:
+/// a thread finds it only after that, so the submission that runs the first
+/// list naming it takes its zeroing at the latest (`Host::small_and_heap_send`,
+/// `Host::small_send`, beside the buffer objects' first uploads, which are
+/// ordered the same way).
+static ZEROING: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new());
+static ZEROING_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a zeroing may wait ([`ZEROING`]; asked at every submission).
+pub(crate) fn zeroing_waiting() -> bool {
+    ZEROING_WAITING.load(Ordering::Acquire)
+}
+
+/// The zeroings waiting, taken for the submission about to start, with the
+/// buffer of zeros to copy from (`None` if it could not be made: then none
+/// was queued).
+pub(crate) fn take_zeroing() -> (Vec<(ID3D12Resource, u64)>, Option<ID3D12Resource>) {
+    let mut z = ZEROING.lock().unwrap_or_else(|e| e.into_inner());
+    ZEROING_WAITING.store(false, Ordering::Release);
+    let taken = std::mem::take(&mut *z);
+    drop(z);
+    let from = if taken.is_empty() { None } else { zero_source() };
+    (taken, from)
+}
+
+/// A buffer of zeros in the card's memory of `ownedslab::LARGEST` bytes,
+/// made once (a committed buffer starts zeroed) and never written: what the
+/// copy queue zeroes reused copies from.
+pub(crate) fn zero_source() -> Option<ID3D12Resource> {
+    static ZERO: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    ZERO.get_or_init(|| {
+        let buffer = host()?.owned_title_buffer(crate::ownedslab::LARGEST, None)?;
+        crate::host::name(&buffer, || "zeros for copies placed in reused memory".into());
+        Some(buffer)
+    })
+    .clone()
+}
+
+/// A copy of memory the GPU owns of `size` bytes (1 MiB or less) in the
+/// layer's reusable heaps, its zeroing queued; `None` to place it as before.
+fn zero_on_card(size: u64) -> Option<ID3D12Resource> {
+    if !crate::perf_flags::copies_reuse() || size > crate::ownedslab::LARGEST {
+        return None;
+    }
+    zero_source()?;
+    let host = host()?;
+    let buffer = crate::heaps::buffer(
+        &host.device,
+        crate::heaps::Kind::Card,
+        crate::hostmem::Pool::Copies,
+        size,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )?;
+    let mut z = ZEROING.lock().unwrap_or_else(|e| e.into_inner());
+    z.push((buffer.clone(), size));
+    ZEROING_WAITING.store(true, Ordering::Release);
+    Some(buffer)
+}
 static OWNED_FALLBACKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// For the reservations' lines: [`OWNED_LIVE`].
@@ -1824,6 +1895,8 @@ impl Drop for Shadow {
             OWNED_LIVE[1].fetch_sub(bytes, Ordering::Relaxed);
             if self.owned_standalone {
                 OWNED_STANDALONE_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            } else if self.owned_reused {
+                OWNED_REUSED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
             } else if self.slab.is_some() {
                 OWNED_SLAB_BYTES.fetch_sub(bytes, Ordering::Relaxed);
             }
@@ -2091,6 +2164,7 @@ pub(crate) fn memory_line() {
     tracing::info!(
         standalone_mib = OWNED_STANDALONE_BYTES.load(Ordering::Relaxed) >> 20,
         slab_payload_mib = OWNED_SLAB_BYTES.load(Ordering::Relaxed) >> 20,
+        reused_heaps_mib = OWNED_REUSED_BYTES.load(Ordering::Relaxed) >> 20,
         total_too_large = OWNED_FALLBACKS[0].load(Ordering::Relaxed),
         total_no_slab = OWNED_FALLBACKS[1].load(Ordering::Relaxed),
         total_placement_failed = OWNED_FALLBACKS[2].load(Ordering::Relaxed),
@@ -2474,6 +2548,7 @@ impl Shadow {
             mapped: false,
             owned: false,
             owned_standalone: false,
+            owned_reused: false,
             taken: false,
             pieces: false,
             fed: false,
@@ -2531,8 +2606,15 @@ impl Shadow {
             }
             buffer
         });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        // Else in the layer's reusable heaps, zeroed on the card
+        // (`LARP_COPIES_REUSE`), or placed with other copies
+        // (`crate::ownedslab`), zeroed as a committed buffer is.
+        let mut reused = false;
+        let pooled = pooled.or_else(|| {
+            let buffer = zero_on_card(size)?;
+            reused = true;
+            Some(buffer)
+        });
         let mut slab = None;
         let mut slab_allocated = false;
         let pooled = pooled.or_else(|| {
@@ -2568,8 +2650,11 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.owned_standalone = standalone;
+        shadow.owned_reused = reused;
         if standalone {
             OWNED_STANDALONE_BYTES.fetch_add(size, Ordering::Relaxed);
+        } else if reused {
+            OWNED_REUSED_BYTES.fetch_add(size, Ordering::Relaxed);
         } else if slab.is_some() {
             OWNED_SLAB_BYTES.fetch_add(size, Ordering::Relaxed);
         }

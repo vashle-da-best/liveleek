@@ -1,5 +1,5 @@
 // The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
-// released but for one change, marked `larp:`, in `BlockMetadata_TLSF::CreateAllocationRequest`;
+// released with local allocator changes marked `larp:`;
 // LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
 //
 // A texture is placed in a piece of a heap of one of the allocator's pools (`Heaps`): by what the heap
@@ -621,6 +621,17 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+    }
+}
+
+// Reclaim empty spares from the custom texture pools. Counts only whole heaps released.
+extern "C" void larp_d3d12ma_trim_empty(Heaps* heaps, UINT64* count, UINT64* bytes) noexcept {
+    *count = 0;
+    *bytes = 0;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        const UINT64 freed = pool->TrimEmptyBlock();
+        *count += freed != 0;
+        *bytes += freed;
     }
 }
 
