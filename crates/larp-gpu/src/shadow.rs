@@ -154,6 +154,12 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    owned_in_slab: bool,
+    /// The bytes of `buffer` a copy in the card's memory was made with and is counted by:
+    /// the title buffer's length on 64 KiB, as every such copy had before 1.3.27; a buffer
+    /// object's copy placed tight (`crate::heaps::Kind::CardCopiesTight`) its tight width
+    /// ([`tight_width`]). What [`Shadow::room`] leaves a view past the title's last byte.
+    width: u64,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1883,7 +1889,7 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.width, Ordering::Relaxed);
             if let Some(mirror) = self.bufobj_mirror.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
                 release_bufobj_mirror_bytes(mirror.len() as u64);
             }
@@ -1897,7 +1903,7 @@ impl Drop for Shadow {
                 OWNED_STANDALONE_BYTES.fetch_sub(bytes, Ordering::Relaxed);
             } else if self.owned_reused {
                 OWNED_REUSED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-            } else if self.slab.is_some() {
+            } else if self.owned_in_slab {
                 OWNED_SLAB_BYTES.fetch_sub(bytes, Ordering::Relaxed);
             }
             if window {
@@ -2041,10 +2047,115 @@ fn relief_takes_the_shortest_idle_wait_and_does_not_ask_for_free_memory() {
     assert_eq!(idle_wait_ms(false, || 2_000), 2_000);
 }
 
+/// 1.3.28 `LARP_IDLE_COPY_RECLAIM`: buffer objects' copies let go, under memory pressure,
+/// `[copies, bytes]` since the start; then copies made again, `[within REMADE_SOON_MS, later]`.
+static IDLE_RECLAIM: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// How long a copy is unasked for before [`let_go_idle_copies`] may let it go.
+const COPY_IDLE_MS: u64 = 10_000;
+/// The most bytes of copies one sweep lets go (each comes back as an upload at its next use).
+const COPY_RECLAIM_MOST: u64 = 64 << 20;
+/// A copy made again this soon after it was let go was let go too early (counted).
+const REMADE_SOON_MS: u64 = 30_000;
+
+/// Whether `copy`, a title buffer's in the table, may be let go now ([`let_go_idle_copies`]):
+/// a buffer object's copy (title memory holds its bytes: a write by the GPU makes the object
+/// leave the class, `crate::bufobj`) with the object in its class; held by the table alone (no
+/// list, upload, numbering or kept answer holds the `Arc`), its host buffer by nothing else (no
+/// descriptor slot shows it); unasked for [`COPY_IDLE_MS`] and as many frames.
+fn idle_reclaimable(copy: &Arc<Shadow>, in_class: bool) -> bool {
+    in_class
+        && copy.uploaded.is_some()
+        && Arc::strong_count(copy) == 1
+        && crate::host::long_ago(copy.used.load(Ordering::Relaxed), COPY_IDLE_MS, 4)
+        && crate::host::references(&copy.buffer) == 1
+}
+
+/// `LARP_IDLE_COPY_RECLAIM` (1.3.28, default on): while the card's use is at its target, or
+/// the host refused memory lately (`crate::host::relieving`), buffer objects' copies that
+/// [`idle_reclaimable`] says may go are let go, least recently asked for first, up to
+/// [`COPY_RECLAIM_MOST`] a sweep. Their table entries stay: the next ask makes the copy
+/// again and uploads the object's bytes from title memory ahead of the next submission, as
+/// at its first use. A copy is released once the submissions started before have finished
+/// (`crate::host::retire_release`).
+///
+/// Why: Microsoft's residency guidance says not to rely on the kernel's over-budget paging,
+/// and that destroying objects frees residency more reliably than `Evict`; its residency
+/// library picks what to evict by least recent use, after a grace period. The layer knows a
+/// copy's last ask, not its last GPU read: held by no list is what stands for the latter.
+fn let_go_idle_copies() {
+    if !crate::perf_flags::idle_copy_reclaim() {
+        return;
+    }
+    let tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    if !tight && !crate::host::relieving() {
+        return;
+    }
+    // Looked for under the read lock, least recently asked for first.
+    let mut found: Vec<(u64, (u64, usize), usize, u64)> = {
+        let map = buffers();
+        map.iter()
+            .filter_map(|(key, e)| {
+                let copy = e.shadow.as_ref()?;
+                let in_class = e.object.as_ref().is_some_and(|o| o.in_class());
+                idle_reclaimable(copy, in_class)
+                    .then(|| (copy.used.load(Ordering::Relaxed) & 0xffff_ffff, *key, Arc::as_ptr(copy) as usize, copy.width))
+            })
+            .collect()
+    };
+    if found.is_empty() {
+        return;
+    }
+    found.sort_unstable_by_key(|f| f.0);
+    let mut bytes = 0u64;
+    found.retain(|f| {
+        let take = bytes < COPY_RECLAIM_MOST;
+        bytes += f.3;
+        take
+    });
+    // Asked again under the write lock (a copy is handed out under the read lock, so none is
+    // handed out in between): the same copy, still free to go. Keys and ends unchanged.
+    let now = crate::host::now_ms();
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers_mut_entries();
+        found
+            .into_iter()
+            .filter_map(|(_, key, at, _)| {
+                let e = map.get_mut(&key)?;
+                let in_class = e.object.as_ref().is_some_and(|o| o.in_class());
+                if !e.shadow.as_ref().is_some_and(|c| Arc::as_ptr(c) as usize == at && idle_reclaimable(c, in_class)) {
+                    return None;
+                }
+                let copy = e.shadow.take()?;
+                e.dropped_ms = now;
+                crate::descriptor::stage::changed(key.0, e.end);
+                Some(copy)
+            })
+            .collect()
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let (went, bytes) = (gone.len() as u64, gone.iter().map(|c| c.width).sum::<u64>());
+    IDLE_RECLAIM[0].fetch_add(went, Ordering::Relaxed);
+    IDLE_RECLAIM[1].fetch_add(bytes, Ordering::Relaxed);
+    crate::host::trail(|| format!("sweep: {went} idle buffer objects' copies let go under memory pressure ({} KiB)", bytes >> 10));
+    batch_shadow_chunks(gone, |c| c.width, |batch_bytes, batch| {
+        crate::host::retire_release(batch_bytes, batch);
+    });
+}
+
+#[test]
+fn idle_copy_reclaim_bounds() {
+    // Longer than the window sweep's shortest wait (2 s): a copy comes back as an upload.
+    assert!(COPY_IDLE_MS > 2_000 && REMADE_SOON_MS > COPY_IDLE_MS);
+    assert!(COPY_RECLAIM_MOST <= 64 << 20);
+}
+
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let_go_idle_copies();
     if LOOSE_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -2127,6 +2238,114 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
     out
 }
 
+/// 1.3.27: every buffer object's copy made ([`Shadow::uploaded_copy`]), weakly, with its
+/// width and when it was made: what the census ([`copies_census`]) counts the copies alive
+/// outside the table by. Weak: it holds the `Arc`'s allocation, never the copy (its buffer
+/// goes at the last strong reference, as before); the census prunes the dead.
+static UPLOADED_MADE: Mutex<Vec<(std::sync::Weak<Shadow>, u64, u64)>> = Mutex::new(Vec::new());
+
+fn note_uploaded(copy: &Arc<Shadow>) {
+    let mut made = UPLOADED_MADE.lock().unwrap_or_else(|e| e.into_inner());
+    made.push((Arc::downgrade(copy), copy.width, crate::host::now_ms()));
+}
+
+/// 1.3.27, once a minute at info: buffer objects' copies alive, those the table names and
+/// those alive outside it (held by lists, views and the retire queue while a submission may
+/// read them; one held past that is a leak), by age and by how many hold it; the objects
+/// registered; tight placement's figures. In the 1.3.23 hour the title memory copies grew
+/// 1.2 to 2.2 GB with 21,335 copies alive at the end, and no line said who held them.
+///
+/// No copy is upgraded: holders' counts (`Arc::strong_count`) are never raised, and no copy
+/// is dropped here. Identity is the allocation's address, which the `Weak` keeps.
+fn copies_census() {
+    let now = crate::host::now_ms();
+    // (allocation, width, age ms, holders) of the live; the dead let go of.
+    let live: Vec<(usize, u64, u64, usize)> = {
+        let mut made = UPLOADED_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        made.retain(|(w, ..)| w.strong_count() > 0);
+        made.iter().map(|(w, width, born)| (w.as_ptr() as usize, *width, now.saturating_sub(*born), w.strong_count())).collect()
+    };
+    let named: std::collections::HashSet<usize> = buffers()
+        .map
+        .values()
+        .filter_map(|e| e.shadow.as_ref().filter(|s| s.uploaded.is_some()).map(|s| Arc::as_ptr(s) as usize))
+        .collect();
+    // [in the table, its bytes; outside, bytes; outside made over a minute ago, bytes;
+    // outside held by one, two, more]; the oldest outside.
+    let mut c = [0u64; 9];
+    let mut oldest = 0u64;
+    for &(at, width, age, holders) in &live {
+        if named.contains(&at) {
+            c[0] += 1;
+            c[1] += width;
+            continue;
+        }
+        c[2] += 1;
+        c[3] += width;
+        if age >= 60_000 {
+            c[4] += 1;
+            c[5] += width;
+        }
+        c[6 + holders.clamp(1, 3) - 1] += 1;
+        oldest = oldest.max(age);
+    }
+    // Copies [`let_go_idle_copies`] could let go now (it does only under pressure).
+    let reclaimable: [u64; 2] = buffers().values().fold([0, 0], |[n, b], e| match &e.shadow {
+        Some(c) if idle_reclaimable(c, e.object.as_ref().is_some_and(|o| o.in_class())) => [n + 1, b + c.width],
+        _ => [n, b],
+    });
+    let reclaimed: [u64; 4] = std::array::from_fn(|i| IDLE_RECLAIM[i].load(Ordering::Relaxed));
+    let [alive, alive_bytes, left, left_bytes, _] = crate::bufobj::census();
+    let [counted, counted_bytes] = uploaded_copies();
+    let [tight, tight_bytes, as_before, refused] = crate::heaps::tight_counts();
+    // The pool the copies' pieces and committed buffers are counted in, as the account says it
+    // (a piece leaves it at its buffer's last release, not at its copy's): grown past the
+    // copies alive, it is pieces held after their copies went (a view slot or a list holding
+    // the buffer).
+    let pool = crate::hostmem::now().pools[crate::hostmem::Pool::Copies as usize][crate::hostmem::Place::Card as usize];
+    tracing::info!(
+        "copies census: the title memory copies' pool on the card {} MB; copies of memory the GPU owns alive {} ({} MB \
+         on 64 KiB); buffer objects' copies alive {} ({} MB placed or committed); named by the table {} ({} MB); \
+         alive outside it {} ({} MB), {} of them ({} MB) made over a minute ago, the oldest {} s, held by one {} two {} \
+         more {}; buffer objects registered in the class {} ({} MB of title memory), that left it {} ({} MB); tight \
+         placement {} ({} placed, {} MB where 64 KiB pieces take {} MB, {} committed instead); views copied for want \
+         of room since the start {}; idle copies that could go now {} ({} MB), let go under pressure since the start {} \
+         ({} MB) (LARP_IDLE_COPY_RECLAIM {}), made again within 30 s {} and later {}",
+        pool >> 20,
+        OWNED_LIVE[0].load(Ordering::Relaxed),
+        OWNED_LIVE[1].load(Ordering::Relaxed) >> 20,
+        counted,
+        counted_bytes >> 20,
+        c[0],
+        c[1] >> 20,
+        c[2],
+        c[3] >> 20,
+        c[4],
+        c[5] >> 20,
+        oldest / 1000,
+        c[6],
+        c[7],
+        c[8],
+        alive,
+        alive_bytes >> 20,
+        left,
+        left_bytes >> 20,
+        if crate::heaps::tight_copies_on() { "on" } else { "off" },
+        tight,
+        tight_bytes >> 20,
+        as_before >> 20,
+        refused,
+        crate::host::ROOM_SHORT.load(Ordering::Relaxed),
+        reclaimable[0],
+        reclaimable[1] >> 20,
+        reclaimed[0],
+        reclaimed[1] >> 20,
+        if crate::perf_flags::idle_copy_reclaim() { "on" } else { "off" },
+        reclaimed[2],
+        reclaimed[3],
+    );
+}
+
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
@@ -2193,6 +2412,7 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    copies_census();
 }
 
 /// Evicts cached `Shadow` buffers whose title memory range falls inside a
@@ -2342,10 +2562,11 @@ impl Shadow {
 
     /// Bytes from a title address to the end of the host buffer: a copy in
     /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// [`Shadow::uploaded_copy`]), or tight with 256 bytes past its length on
+    /// 256 ([`tight_width`]), so a view the host wants on 256 bytes has room
+    /// past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.owned { self.width } else { self.len };
         (self.start + width).saturating_sub(address)
     }
 
@@ -2373,7 +2594,8 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        // (1.3.28: a buffer object's copy too, for [`let_go_idle_copies`].)
+        if self.window || self.uploaded.is_some() {
             crate::host::note_used(&self.used);
         }
     }
@@ -2559,6 +2781,8 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            owned_in_slab: false,
+            width: len.next_multiple_of(1 << 16),
         }
     }
 
@@ -2617,19 +2841,27 @@ impl Shadow {
         });
         let mut slab = None;
         let mut slab_allocated = false;
+        let mut in_slab = false;
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned)?;
             slab_allocated = true;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
-            slab = Some(placed);
+            if crate::ownedslab::native_lifetime_enabled() {
+                if !crate::ownedslab::hold_on_buffer(&buffer, placed) {
+                    return None;
+                }
+            } else {
+                slab = Some(placed);
+            }
+            in_slab = true;
             Some(buffer)
         });
         let standalone = pooled.is_none();
         let buffer = match pooled {
             Some(buffer) => {
-                if slab.is_some() {
+                if in_slab {
                     crate::ahead::count(crate::ahead::counter::OWNED_PLACED);
                 }
                 buffer
@@ -2655,10 +2887,11 @@ impl Shadow {
             OWNED_STANDALONE_BYTES.fetch_add(size, Ordering::Relaxed);
         } else if reused {
             OWNED_REUSED_BYTES.fetch_add(size, Ordering::Relaxed);
-        } else if slab.is_some() {
+        } else if in_slab {
             OWNED_SLAB_BYTES.fetch_add(size, Ordering::Relaxed);
         }
         shadow.slab = slab;
+        shadow.owned_in_slab = in_slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2835,17 +3068,27 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         use crate::ahead::counter::{BO_COMMITTED, BO_FALLBACK, BO_LARGE, BO_PLACED};
         let (start, len) = (object.start as u64, object.len as u64);
-        let size = len.next_multiple_of(1 << 16);
         let host = host()?;
+        // 1.3.27: tight where the host has it (`crate::heaps::tight_copies`); a committed
+        // buffer, the fallback, stays on 64 KiB as before.
+        let committed_size = len.next_multiple_of(1 << 16);
+        let tight = crate::heaps::tight_copies(&host.device);
+        let (kind, size) = if tight {
+            (crate::heaps::Kind::CardCopiesTight, tight_width(len))
+        } else {
+            (crate::heaps::Kind::CardCopies, committed_size)
+        };
         let mut was_placed = false;
         let buffer = uploaded_buffer(
             &host.device,
+            kind,
             size,
             || {
                 was_placed = true;
             },
-            || host.uav_buffer(crate::hostmem::Pool::Copies, size),
+            || host.uav_buffer(crate::hostmem::Pool::Copies, committed_size),
         )?;
+        let size = if was_placed { size } else { committed_size };
         if was_placed {
             crate::ahead::count(BO_PLACED);
         } else {
@@ -2856,7 +3099,6 @@ impl Shadow {
                 crate::ahead::count(BO_FALLBACK);
             }
         }
-        let slab = None;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2864,7 +3106,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
-        shadow.slab = slab;
+        shadow.width = size;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -4068,6 +4310,10 @@ struct Entry<S = Arc<Shadow>> {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    /// 1.3.28: when [`let_go_idle_copies`] let its copy go (milliseconds, `crate::host::now_ms`);
+    /// 0 if it did not. Read and cleared when the copy is made again: a copy made again soon
+    /// after is counted (`LARP_IDLE_COPY_RECLAIM`'s thrash figure).
+    dropped_ms: u64,
 }
 
 /// Title buffers by (start address, resource), with their copy once made,
@@ -4456,7 +4702,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         insert_entry(
             &mut map,
             (start, resource),
-            Entry { end, shadow: None, taken, upload, object },
+            Entry { end, shadow: None, taken, upload, object, dropped_ms: 0 },
             &mut told,
             &mut stale,
         );
@@ -5009,18 +5255,41 @@ fn no_upload(shadow: &Shadow) {
 static UPLOADED_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static UPLOADED_UNFILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The width of a buffer object's copy placed tight: its length on 256 bytes and 256 bytes
+/// more, so that a constant view on 256 bytes of the title's last bytes has the room it asks
+/// ([`Shadow::room`], `draw`'s table constants), as on 64 KiB it had.
+fn tight_width(len: u64) -> u64 {
+    len.max(1).next_multiple_of(crate::heaps::TIGHT_STEP) + crate::heaps::TIGHT_STEP
+}
+
+#[test]
+fn a_tight_copy_has_room_for_a_view_of_its_last_bytes() {
+    for len in [1u64, 200, 255, 256, 257, 1_000, 18_000, 65_535, 65_536, 1 << 20] {
+        let w = tight_width(len);
+        assert!(w.is_multiple_of(256) && w > len && w <= (len + 512).next_multiple_of(256));
+        // Every view at a 256-byte offset inside the copy that does not pass its length has
+        // its size on 256 inside the width.
+        let mut at = 0;
+        while at < len {
+            assert!((len - at).next_multiple_of(256) <= w - at, "len {len} at {at}");
+            at += 256;
+        }
+    }
+}
+
 /// The buffer of an uploaded copy of `size` bytes ([`Shadow::uploaded_copy`]):
 /// a piece of one of the layer's reusable card heaps (`heaps::Kind::CardCopies`),
 /// falling back to `committed` only when too large or refused.
 fn uploaded_buffer(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    kind: crate::heaps::Kind,
     size: u64,
     on_placed: impl FnOnce(),
     committed: impl FnOnce() -> Option<ID3D12Resource>,
 ) -> Option<ID3D12Resource> {
     let placed = crate::heaps::buffer(
         device,
-        crate::heaps::Kind::CardCopies,
+        kind,
         crate::hostmem::Pool::Copies,
         size,
         windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
@@ -5656,8 +5925,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     });
                 }
                 match &entry.object {
-                    // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    // A buffer object in its class: its copy as made, its use noted
+                    // ([`let_go_idle_copies`] goes by the last).
+                    Some(object) if object.in_class() => {
+                        crate::host::note_used(&shadow.used);
+                        return Some(shadow.clone());
+                    }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
@@ -5695,7 +5968,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let bytes = seen.end - key.0;
         // Made with no lock held.
         let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+            Plan::Uploaded(object) => {
+                let copy = Arc::new(Shadow::uploaded_copy(object)?);
+                note_uploaded(&copy);
+                copy
+            }
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
@@ -5771,6 +6048,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
+            if entry.dropped_ms != 0 && copy.uploaded.is_some() {
+                let since = crate::host::now_ms().saturating_sub(entry.dropped_ms);
+                IDLE_RECLAIM[2 + usize::from(since >= REMADE_SOON_MS)].fetch_add(1, Ordering::Relaxed);
+                entry.dropped_ms = 0;
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
@@ -5845,12 +6127,18 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
     let mut slab = None;
-    let placed = crate::ownedslab::place_shared(size).and_then(|(heap, offset, placed)| {
+    let placed = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Mirrored).and_then(|(heap, offset, placed)| {
         let (buffer, data) = host
             .shared_buffer_from(&heap, offset, size)
             .filter(|(buffer, _)| crate::poolheap::hold(buffer, &heap, 0))?;
         crate::host::note_buffer("shared", &buffer, size);
-        slab = Some(placed);
+        if crate::ownedslab::native_lifetime_enabled() {
+            if !crate::ownedslab::hold_on_buffer(&buffer, placed) {
+                return None;
+            }
+        } else {
+            slab = Some(placed);
+        }
         Some((buffer, data))
     });
     let (buffer, data) = match placed {
@@ -6813,6 +7101,7 @@ mod buffer_index_tests {
             taken: false,
             upload: false,
             object: None,
+            dropped_ms: 0,
         }
     }
 
@@ -7189,7 +7478,7 @@ mod retire_tests {
     }
 
     fn test_entry(end: u64, shadow: Option<TrackDrop>) -> Entry<TrackDrop> {
-        Entry { end, shadow, taken: false, upload: false, object: None }
+        Entry { end, shadow, taken: false, upload: false, object: None, dropped_ms: 0 }
     }
 
     #[test]
@@ -7301,7 +7590,7 @@ mod carded_tests {
                 .map(|i| {
                     (
                         (0x1000 * (i + 1), 1),
-                        Entry { end: 0x1000 * (i + 1) + 0x1000, shadow: None, taken: false, upload: false, object: None },
+                        Entry { end: 0x1000 * (i + 1) + 0x1000, shadow: None, taken: false, upload: false, object: None, dropped_ms: 0 },
                     )
                 })
                 .collect(),

@@ -723,7 +723,6 @@ static OBJECTS: ObjectIndex = ObjectIndex::new();
 /// Whether any object was registered (asked first by the hot paths).
 static ANY: AtomicBool = AtomicBool::new(false);
 
-#[cfg(feature = "diagnostics")]
 fn objects() -> std::sync::RwLockReadGuard<'static, ObjectsTable> {
     OBJECTS.read()
 }
@@ -1349,6 +1348,25 @@ pub(crate) mod check {
 
 // ----- The report -----
 
+/// The objects registered now: `[in the class, their bytes, that left the class, their bytes,
+/// used of those in the class]`. The diagnostics report's and, once a minute at info, the
+/// copies' census's (`crate::shadow::memory_line`, 1.3.27).
+pub(crate) fn census() -> [u64; 5] {
+    let table = objects();
+    let mut v = [0u64; 5];
+    for o in table.map.values() {
+        if o.in_class() {
+            v[0] += 1;
+            v[1] += o.len as u64;
+            v[4] += u64::from(o.used.load(Relaxed));
+        } else {
+            v[2] += 1;
+            v[3] += o.len as u64;
+        }
+    }
+    v
+}
+
 /// The frame lines (diagnostics; `crate::wcheap::report`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
@@ -1363,21 +1381,7 @@ pub(crate) fn report(frames: f64) {
     };
     let per = |i: usize| d[i] as f64 / frames;
     let mb = |i: usize| d[i] as f64 / 1e6 / frames;
-    let (alive, alive_bytes, left, left_bytes, used) = {
-        let table = objects();
-        let mut v = (0u64, 0u64, 0u64, 0u64, 0u64);
-        for o in table.map.values() {
-            if o.in_class() {
-                v.0 += 1;
-                v.1 += o.len as u64;
-                v.4 += u64::from(o.used.load(Relaxed));
-            } else {
-                v.2 += 1;
-                v.3 += o.len as u64;
-            }
-        }
-        v
-    };
+    let [alive, alive_bytes, left, left_bytes, used] = census();
     let [copies, copy_bytes] = crate::shadow::uploaded_copies();
     tracing::debug!(
         "  buffer objects: now {alive} in the class ({:.1} MB), {used} of them used, {copies} \

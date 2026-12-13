@@ -2005,6 +2005,7 @@ fn table_constants(
             "not on 256 bytes of the host buffer"
         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
             crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
+            crate::host::ROOM_SHORT.fetch_add(1, Ordering::Relaxed);
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
             crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
@@ -4306,6 +4307,12 @@ impl State {
                         n += 1;
                     }
                 }
+            }
+            // Covers title-heap binds even when the shader has no staged
+            // lists. The token follows the recorded state through submission
+            // and is ended on completion, reset or discard.
+            if bound_view != 0 {
+                self.live.begin();
             }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };

@@ -2040,7 +2040,65 @@ fn sweep() {
     crate::rt::trim_build_scratch(now);
     crate::allocators::trim_idle(now);
     reclaim_early_card_spare(now);
+    request_background_card_reclaim();
     reclaim_over_budget(now, false);
+}
+
+/// Signal one off-thread reclaim pass. A full channel coalesces requests
+/// while the driver is freeing memory. The render thread never waits for it.
+fn request_background_card_reclaim() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    static WORKER: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+    if let Some(sender) = WORKER.get_or_init(|| {
+        if !crate::cardmem::recovery_switch("LARP_BACKGROUND_VRAM_RECLAIM") {
+            return None;
+        }
+        let (tx, rx) = sync_channel(1);
+        match std::thread::Builder::new().name("larp-vram-reclaim".into()).spawn(move || {
+            let mut pressured = false;
+            while rx.recv().is_ok() {
+                let Some(f) = crate::cardmem::figures() else {
+                    pressured = false;
+                    continue;
+                };
+                pressured = background_reclaim_due(pressured, f.used, f.budget, f.target(), f.reserve());
+                if !pressured {
+                    continue;
+                }
+                let now = now_ms();
+                // Cached scratch follows its recording list until retirement.
+                // Trim only idle scratch and a bounded number of empty blocks.
+                crate::rt::trim_build_scratch(now);
+                let buffer_bytes = crate::heaps::trim_idle_card_spare(now);
+                let (texture_heaps, texture_bytes) = crate::texheap::trim_empty();
+                if buffer_bytes > 0 || texture_bytes > 0 {
+                    tracing::info!(buffer_bytes, texture_heaps, texture_bytes, used_bytes = f.used,
+                        budget_bytes = f.budget, "card memory: background reclaim");
+                }
+            }
+        }) {
+            Ok(_) => Some(tx),
+            Err(error) => {
+                tracing::warn!(%error, "card memory: background worker unavailable");
+                None
+            }
+        }
+    }) {
+        let _ = sender.try_send(());
+    }
+}
+
+fn background_reclaim_due(active: bool, used: u64, budget: u64, target: u64, reserve: u64) -> bool {
+    budget > 0 && target > 0 && if active { used > target.saturating_sub(reserve) } else { used >= target }
+}
+
+#[test]
+fn background_reclaim_checks_budget_and_has_hysteresis() {
+    assert!(!background_reclaim_due(false, 949, 1_000, 950, 25));
+    assert!(background_reclaim_due(false, 950, 1_000, 950, 25));
+    assert!(background_reclaim_due(true, 930, 1_000, 950, 25));
+    assert!(!background_reclaim_due(true, 925, 1_000, 950, 25));
+    assert!(!background_reclaim_due(true, 1_000, 0, 0, 25));
 }
 
 /// A separate opt-in experiment inspired by Vodka's cold DEFAULT heap trim.
@@ -2135,17 +2193,29 @@ fn reclaim_over_budget(now: u64, force: bool) {
 
 /// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
 /// (`descriptor::forget`), only while holding `Host::submitted` (excluding any
-/// concurrent submission or flight publication) and when no GPU flights are in
-/// flight (`!flying`), so no submitted command list can observe a nulled slot
-/// or released resource (#2640, 6dbc5a32).
-fn sweep_ended_views_locked(_submitted: &[u64; 2], flying: bool, now: u64) {
+/// concurrent submission or flight publication). Queue fences and the
+/// recording guard together protect the descriptor until its last use.
+fn sweep_ended_views_locked(host: &Host, submitted: [u64; 2], now: u64) {
     static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let ended_now = crate::descriptor::ended_count();
     let last_ended = LAST_ENDED.load(Ordering::Relaxed);
     let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
     let has_deferred = crate::descriptor::has_deferred_ended();
-    if should_sweep_ended_views(flying, ended_now, last_ended, has_deferred, now, last_ms) {
+    if should_sweep_ended_views(false, ended_now, last_ended, has_deferred, now, last_ms) {
+        if flying() {
+            return;
+        }
+        let Some(_recording) = crate::descriptor::stage::idle_lists() else {
+            // Keep the cursor unchanged so the same candidates can be retried.
+            return;
+        };
+        // SAFETY: polling the host queue fences does not wait. The caller
+        // still owns the submission lock, so no new work can be published.
+        let completed = host.fences.each_ref().map(|fence| unsafe { fence.GetCompletedValue() });
+        if !view_fences_complete(submitted, completed) {
+            return;
+        }
         LAST_ENDED.store(ended_now, Ordering::Relaxed);
         LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
         let ended_n = crate::descriptor::unmake_ended_views(last_ended, ended_now);
@@ -2170,6 +2240,25 @@ fn should_sweep_ended_views(
         return true;
     }
     ended_now > last_ended && (ended_now >= last_ended + 32 || now_ms >= last_ms + 5000)
+}
+
+/// After a synchronous completion or after the lander recycles a batch.
+pub(crate) fn try_reclaim_ended_views() {
+    let Some(host) = host_if_initialized() else { return };
+    let Ok(submitted) = host.submitted.try_lock() else { return };
+    sweep_ended_views_locked(host, *submitted, now_ms());
+}
+
+fn view_fences_complete(submitted: [u64; 2], completed: [u64; 2]) -> bool {
+    submitted.into_iter().zip(completed).all(|(target, done)| done != u64::MAX && done >= target)
+}
+
+#[test]
+fn ended_view_sweep_requires_both_fences_and_a_live_device() {
+    assert!(view_fences_complete([5, 8], [5, 10]));
+    assert!(!view_fences_complete([5, 8], [4, 10]));
+    assert!(!view_fences_complete([5, 8], [5, 7]));
+    assert!(!view_fences_complete([5, 8], [u64::MAX, 8]));
 }
 
 #[cfg(test)]
@@ -8040,6 +8129,10 @@ pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::
 /// memory.
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+/// 1.3.27: of [`CARD_CONSTANTS`]' copies for the view's room, both kinds, since the start
+/// (never reset; info, `crate::shadow::memory_line`): what says whether a copy's width
+/// (`crate::shadow`'s tight width) ever left a view short.
+pub(crate) static ROOM_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a title buffer copy (`Step::Copy`) whose source bytes a
 /// flight's shaders write is done on the card in queue order instead of
@@ -9067,6 +9160,7 @@ fn lander() {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        try_reclaim_ended_views();
     }
 }
 
@@ -14316,10 +14410,6 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        // Sweep ended descriptor views under `self.submitted` (held by the caller
-        // since #3326) so no concurrent submission can slip in or publish a
-        // flight during invalidation.
-        sweep_ended_views_locked(submitted, flying(), now_ms());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -14349,6 +14439,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        sweep_ended_views_locked(self, *submitted, now_ms());
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the

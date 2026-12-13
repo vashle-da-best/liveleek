@@ -616,11 +616,31 @@ fn build_scratch(list: &HostList, size: u64) -> Option<ID3D12Resource> {
     let cached = BUILD_SCRATCH.lock().unwrap_or_else(|e| e.into_inner()).take_bucket(size, size);
     let (resource, capacity) = match cached {
         Some(hit) => hit,
-        None => (buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?, size),
+        None => (allocate_build_scratch(size)?, size),
     };
     // The hold follows the list until it can no longer execute.
     list.hold(Box::new(BuildScratch { resource: Some(resource.clone()), capacity }));
     Some(resource)
+}
+
+fn allocate_build_scratch(size: u64) -> Option<ID3D12Resource> {
+    use crate::heaps::Kind;
+    const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const FLAGS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    static ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ISOLATE.get_or_init(|| crate::cardmem::recovery_switch("LARP_RT_SCRATCH_HEAPS")) {
+        let device = &host()?.device;
+        let pool = crate::hostmem::Pool::RayTracing;
+        // At the budget target, reuse a scratch range if available. Only grow
+        // the separate heap pool when DXGI and the existing admission check
+        // both have room for a whole heap.
+        let scratch = crate::heaps::buffer(device, Kind::CardScratch, pool, size, STATE, FLAGS);
+        if let Some(scratch) = scratch {
+            crate::host::note_buffer("ray tracing scratch", &scratch, size);
+            return Some(scratch);
+        }
+    }
+    buffer(size, STATE, "ray tracing scratch")
 }
 
 pub(crate) fn trim_build_scratch(now: u64) {

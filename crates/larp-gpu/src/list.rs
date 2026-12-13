@@ -223,6 +223,7 @@ pub(crate) fn tables_done(lists: &[This]) {
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
         }
     }
+    crate::host::try_reclaim_ended_views();
 }
 
 /// The host lists a title list was recorded into, as the addresses the

@@ -1158,6 +1158,57 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// A private validation build defaults the VRAM experiments on. Normal
+/// builds keep experimental behavior opt-in. Explicit environment values win.
+pub(crate) fn recovery_switch(name: &str) -> bool {
+    if std::env::var_os(name).is_some() {
+        return larp_core::switch::on(name);
+    }
+    option_env!("LIVELEEK_VRAM_PREVIEW") == Some("1")
+        && crate::host::host_cell().get().and_then(Option::as_ref)
+            .is_some_and(|host| host.is_discrete_nvidia() && !crate::host::on_wine())
+}
+
+pub(crate) fn reserve_rt_scratch(bytes: u64) -> Reserve {
+    reserve_under(bytes, |f| f.target())
+}
+
+/// The alias-only policy must not change the buffer and window limits that
+/// use share_pool(). LARP_ALIAS_SHARE remains the explicit override for both.
+pub(crate) fn share_pool_backing() -> bool {
+    static EXPAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*EXPAND.get_or_init(|| {
+        std::env::var_os("LARP_ALIAS_SHARE").is_none()
+            && recovery_switch("LARP_ALIAS_SHARE_12GB")
+    }) {
+        return share_pool();
+    }
+    static SHARING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(f) = figures().filter(|f| f.budget > 0) else { return share_pool() };
+    *SHARING.get_or_init(|| {
+        let physical = crate::host::host_cell().get().and_then(Option::as_ref)
+            .filter(|host| host.is_discrete_nvidia() && !crate::host::on_wine())
+            .map_or(0, |host| host.adapter_memory());
+        let enabled = alias_backing_policy(f.budget, physical);
+        tracing::info!(enabled, budget_mib = f.budget >> 20, "alias pool: 12 GB backing policy");
+        enabled
+    })
+}
+
+fn alias_backing_policy(budget: u64, native_nvidia_bytes: u64) -> bool {
+    budget < SHARE_UNDER
+        || ((11 << 30)..(13 << 30)).contains(&native_nvidia_bytes) && budget < (12 << 30)
+}
+
+#[test]
+fn alias_expansion_is_limited_to_twelve_gib_native_nvidia_adapters() {
+    let budget = 10_579 << 20;
+    assert!(alias_backing_policy(budget, 12 << 30));
+    assert!(!alias_backing_policy(budget, 16 << 30));
+    assert!(!alias_backing_policy(budget, 0));
+    assert!(alias_backing_policy(7 << 30, 8 << 30));
+}
+
 /// The bytes [`may_place`] allowed, and reservations committed, since the
 /// last look at the system (the use of the next look has them).
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

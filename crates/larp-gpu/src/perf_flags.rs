@@ -35,16 +35,6 @@ pub(crate) fn overlay_off_present() -> bool {
     env_bool(&ON, "LARP_OVERLAY_OFF_PRESENT", "overlay: the panel made and drawn off the present")
 }
 
-/// `LARP_TYPED_ENDED_NULLS` (on unless `0`/`off`): a slot whose view's
-/// resource the title released is made null as the kind of view it held
-/// (constant, buffer, unordered buffer of raw/float/unsigned channels)
-/// rather than as a 2D texture (#905, merged into the #2640 sweep).
-#[inline]
-pub(crate) fn typed_ended_nulls() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_TYPED_ENDED_NULLS", "ended views nulled as their own kind")
-}
-
 /// `LARP_KEPT_EMPTY_AT_RESET` (on unless `0`/`off`): the kept-mips store
 /// is emptied when the title resets its frame (`crate::dlss::resetting`),
 /// so the rebuild's new render targets land with headroom under the
@@ -254,6 +244,37 @@ pub(crate) fn copies_placed() -> bool {
 pub(crate) fn copies_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_COPIES_REUSE", "owned copies in reusable heaps, zeroed on the card")
+}
+
+/// `LARP_IDLE_COPY_RECLAIM` (1.3.28): under memory pressure, buffer objects' copies held by
+/// nothing and unasked for 10 s are let go, least recently asked for first, and made again
+/// at their next use (`crate::shadow::let_go_idle_copies`). `0` keeps every copy until its
+/// object is released.
+#[inline]
+pub(crate) fn idle_copy_reclaim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_IDLE_COPY_RECLAIM", "idle buffer objects' copies let go under memory pressure")
+}
+
+/// `LARP_MIRRORED_SLABS` (1.3.27 switch; the placement is the tree's since 1.3.1, #5400's
+/// shared pool): mirrored buffers (`crate::shadow`'s, the PC's memory) of 1 MiB or less are
+/// placed in shared heaps of their own (`crate::ownedslab`), not each committed (a kernel call
+/// of 1 to 3 ms on the render thread). `0` commits each.
+#[inline]
+pub(crate) fn mirrored_slabs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MIRRORED_SLABS", "mirrored buffers placed in shared heaps")
+}
+
+/// `LARP_TIGHT_COPIES` (1.3.27): buffer objects' uploaded copies are placed tight
+/// (`crate::heaps::Kind::CardCopiesTight`, 256 bytes apart instead of 64 KiB) where the host
+/// has D3D12's tight alignment (`crate::heaps::tight_copies`). In the 1.3.23 hour 21,335 copies
+/// of about 18 KB each took a 64 KiB piece each: the title memory copies grew 1.2 to 2.2 GB.
+/// `0` places them on 64 KiB as before.
+#[inline]
+pub(crate) fn tight_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_TIGHT_COPIES", "buffer objects' copies placed tight")
 }
 
 #[cfg(test)]

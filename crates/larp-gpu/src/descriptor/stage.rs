@@ -469,6 +469,36 @@ static ORDER: Mutex<Order> = Mutex::new(Order {
     ready: Vec::new(),
 });
 
+// Registration takes FIRST_BIND then ORDER. The sweep keeps FIRST_BIND
+// across descriptor writes but drops ORDER before any resource can retire.
+static FIRST_BIND: Mutex<()> = Mutex::new(());
+
+pub(crate) fn idle_lists() -> Option<std::sync::MutexGuard<'static, ()>> {
+    idle_guard(&FIRST_BIND, &ORDER)
+}
+
+fn idle_guard<'a>(first_bind: &'a Mutex<()>, order: &Mutex<Order>) -> Option<std::sync::MutexGuard<'a, ()>> {
+    let gate = first_bind.try_lock().ok()?;
+    let idle = order.try_lock().ok()?.live.is_empty();
+    idle.then_some(gate)
+}
+
+#[test]
+fn retirement_excludes_first_bind_and_retries_after_the_last_recorded_list() {
+    let first_bind = Mutex::new(());
+    let order = Mutex::new(Order { serial: 2, live: BTreeSet::from([1, 2]), ended: VecDeque::new(), ready: Vec::new() });
+    assert!(idle_guard(&first_bind, &order).is_none());
+    order.lock().unwrap().live.remove(&1);
+    assert!(idle_guard(&first_bind, &order).is_none());
+    order.lock().unwrap().live.remove(&2);
+    let gate = idle_guard(&first_bind, &order).expect("all recorded lists finished");
+    assert!(first_bind.try_lock().is_err(), "first registration is excluded throughout retirement");
+    assert!(order.try_lock().is_ok(), "resource destruction may acquire ORDER");
+    drop(gate);
+    let _registration = first_bind.lock().unwrap();
+    assert!(idle_guard(&first_bind, &order).is_none());
+}
+
 impl Order {
     /// Stamps and records `ended` under `ORDER`, returning any entries whose
     /// stamp is already below every live list's serial.
@@ -614,6 +644,7 @@ impl Live {
     /// place among the live lists taken under the same lock.
     pub(crate) fn begin(&mut self) -> u64 {
         if self.0 == 0 {
+            let _bind = FIRST_BIND.lock().unwrap_or_else(|e| e.into_inner());
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.serial += 1;
             self.0 = order.serial;

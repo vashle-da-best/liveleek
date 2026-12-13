@@ -46,7 +46,7 @@
 //! last resource in it.
 //!
 //! Sharing is for a card that has no room for a host copy each
-//! (`crate::cardmem::share_pool`); with room, nothing here is used.
+//! (`crate::cardmem::share_pool_backing`); with room, nothing here is used.
 //!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
@@ -327,7 +327,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
     let (range, placement) = crate::regions::pool_range_and_placement(address)?;
-    if !crate::cardmem::share_pool() {
+    if !crate::cardmem::share_pool_backing() {
         return None;
     }
     let mut g = state();
@@ -641,7 +641,7 @@ pub(crate) fn report() {
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
          pages' table was busy {}, heaps refused {}",
-        u8::from(crate::cardmem::share_pool()),
+        u8::from(crate::cardmem::share_pool_backing()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
         LAST[1].load(Relaxed) >> 20,

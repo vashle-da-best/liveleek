@@ -6,6 +6,9 @@ Liveleek is a Windows x64 launcher and NVIDIA-focused build of the [LarpCity Xbo
 
 [Download the release](https://github.com/vashle-da-best/liveleek/releases/tag/1.3.24.wallaby) · [Launcher guide](docs/liveleek-launcher.md) · [Patch notes and known issues](RELEASE-NOTES-1.3.24.wallaby.md) · [Runtime options](docs/environment-variables.md)
 
+> [!WARNING]
+> **Beta: 1.3.28.wallaby is an untested pre-release.** It has passed the offline checks (library tests, package checks, a debug-layer check of the new memory placement on one RTX 5070), but it has **not been tested in gameplay**. It targets the video memory leak seen in long sessions on 12 GB cards. Setup and the launcher's automatic update still install the stable **1.3.24.wallaby**. To try the beta, download its UPDATE ZIP from the [1.3.28.wallaby pre-release](https://github.com/vashle-da-best/liveleek/releases/tag/1.3.28.wallaby) and use **Updates → Apply update**. Its new memory behaviour can be switched off with `LARP_IDLE_COPY_RECLAIM=0` and `LARP_TIGHT_COPIES=0`. See the [beta notes](RELEASE-NOTES-1.3.28.wallaby.md).
+
 ## What's new since 1.3.12
 
 - **Mip uploads no longer run on the frame.** A dedicated thread records them and a dedicated copy queue sends them, following Intel's Sampler Feedback Streaming sample and The Division. In the test runs, the worst mip-recording spike fell from 31 ms to 2.7 ms. In the latest RT-on test session, no gameplay frame reached 100 ms.

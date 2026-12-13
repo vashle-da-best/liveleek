@@ -66,6 +66,26 @@ const CARD_HEAP_MAX_MB: u64 = 128;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
+/// 1.3.27: what a buffer of [`Kind::CardCopiesTight`] is placed on. D3D12's tight placed
+/// alignment (`D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`, Agility SDK 1.618+) lets a placed
+/// buffer lie on 8 to 256 bytes instead of 64 KiB (DirectX-Specs,
+/// D3D12TightPlacedResourceAlignment). 256 is the most the spec lets a driver ask and what a
+/// constant buffer view needs (`D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT`), so every
+/// copy's GPU address stays on 256 bytes and `draw`'s views bind it in place as before.
+/// Measured on an RTX 5070 (driver of 2026-12): tier 1; a 1,000-byte buffer takes 1,024 bytes
+/// placed tight against 65,536 bytes placed as before; 128-byte alignment reported.
+pub(crate) const TIGHT_STEP: u64 = 256;
+/// The resource flag (`D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`; not in `windows` 0.62).
+const USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+/// The feature (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`) and its tier 1, buffers.
+const FEATURE_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
+/// The end of each heap of [`Kind::CardCopiesTight`] no buffer is placed in. A root view has
+/// no size: a shader may read up to 64 KiB (a constant buffer's most) from its address. A
+/// copy placed on 64 KiB had that inside its own buffer; a copy placed tight at a heap's
+/// end would have it past the heap, a page fault. With the guard every such read stays in
+/// memory the heap maps.
+const TIGHT_GUARD: u64 = 64 << 10;
+
 /// Parses optional `LARP_CARD_HEAP_MB` into `(heap_bytes, most_bytes, overridden)`.
 /// Unset, empty, or invalid values return `(HEAP, MOST, false)` (caller applies
 /// adapter-memory default). Valid values clamp to `16..=128` MiB and cap `most`
@@ -167,15 +187,29 @@ pub(crate) enum Kind {
     /// and go, holds its whole heap. Kept apart, the heaps of the short-lived
     /// empty and go back ([`card_occupancy`] says how full each kind's are).
     CardCopies = 4,
+    /// Fence-retired build scratch never shares a heap with live geometry.
+    CardScratch = 5,
+    /// 1.3.27: the card's memory, as [`Kind::CardCopies`], for buffer objects' uploaded copies
+    /// only (`crate::shadow`), placed tight ([`TIGHT_STEP`], [`tight_copies`]). Apart from the
+    /// other kinds so that no heap holds both a buffer that must lie on 64 KiB and the
+    /// 256-byte offsets tight pieces leave. Only shaders' reads reach these copies (a write
+    /// makes the object leave the class), so a write past a copy cannot reach its neighbour.
+    CardCopiesTight = 6,
 }
 
 /// How many kinds there are (`POOLS`, `MAKING`).
-const KINDS: usize = 5;
+const KINDS: usize = 7;
+const CARD_KINDS: [Kind; 4] = [Kind::Card, Kind::CardCopies, Kind::CardScratch, Kind::CardCopiesTight];
 
 impl Kind {
     /// Whether its heaps lie in the card's memory.
     fn on_card(self) -> bool {
-        matches!(self, Kind::Card | Kind::CardCopies)
+        matches!(self, Kind::Card | Kind::CardCopies | Kind::CardScratch | Kind::CardCopiesTight)
+    }
+
+    /// Whether its buffers are placed tight ([`TIGHT_STEP`]).
+    fn tight(self) -> bool {
+        self == Kind::CardCopiesTight
     }
 
     /// Where its heaps lie, for `crate::hostmem`.
@@ -186,12 +220,15 @@ impl Kind {
 
 /// Whether the kind numbered `kind` lies in the card's memory.
 fn on_card(kind: usize) -> bool {
-    kind == Kind::Card as usize || kind == Kind::CardCopies as usize
+    CARD_KINDS.into_iter().any(|card| card as usize == kind)
 }
 
 struct Heap {
     heap: ID3D12Heap,
     size: u64,
+    /// The bytes pieces may be cut from: `size`, less [`TIGHT_GUARD`] in a tight kind's heap.
+    /// Whether the heap is empty is asked of these, so the guard never keeps a heap.
+    usable: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -201,7 +238,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == self.size
+        self.free_bytes == self.usable
     }
 }
 
@@ -314,6 +351,60 @@ fn placed_len(kind: Kind, size: u64) -> Option<u64> {
     placed_len_for(size, most_bytes(kind))
 }
 
+/// The bytes of a heap of `kind` of `heap_size` that pieces are cut from ([`TIGHT_GUARD`]).
+fn usable_bytes(kind: Kind, heap_size: u64) -> u64 {
+    if kind.tight() { heap_size.saturating_sub(TIGHT_GUARD) } else { heap_size }
+}
+
+/// The piece a tight buffer of `width` takes, from the host's own answer for it
+/// (`GetResourceAllocationInfo`): its size on [`TIGHT_STEP`]; `None` where the host asks an
+/// alignment above [`TIGHT_STEP`] (its pieces could not be cut on 256 bytes), reports no size
+/// (`u64::MAX`, refused), or the buffer is too large for a piece.
+fn tight_len_for(width: u64, info_size: u64, info_alignment: u64, most: u64) -> Option<u64> {
+    if info_size == u64::MAX || info_alignment == 0 || info_alignment > TIGHT_STEP || !TIGHT_STEP.is_multiple_of(info_alignment) {
+        return None;
+    }
+    let len = info_size.max(width).max(1).checked_next_multiple_of(TIGHT_STEP)?;
+    (len <= most).then_some(len)
+}
+
+/// `LARP_TIGHT_COPIES` (1.3.27, default on) and the host's tight alignment tier 1: whether
+/// buffer objects' copies go to [`Kind::CardCopiesTight`]. Asked once; a host without the
+/// feature (Windows' own runtime before Agility 1.618, a driver without it, vkd3d-proton)
+/// answers no and every copy is placed on 64 KiB as before.
+pub(crate) fn tight_copies(device: &ID3D12Device) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::perf_flags::tight_copies() {
+            return false;
+        }
+        let mut tier: i32 = 0;
+        // SAFETY: a 4-byte answer (`D3D12_FEATURE_DATA_TIGHT_ALIGNMENT`, one enum) into `tier`.
+        let asked = unsafe { device.CheckFeatureSupport(FEATURE_TIGHT_ALIGNMENT, (&raw mut tier).cast(), 4) };
+        let on = asked.is_ok() && tier >= 1;
+        TIGHT_ON.store(on, Ordering::Relaxed);
+        tracing::info!(on, tier, asked = asked.is_ok(), "placed buffers: buffer objects' copies placed tight (LARP_TIGHT_COPIES, D3D12 tight alignment)");
+        on
+    })
+}
+
+/// What [`tight_copies`] answered (false before it was asked).
+static TIGHT_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`tight_copies`] said yes (false before it was asked): for the census.
+pub(crate) fn tight_copies_on() -> bool {
+    TIGHT_ON.load(Ordering::Relaxed)
+}
+
+/// Tight placements: buffers placed, the bytes they took, the bytes 64 KiB pieces would have
+/// taken, and buffers the host's answer sent to a committed buffer instead.
+static TIGHT_COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`TIGHT_COUNT`], for the census.
+pub(crate) fn tight_counts() -> [u64; 4] {
+    std::array::from_fn(|i| TIGHT_COUNT[i].load(Ordering::Relaxed))
+}
+
 /// Picks `(heap_index, offset, free_run_len)` from the fullest heap that has a
 /// contiguous free run of at least `len` bytes, skipping any heap whose total
 /// `free_bytes` cannot hold `len` or cannot beat the best heap found so far.
@@ -364,7 +455,7 @@ fn create(device: &ID3D12Device, kind: Kind, attempt: Option<u64>) -> Option<(ID
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
-            Kind::Card | Kind::CardCopies => {
+            Kind::Card | Kind::CardCopies | Kind::CardScratch | Kind::CardCopiesTight => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -449,6 +540,16 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
     // One making at a time per kind. Another take may have made a heap with
     // room, or been refused / cooled down, while this one waited.
     let _making = MAKING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    // Reserve before opening a creation retry so a budget refusal cannot
+    // leave the pool in Retrying without ever calling the driver.
+    let scratch_reservation = if kind == Kind::CardScratch {
+        match crate::cardmem::reserve_rt_scratch(heap_bytes(kind)) {
+            crate::cardmem::Reserve::Granted(reservation) => Some(reservation),
+            _ => return cut(&mut pool(kind as usize), len),
+        }
+    } else {
+        None
+    };
     let attempt = {
         let mut pool = pool(kind as usize);
         if let Some(found) = cut(&mut pool, len) {
@@ -457,14 +558,26 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(
         pool.creation.begin(Instant::now)?
     };
     let (heap, heap_size) = create(device, kind, Some(attempt))?;
+    if let Some(reservation) = scratch_reservation {
+        reservation.commit();
+    }
     if kind == Kind::Upload {
         crate::ahead::count(crate::ahead::counter::UPLOAD_HEAP_INLINE);
     }
-    let mut free = BTreeMap::new();
-    if heap_size > len {
-        free.insert(len, heap_size - len);
+    let usable = usable_bytes(kind, heap_size);
+    if len > usable {
+        // A tight kind's piece longer than a heap less its guard (never, `most_bytes` is half
+        // a heap): the heap was made, so the creation is done; the heap goes, and the caller
+        // commits the buffer.
+        pool(kind as usize).creation.succeeded(attempt);
+        release(heap, kind as usize, heap_size);
+        return None;
     }
-    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, empty_since_ms: None };
+    let mut free = BTreeMap::new();
+    if usable > len {
+        free.insert(len, usable - len);
+    }
+    let made = Heap { heap: heap.clone(), size: heap_size, usable, free, free_bytes: usable - len, empty_since_ms: None };
     let mut pool = pool(kind as usize);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -572,8 +685,8 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
             Some((heap, heap_size, has_room(pool)))
         } else {
             put_in(pool, Heap {
-                heap, size: heap_size, free: BTreeMap::from([(0, heap_size)]), free_bytes: heap_size,
-                empty_since_ms: None,
+                heap, size: heap_size, usable: heap_size, free: BTreeMap::from([(0, heap_size)]),
+                free_bytes: heap_size, empty_since_ms: None,
             });
             None
         }
@@ -890,9 +1003,7 @@ fn place(
     flags: D3D12_RESOURCE_FLAGS,
     may_make: bool,
 ) -> Existing<ID3D12Resource> {
-    let Some(len) = placed_len(kind, size) else { return Existing::NoRoom };
-    let Some((heap, number, at)) = take(device, kind, len, may_make) else { return Existing::NoRoom };
-    let desc = D3D12_RESOURCE_DESC {
+    let mut desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
         Height: 1,
@@ -903,6 +1014,27 @@ fn place(
         Flags: flags,
         ..Default::default()
     };
+    let len = if kind.tight() {
+        desc.Flags |= USE_TIGHT_ALIGNMENT;
+        // SAFETY: a plain query of a buffer's placement.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+        match tight_len_for(desc.Width, info.SizeInBytes, info.Alignment, most_bytes(kind)) {
+            Some(len) => len,
+            None => {
+                TIGHT_COUNT[3].fetch_add(1, Ordering::Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(size, info_size = info.SizeInBytes, alignment = info.Alignment,
+                        "a buffer could not be placed tight: committed instead (said once)");
+                });
+                return Existing::Failed;
+            }
+        }
+    } else {
+        let Some(len) = placed_len(kind, size) else { return Existing::NoRoom };
+        len
+    };
+    let Some((heap, number, at)) = take(device, kind, len, may_make) else { return Existing::NoRoom };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
@@ -943,6 +1075,11 @@ fn place(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    if kind.tight() {
+        TIGHT_COUNT[0].fetch_add(1, Ordering::Relaxed);
+        TIGHT_COUNT[1].fetch_add(len, Ordering::Relaxed);
+        TIGHT_COUNT[2].fetch_add(size.max(1).next_multiple_of(STEP), Ordering::Relaxed);
+    }
     Existing::Placed(buffer)
 }
 
@@ -1018,7 +1155,7 @@ pub(crate) fn counts() -> [u64; 5] {
 /// Allocation and removal use the same pool lock. Driver release happens
 /// after unlocking, as in the normal retirement path.
 pub(crate) fn trim_idle_card_spare(now_ms: u64) -> u64 {
-    for kind in [Kind::Card as usize, Kind::CardCopies as usize] {
+    for kind in CARD_KINDS.map(|kind| kind as usize) {
         let released = {
             let mut card = pool(kind);
             card.heaps.iter_mut()
@@ -1040,14 +1177,15 @@ pub(crate) fn trim_idle_card_spare(now_ms: u64) -> u64 {
 /// pieces left in them keep from the card: memory no reclaim can give back.
 pub(crate) fn card_occupancy() -> [[u64; 5]; 2] {
     let mut out = [[0u64; 5]; 2];
-    for (o, kind) in out.iter_mut().zip([Kind::Card, Kind::CardCopies]) {
+    for kind in CARD_KINDS {
+        let o = &mut out[usize::from(matches!(kind, Kind::CardCopies | Kind::CardCopiesTight))];
         let pool = pool(kind as usize);
         for h in pool.heaps.iter().flatten() {
-            let held = h.size - h.free_bytes;
+            let held = h.usable - h.free_bytes;
             o[0] += 1;
             o[1] += held;
             o[2] += h.free_bytes;
-            if held > 0 && held < h.size / 4 {
+            if held > 0 && held < h.usable / 4 {
                 o[3] += 1;
                 o[4] += h.free_bytes;
             }
@@ -1122,7 +1260,9 @@ mod trim_tests {
         assert!(on_card(Kind::CardCopies as usize) && !on_card(Kind::Shared as usize));
         assert_eq!(heap_bytes(Kind::CardCopies), heap_bytes(Kind::Card));
         assert_eq!(most_bytes(Kind::CardCopies), most_bytes(Kind::Card));
-        assert_eq!(POOLS.len(), Kind::CardCopies as usize + 1);
+        assert_eq!(POOLS.len(), Kind::CardCopiesTight as usize + 1);
+        assert!(Kind::CardScratch.on_card() && on_card(Kind::CardScratch as usize));
+        assert_eq!(heap_bytes(Kind::CardScratch), heap_bytes(Kind::Card));
         assert_eq!(card_occupancy(), [[0; 5]; 2]);
     }
 
@@ -1254,5 +1394,55 @@ mod ahead_tests {
         assert!(has_slot(&h));
         h.releasing = HANDED_MOST;
         assert!(!has_slot(&h));
+    }
+}
+
+#[cfg(test)]
+mod tight_tests {
+    use super::*;
+
+    #[test]
+    fn tight_copies_are_card_heaps_of_their_own() {
+        assert!(Kind::CardCopiesTight.on_card() && on_card(Kind::CardCopiesTight as usize));
+        assert!(Kind::CardCopiesTight.tight());
+        assert!(!Kind::Card.tight() && !Kind::CardCopies.tight() && !Kind::CardScratch.tight());
+        assert!(CARD_KINDS.contains(&Kind::CardCopiesTight));
+        assert_eq!(heap_bytes(Kind::CardCopiesTight), heap_bytes(Kind::Card));
+    }
+
+    #[test]
+    fn a_tight_heap_keeps_its_guard_and_others_none() {
+        assert_eq!(usable_bytes(Kind::CardCopiesTight, 32 << 20), (32 << 20) - TIGHT_GUARD);
+        assert_eq!(usable_bytes(Kind::CardCopies, 32 << 20), 32 << 20);
+        assert_eq!(usable_bytes(Kind::CardCopiesTight, 1), 0);
+        // The largest piece always fits a usable heap.
+        for heap_mb in [16u64, 32, 128] {
+            let most = (32u64 << 20).min((heap_mb << 20) / 2);
+            assert!(most <= usable_bytes(Kind::CardCopiesTight, heap_mb << 20));
+        }
+    }
+
+    #[test]
+    fn tight_pieces_are_on_256_bytes_and_cover_the_host_size() {
+        // The RTX 5070's answers (1.3.27 probe): 1,000 -> 1,024 on 128; 18,000 -> 18,048 on 128.
+        assert_eq!(tight_len_for(1_000, 1_024, 128, 16 << 20), Some(1_024));
+        assert_eq!(tight_len_for(18_000, 18_048, 128, 16 << 20), Some(18_176));
+        assert_eq!(tight_len_for(256, 256, 256, 16 << 20), Some(256));
+        // A host size under the width still covers the width.
+        assert_eq!(tight_len_for(1_000, 8, 8, 16 << 20), Some(1_024));
+        for (w, s, a) in [(1u64, 8u64, 8u64), (4_097, 4_224, 128), (65_536, 65_536, 256)] {
+            let len = tight_len_for(w, s, a, 16 << 20).unwrap();
+            assert!(len.is_multiple_of(TIGHT_STEP) && len >= w && len >= s);
+        }
+    }
+
+    #[test]
+    fn a_host_answer_tight_pieces_cannot_hold_is_refused() {
+        assert_eq!(tight_len_for(1_000, 1_024, 512, 16 << 20), None);
+        assert_eq!(tight_len_for(1_000, 65_536, 65_536, 16 << 20), None);
+        assert_eq!(tight_len_for(1_000, u64::MAX, 128, 16 << 20), None);
+        assert_eq!(tight_len_for(1_000, 1_024, 0, 16 << 20), None);
+        assert_eq!(tight_len_for(1_000, 1_024, 96, 16 << 20), None);
+        assert_eq!(tight_len_for(17 << 20, 17 << 20, 128, 16 << 20), None);
     }
 }

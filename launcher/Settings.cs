@@ -9,8 +9,8 @@ using System.Text.RegularExpressions;
 using System.Xml;
 
 #if WALLABY1324
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3.24.wallaby")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.24.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.28.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.28.0")]
 #elif WALLABY1323
 [assembly: System.Reflection.AssemblyInformationalVersion("1.3.23.wallaby")]
 [assembly: System.Reflection.AssemblyFileVersion("1.3.23.0")]
@@ -229,7 +229,7 @@ using System.Xml;
 namespace Liveleek {
     internal static class BuildIdentity {
 #if WALLABY1324
-        internal const string Version="1.3.24.wallaby";
+        internal const string Version="1.3.28.wallaby";
 #elif WALLABY1323
         internal const string Version="1.3.23.wallaby";
 #elif WALLABY1322
