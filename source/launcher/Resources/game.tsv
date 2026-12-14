@@ -1,0 +1,124 @@
+picture	language	Language	Display language for the menu, performance overlay and advisor. Takes effect immediately.	en,de,fr,pl,tr,zh-CN,zh-TW,es,pt-BR,ru,it	LARP_LANGUAGE
+picture	resolution	Resolution	Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).	3840x2160,5120x1440,3440x1440,2560x1440,1920x1080,1664x936,1280x720	LARP_RESOLUTION
+picture	frame_rate	Frame-rate cap	Frames a second the title aims for: the frame interval it asks for and the least step of its game clock. uncap is the title's own no-limit (0).	30,40,60,uncap	LARP_FRAME_RATE
+picture	upscaler	Upscaler	What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).	off,dlss,fsr,dittosr	LARP_UPSCALER
+picture	upscaler_mode	Upscaler mode	Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.	native,ultra quality,quality,balanced,performance,ultra performance	LARP_UPSCALER_SCALE
+picture	upscaler_sharpening	Upscaler sharpening	Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.	off,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1	LARP_SHARPENING
+picture	hud_placement	HUD placement	Experimental radar placement on native ultrawide output.	centered,screen edges	LARP_HUD_PLACEMENT
+picture	hud_scale	HUD scale	Experimental radar size, anchored at the bottom left.	50%,75%,100%,125%,150%	LARP_HUD_SCALE
+picture	exposure	Exposure (EV)	Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.	-2.0,-1.5,-1.0,-0.75,-0.5,-0.25,0.0,+0.25,+0.5,+0.75,+1.0,+1.5,+2.0	LARP_EXPOSURE
+picture	frame_generation	Frame generation	Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.	off,2x,3x,4x,5x,6x	LARP_FRAME_GENERATION
+picture	frame_generator	Frame generator	What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.	dlss,fsr,mvfg,ditto	LARP_FRAME_GENERATOR
+picture	reflex	NVIDIA Reflex	The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.	off,on,boost	LARP_REFLEX
+picture	texture_detail	Texture detail	Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).	full,1 level down,2 levels down	LARP_TEXTURE_DETAIL
+picture	nvapi_cvv	NVAPI CPU-Visible VRAM (CVV)	Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.	off,on	LARP_CVV
+picture	first_person	First-person view	The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.	off,on	LARP_FIRST_PERSON
+picture	scaling_mode	Render scale (title's)	The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.	1/1,1/2,2/3,3/4,4/5,5/6,7/8,9/10,11/12,14/15,29/30	
+picture	taa	Temporal anti-aliasing	The title's temporal anti-aliasing: 0 turns it off, above 0 on. Under DLSS, FSR and DittoSR the title already runs its FidelityFX path instead of its own TAA2 pass, so leave it at default (the title's own value).	0,1,2	
+picture	motion_blur	Motion blur	The title's motion blur.	off,on	
+picture	motion_blur_limit	Motion blur limit	Longest blur, the limit of the motion blur's length (the title's default is 16).	4,8,12,16,24,32	
+picture	motion_blur_scale	Motion blur scale	Strength of the motion blur, a factor on its length (the title's default is 1).	0.25,0.5,0.75,1,1.5,2	
+picture	gamma	Gamma	The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).	0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30	
+picture	sync_interval	Sync interval	Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.	1,2,3,4	
+untested	desired_fps	Desired frame rate	A frame rate the title keeps beside the cap; no reader of it was found.	30,40,60	
+untested	directional_shadow_quality	Sun shadow quality	Quality of the sun's shadows.	low,medium,high,ultra	
+untested	global_illumination_quality	Global illumination quality	Quality of the global illumination.	low,medium,high,ultra	
+untested	graphics_quality_preset	Graphics quality preset	The title's graphics preset number; no reader of it was found.	0,1,2,3	
+untested	lighting_quality	Lighting quality	Quality of the lighting.	low,medium,high,ultra	
+untested	local_shadow_quality	Local shadow quality	Quality of the shadows of local lights.	low,medium,high,ultra	
+untested	mirror_quality	Mirror quality	Quality of mirror reflections.	low,medium,high,ultra	
+untested	particle_quality	Particle quality	Quality of particles.	low,medium,high,ultra	
+untested	reflection_quality	Reflection quality	Quality of reflections.	low,medium,high,ultra	
+untested	subsurface_scatter_quality	Subsurface scattering	Quality of subsurface scattering (skin and the like).	low,medium,high,ultra	
+untested	tessellation	Tessellation	Tessellation level.	low,medium,high,ultra	
+untested	texture_quality	Texture quality	Texture quality; no reader of it was found.	low,medium,high,ultra	
+untested	volumetrics_quality	Volumetrics quality	Quality of volumetric effects (fog, light shafts).	low,medium,high,ultra	
+untested	water_quality	Water quality	Quality of water.	low,medium,high,ultra	
+untested	async_compute_enabled	Asynchronous compute	Lets the title run work on its asynchronous compute queue.	off,on	
+untested	alpha_transmission	Light through thin surfaces	Quality of light through thin surfaces (leaves, cloth).	low,medium,high,ultra	
+untested	bvh_quality	Ray-tracing structure quality	Quality of the ray-tracing structures.	low,medium,high,ultra	
+untested	damage_models_enabled	Damage models	Damage models of vehicles and objects.	off,on	
+untested	decal_quality	Decal quality	Quality of decals.	low,medium,high,ultra	
+untested	decoration_texture_shift	Decoration texture shift	Resolution of decoration textures, as a power-of-two shift down.	0,1,2,3	
+untested	deepsurface_quality	Deep surface quality	Quality of deep surfaces (snow, mud, sand that deforms).	low,medium,high,ultra	
+untested	directional_screen_space_shadow_quality	Sun screen-space shadows	Quality of the sun's screen-space shadows.	0,1,2,3	
+untested	fur_display_quality	Fur display quality	Quality of fur.	low,medium,high,ultra	
+untested	grass_lod	Grass detail distance	Distance scale of grass detail.	0.25,0.5,0.75,1,1.5,2,4	
+untested	hair_gpu_memory_budget	Hair memory budget	Memory budget of hair on the card.	low,medium,high,ultra	
+untested	hair_simulation_quality	Hair simulation quality	Quality of the hair simulation.	low,medium,high,ultra	
+untested	object_detail_distance	Object detail distance	Distance scale of object detail.	0.25,0.5,0.75,1,1.5,2,4	
+untested	texture_distance_all	Texture distance, all	Texture detail distance scale, all textures.	0.25,0.5,0.75,1,1.5,2,4	
+untested	texture_distance_high_mat	Texture distance, high mat.	Texture detail distance scale, high-detail materials.	0.0625,0.125,0.1875,0.25,0.375,0.5,1	
+untested	texture_distance_medium_mat	Texture distance, medium mat.	Texture detail distance scale, medium-detail materials.	0.125,0.25,0.375,0.5,0.75,1,2	
+untested	texture_distance_low_mat	Texture distance, low mat.	Texture detail distance scale, low-detail materials.	0.25,0.5,0.75,1,1.5,2,4	
+untested	texture_distance_buildings	Texture distance, buildings	Texture detail distance scale, buildings.	0.25,0.5,0.75,1,1.5,2,4	
+untested	texture_distance_objects	Texture distance, objects	Texture detail distance scale, objects.	0.25,0.5,0.75,1,1.5,2,4	
+untested	texture_distance_hd_models	Texture distance, HD models	Texture detail distance scale, high-detail models.	0.25,0.5,0.75,1,1.5,2,4	
+untested	texture_distance_lone_hd	Texture distance, lone HD	Texture detail distance scale, high-detail models without a parent.	0.25,0.5,0.75,1,1.5,2,4	
+untested	texture_distance_distant	Texture distance, distant	Texture detail distance scale, distant models.	0.5,1,1.5,2,3,4,8	
+untested	texture_distance_far_1	Texture distance, far 1	Texture detail distance scale, far models, level 1.	1,2,3,4,6,8,16	
+untested	texture_distance_far_2	Texture distance, far 2	Texture detail distance scale, far models, level 2.	2,4,6,8,12,16,32	
+untested	texture_distance_far_3	Texture distance, far 3	Texture detail distance scale, far models, level 3.	4,8,12,16,24,32,64	
+untested	texture_distance_far_4	Texture distance, far 4	Texture detail distance scale, far models, level 4.	8,16,24,32,48,64,128	
+untested	small_cull_threshold	Small object cull size	Size under which small objects are not drawn.	0,0.5,1,2,4	
+untested	texture_upgrades_a_frame	Texture upgrades a frame	Texture detail upgrades the streamer makes a frame at most.	1,2,5,10,20,40	
+untested	texture_streaming_quality	Texture streaming quality	Quality of texture streaming.	low,medium,high,ultra	
+untested	lens_flares_screen_res_div_exponent	Lens flare resolution shift	Resolution of lens flares, as a power-of-two division of the screen.	0,1,2,3,4	
+untested	people_texture_limit	People texture limit	Highest texture quality of people.	low,medium,high,ultra	
+untested	people_props_texture_limit	People props texture limit	Highest texture quality of people's props.	low,medium,high,ultra	
+untested	pom_quality	Parallax occlusion quality	Quality of parallax occlusion mapping.	low,medium,high,ultra	
+untested	rt_directional_shadows	Ray-traced sun shadows	Ray-traced shadows of the sun.	low,medium,high,ultra	
+untested	rt_local_shadows	Ray-traced local shadows	Ray-traced shadows of local lights.	low,medium,high,ultra	
+untested	rt_lod_light_shadows	Ray-traced distant lights	Ray-traced shadows of distant lights.	off,on	
+untested	rt_dynamic_shadows	Ray-traced moving shadows	Ray-traced shadows of moving objects.	off,on	
+untested	shadow_alpha_shadow_quality	See-through shadow quality	Quality of shadows of see-through surfaces.	low,medium,high,ultra	
+untested	shadow_alpha_tinted_shadows	Tinted see-through shadows	Tinted shadows of see-through surfaces.	off,on	
+untested	shadow_grass_shadows	Grass shadows	Quality of grass shadows.	low,medium,high,ultra	
+untested	shadow_long_shadows	Long shadows	Long shadows.	off,on	
+untested	shadow_particle_shadows	Particle shadows	Shadows of particles.	off,on	
+untested	shadow_soft_shadows	Soft shadows	Soft shadows.	low,medium,high,ultra	
+untested	sharpen_intensity	Sharpening strength (adv.)	A second sharpening strength, of the advanced part; no reader of it was found.	0,0.25,0.5,0.75,1,1.25,1.5,2	
+untested	ssro_sample_count	Screen-space samples	Samples of the screen-space reflection and occlusion.	1,2,4,8	
+untested	transfer_queues_enabled	Transfer queues	Lets the title use its transfer queues.	off,on	
+untested	tree_quality	Tree quality	Quality of trees.	low,medium,high,ultra	
+untested	tree_tessellation_enabled	Tree tessellation	Tessellation of trees.	off,on	
+untested	imposter_quality	Imposter quality	Quality of imposters (flat stand-ins for distant objects).	low,medium,high,ultra	
+untested	vehicle_lod_bias	Vehicle detail bias	Detail bias of vehicles.	-1,-0.5,0,0.5,1	
+untested	vehicle_texture_limit	Vehicle texture limit	Highest texture quality of vehicles.	low,medium,high,ultra	
+untested	vehicle_hd_count	High-detail vehicles	Vehicles in high detail at once.	0,1,2,3,4,6,8	
+untested	volumetrics_lighting_quality	Volumetric lighting quality	Quality of the lighting of volumetric effects.	low,medium,high,ultra	
+untested	volumetrics_raymarch_resolution_unclamped	Volumetric full resolution	Ray marching of volumetric effects at an unclamped resolution.	off,on	
+untested	water_lighting_quality	Water lighting quality	Quality of the lighting of water.	low,medium,high,ultra	
+untested	water_reflection_res_x	Water reflection width	Width of the water reflection.	256,512,1024,2048	
+untested	water_reflection_res_y	Water reflection height	Height of the water reflection.	128,256,512,1024	
+untested	water_reflection_ssr	Water screen-space reflection	Screen-space reflections on water.	off,on	
+untested	water_simulation_quality	Water simulation quality	Quality of the water simulation.	low,medium,high,ultra	
+untested	water_surface_wave_sim_quality	Water wave simulation	Quality of the water surface wave simulation.	low,medium,high,ultra	
+untested	water_tessellation_quality	Water tessellation	Tessellation of water.	low,medium,high,ultra	
+untested	weapon_texture_limit	Weapon texture limit	Highest texture quality of weapons.	low,medium,high,ultra	
+untested	world_height_shadow_quality	Height-map shadow quality	Quality of the world height-map shadows.	0,1,2,3	
+untested	map_msaa	Map multisampling	Multisampling of the map.	off,on	
+untested	vrs_enabled	Variable-rate shading	Variable-rate shading.	off,on	
+untested	timecycle_quality	Time-of-day quality	Quality of the time-of-day effects.	low,medium,high,ultra	
+untested	texture_level_bias	Texture level bias	Texture level bias added by hand (below 0 sharper, above 0 blurrier).	-2,-1,-0.5,0,0.5,1	
+alias	lod_scale	object_detail_distance
+alias	tex_lod_scale_global	texture_distance_all
+alias	tex_lod_scale_mat_high	texture_distance_high_mat
+alias	tex_lod_scale_mat_med	texture_distance_medium_mat
+alias	tex_lod_scale_mat_low	texture_distance_low_mat
+alias	tex_lod_scale_buildings	texture_distance_buildings
+alias	tex_lod_scale_objects	texture_distance_objects
+alias	tex_lod_scale_hd	texture_distance_hd_models
+alias	tex_lod_scale_orphan_hd	texture_distance_lone_hd
+alias	tex_lod_scale_lod	texture_distance_distant
+alias	tex_lod_scale_slod1	texture_distance_far_1
+alias	tex_lod_scale_slod2	texture_distance_far_2
+alias	tex_lod_scale_slod3	texture_distance_far_3
+alias	tex_lod_scale_slod4	texture_distance_far_4
+alias	max_tex_upgrades_per_frame	texture_upgrades_a_frame
+alias	decoration_resolution_shift	decoration_texture_shift
+alias	manual_mip_bias	texture_level_bias
+alias	ped_max_texture_quality	people_texture_limit
+alias	ped_prop_max_texture_quality	people_props_texture_limit
+alias	vehicle_max_texture_quality	vehicle_texture_limit
+alias	weapon_max_texture_quality	weapon_texture_limit

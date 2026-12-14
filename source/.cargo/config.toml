@@ -1,0 +1,9 @@
+[env]
+# Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
+# layer asks for none, and on Windows their set-up loads every module's
+# symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# libdeflate (`libdeflater`, LARP_INFLATE=fast) includes <stdatomic.h> unless the compiler says it has no C11
+# atomics, and MSVC 14.4x/14.5x refuses that header below C11 (as DropItLikeItsHot 1.2.4.2 sets it). Every C
+# file cc builds takes it: libdeflate, mimalloc, blake3's SIMD files, generator. C++ (D3D12MA, Tracy) does not.
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"

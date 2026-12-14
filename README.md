@@ -2,12 +2,12 @@
 
 <p align="center"><img src="Liveleek-logo.png" alt="Liveleek" width="560"></p>
 
-Liveleek is a Windows x64 launcher and NVIDIA-focused build of the [LarpCity Xbox Series compatibility layer](https://github.com/larpcity/larp). Choose a Series X or Series S profile, tune display and NVIDIA rendering options, and keep saves and shader caches on the drives you choose. This release is **1.3.24.wallaby**.
+Liveleek is a Windows x64 launcher and NVIDIA-focused build of the [LarpCity Xbox Series compatibility layer](https://github.com/larpcity/larp). Choose a Series X or Series S profile, tune display and NVIDIA rendering options, and keep saves and shader caches on the drives you choose. The latest release is **1.3.29.wallaby**.
 
-[Download the release](https://github.com/vashle-da-best/liveleek/releases/tag/1.3.24.wallaby) · [Launcher guide](docs/liveleek-launcher.md) · [Patch notes and known issues](RELEASE-NOTES-1.3.24.wallaby.md) · [Runtime options](docs/environment-variables.md)
+[Download the release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Patch notes and known issues](RELEASE-NOTES-1.3.29.wallaby.md) · [Runtime options](docs/environment-variables.md)
 
-> [!WARNING]
-> **Beta: 1.3.28.wallaby is an untested pre-release.** It has passed the offline checks (library tests, package checks, a debug-layer check of the new memory placement on one RTX 5070), but it has **not been tested in gameplay**. It targets the video memory leak seen in long sessions on 12 GB cards. Setup and the launcher's automatic update still install the stable **1.3.24.wallaby**. To try the beta, download its UPDATE ZIP from the [1.3.28.wallaby pre-release](https://github.com/vashle-da-best/liveleek/releases/tag/1.3.28.wallaby) and use **Updates → Apply update**. Its new memory behaviour can be switched off with `LARP_IDLE_COPY_RECLAIM=0` and `LARP_TIGHT_COPIES=0`. See the [beta notes](RELEASE-NOTES-1.3.28.wallaby.md).
+> [!NOTE]
+> **1.3.29.wallaby is the latest release.** The update ZIP preserves existing settings, saves, caches, logs and optional GPU DLLs. Long-session gameplay validation of the VRAM changes is still pending; see the [release notes](RELEASE-NOTES-1.3.29.wallaby.md) for the exact switches and limitations.
 
 ## What's new since 1.3.12
 
@@ -17,7 +17,7 @@ Liveleek is a Windows x64 launcher and NVIDIA-focused build of the [LarpCity Xbo
 - **Setup 2.0 is a standalone installer.** It downloads the latest release and verifies it, and it always installs WebView2 and the Visual C++ runtime when missing. If GitHub is down, it accepts a signed release file instead.
 - **Launcher updates work.** Updates no longer shows the outdated "disabled" message.
 
-The full list is in the [1.3.24 patch notes](RELEASE-NOTES-1.3.24.wallaby.md).
+The full list is in the [1.3.29 patch notes](RELEASE-NOTES-1.3.29.wallaby.md).
 
 ## First run
 
@@ -55,7 +55,7 @@ To update manually, close the game and use **Updates → Apply update** with the
 
 Liveleek is based on LarpCity, descended from VIctory and CNF's larp. This release adapts specific ideas from Vodka, including pressure-aware texture packing and bounded pipeline work. See the [source audit](docs/vodka-source-audit.md), [upstream notes](README-LarpCity.md), [source identity](SOURCE-COMMIT.txt), and [license](LICENSE).
 
-The runtime uses Rust 1.98.1 on Windows x64 with Visual Studio C++ Build Tools and the Windows SDK. From the repository root, set `$env:LARP_BUILD = '1.3.24.wallaby'` and run `cargo +1.98.1 build --locked --release -p larp`. The runtime output is `target/release/larp.exe`. Use the Windows x64 release's matching replacement shaders for a run. To publish the launcher from source, install the .NET 10 SDK and run `./launcher/Build.ps1 -OutputDirectory ./launcher-build`. This runs the launcher and Photino bridge self-tests.
+The runtime uses Rust 1.98.1 on Windows x64 with Visual Studio C++ Build Tools and the Windows SDK. From the repository root, set `$env:LARP_BUILD = '1.3.29.wallaby'` and run `cargo +1.98.1 build --locked --release -p larp`. The runtime output is `target/release/larp.exe`. Use the Windows x64 release's matching replacement shaders for a run. To publish the launcher from source, install the .NET 10 SDK and run `./launcher/Build.ps1 -OutputDirectory ./launcher-build`. This runs the launcher and Photino bridge self-tests.
 
 To build Setup, run `./installer/Build.ps1 -OutputDirectory ./installer-build`. Its self-test lists the release-file signing keys the build trusts. Pass a FULL ZIP and the resulting executable to `./installer/Package.ps1` to place Setup beside the packaged Liveleek folder and refresh the checksum.
 

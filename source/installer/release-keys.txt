@@ -1,0 +1,6 @@
+# Public keys whose signed release files this Setup accepts (built into Install Liveleek.exe).
+# One per line:  P-256 <base64 public key> <name>
+# Make a key with:  "Install Liveleek.exe" --new-release-key <private key file> "<name>"
+# and paste the line it writes to <private key file>.pub.txt here, then rebuild Setup.
+# A fork replaces these lines with its own keys (see SIGNING.md). Never put a private key here.
+P-256 +SVhl5DQMpi+ABsouBT28ZA3hcWJwIEeOVUjUTFGcXUslCkiflmK430o4r/6t6LcV7Qf+FykfkkwtkwwyxOLNA== Liveleek (vashle) 2026

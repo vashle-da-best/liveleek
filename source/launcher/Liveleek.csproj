@@ -1,0 +1,22 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms><ImplicitUsings>disable</ImplicitUsings><Nullable>disable</Nullable>
+    <PlatformTarget>x64</PlatformTarget><RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AssemblyName>Liveleek</AssemblyName><RootNamespace>Liveleek</RootNamespace>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo><DefineConstants>$(DefineConstants);WALLABY1324</DefineConstants>
+    <ApplicationManifest>Windows.manifest</ApplicationManifest><ApplicationIcon>Resources/Liveleek.ico</ApplicationIcon>
+    <PublishSingleFile>true</PublishSingleFile><SelfContained>true</SelfContained><IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <PublishTrimmed>false</PublishTrimmed><DebugType>embedded</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Photino.NET" Version="4.0.16" />
+    <EmbeddedResource Include="Resources/game.tsv" LogicalName="Liveleek.Game" />
+    <EmbeddedResource Include="Resources/environment.tsv" LogicalName="Liveleek.Environment" />
+    <EmbeddedResource Include="Resources/Liveleek.ico" LogicalName="Liveleek.Icon" />
+    <EmbeddedResource Include="Resources/HeaderLogo.png" LogicalName="Liveleek.HeaderLogo" />
+    <EmbeddedResource Include="Resources/Background.jpg" LogicalName="Liveleek.Background" />
+    <EmbeddedResource Include="Resources/Skyline.webp" LogicalName="Liveleek.Skyline" />
+    <EmbeddedResource Include="Web/index.html" LogicalName="Liveleek.Web" />
+  </ItemGroup>
+</Project>

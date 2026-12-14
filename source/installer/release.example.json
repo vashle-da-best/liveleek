@@ -1,0 +1,15 @@
+{
+  "product": "Liveleek",
+  "version": "1.3.23.wallaby",
+  "notes": "GitHub is down; this release is mirrored below.",
+  "published": "2026-12-14T01:30:00Z",
+  "full": {
+    "name": "Liveleek-Windows-x64-1.3.23.wallaby-FULL.zip",
+    "size": 87987319,
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "urls": [
+      "https://mirror-one.example/liveleek/Liveleek-Windows-x64-1.3.23.wallaby-FULL.zip",
+      "https://mirror-two.example/Liveleek-Windows-x64-1.3.23.wallaby-FULL.zip"
+    ]
+  }
+}
