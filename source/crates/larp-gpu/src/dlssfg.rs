@@ -144,6 +144,14 @@ pub enum Generator {
 impl Generator {
     const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
 
+    // MVFG scatters one key per motion texel. The vendor contexts take the depth grid.
+    fn input_size(self, render: [u32; 2], vectors_size: [u32; 2]) -> [u32; 2] {
+        match self {
+            Generator::Mvfg => vectors_size,
+            Generator::Dlss | Generator::Fsr | Generator::Ditto => render,
+        }
+    }
+
     fn index(self) -> usize {
         self as usize
     }
@@ -817,6 +825,12 @@ struct InputCopies {
     made_for: [(u64, u32, i32); 2],
 }
 
+fn input_sizes_fit(render: [u32; 2], vectors: [u32; 2], made_for: [(u64, u32, i32); 2]) -> bool {
+    [render, vectors].into_iter().zip(made_for).all(|(size, (width, height, _))| {
+        !size.contains(&0) && u64::from(size[0]) <= width && size[1] <= height
+    })
+}
+
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
@@ -1197,6 +1211,23 @@ struct Made {
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
     flags: u32,
+}
+
+#[cfg(test)]
+#[test]
+fn mvfg_context_matches_the_motion_grid_for_both_vector_resolutions() {
+    let render = [1280, 720];
+    let display = [1920, 1080];
+    assert_eq!(Generator::Mvfg.input_size(render, render), render);
+    assert_eq!(Generator::Mvfg.input_size(render, display), display);
+    for generator in [Generator::Dlss, Generator::Fsr, Generator::Ditto] {
+        assert_eq!(generator.input_size(render, display), render);
+    }
+    let copies = [(1280, 720, 0), (1920, 1080, 0)];
+    assert!(input_sizes_fit(render, display, copies));
+    assert!(!input_sizes_fit(display, display, copies));
+    assert!(!input_sizes_fit(render, [1920, 1081], copies));
+    assert!(!input_sizes_fit(render, [0, 1080], copies));
 }
 
 /// A generator's feature: NGX's, or AMD's context.
@@ -1808,13 +1839,8 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 made.generator.name()
             );
         }
-        Of::Mvfg(context) => tracing::info!(
-            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-            render = format_args!("{}x{}", render[0], render[1]),
-            card_memory_mb = context.memory / (1 << 20),
-            generated_each = generated_each(),
-            "MVFG frame generation: context made"
-        ),
+        // MVFG can allocate depth on its first generation. Report its memory after recording.
+        Of::Mvfg(_) => {}
     }
     Some(Feature { of, made_for: made })
 }
@@ -2406,6 +2432,9 @@ pub(crate) fn present(
         }
         return aside(p, &NO_INPUTS);
     };
+    if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return aside(p, &NO_INPUTS);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2441,7 +2470,7 @@ pub(crate) fn present(
     let wanted = Made {
         generator,
         picture,
-        render: inputs.render,
+        render: generator.input_size(inputs.render, inputs.vectors_size),
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
@@ -2489,6 +2518,7 @@ pub(crate) fn present(
     let pictures_us = first.map(|start| start.elapsed().as_micros() as u64);
     let record_start = first.map(|_| Instant::now());
     let mut evaluate_us = None;
+    let mut replaced_history = None;
     let ran = p.run_gen(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2592,13 +2622,17 @@ pub(crate) fn present(
                             outputs: &pictures.generated,
                             size,
                             format,
-                            render: inputs.vectors_size,
+                            render: feature.made_for.render,
+                            depth_size: inputs.render,
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(old) => replaced_history = old,
+                            Err(why) => failure = Some(why),
+                        }
                     }
                 }
                 let post_fg = post_fg_barriers(&pictures, hudless.as_ref());
@@ -2614,8 +2648,22 @@ pub(crate) fn present(
     // What the generation list names, until `gen_fence` passes.
     let gen_value = p.gen_sent;
     p.retire_gen(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // Earlier lists can still name these even though the same MVFG context now owns new copies.
+    if let Some(old) = replaced_history {
+        p.retire_gen(Box::new(old));
+    }
     match made {
         Some(Some(new)) => {
+            if let Of::Mvfg(context) = &new.of {
+                let [w, h] = new.made_for.render;
+                tracing::info!(
+                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                    render = format_args!("{w}x{h}"),
+                    card_memory_mb = context.memory() / (1 << 20),
+                    generated_each = generated_each(),
+                    "MVFG frame generation: context made"
+                );
+            }
             if let Some(old) = p.feature.replace(new) {
                 p.retire_gen(Box::new(old));
             }
@@ -3410,10 +3458,8 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         return None;
     }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            return None;
-        }
+    if !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return None;
     }
     if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
         return None;

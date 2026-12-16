@@ -1,6 +1,6 @@
-Liveleek 1.3.29.wallaby runtime source snapshot
+Liveleek 1.3.32.wallaby runtime source snapshot
 
-Base source commit: 9243455a3fb55a5054b1f1e9c43c164fccf149de
-The release includes the 1.3.29 VRAM-management changes described in RELEASE-NOTES-1.3.29.wallaby.md.
-Runtime SHA-256: 2f7dd0ca876a12e9de1b772acd832361c540336d15ca5e9c97580001a6ddee71
-Launcher SHA-256: ea5463a066a9b79fb1198a478a31bbb79324907528affd1744a4be439b91a9f3
+Base source commit: e3d40b6c62331eb0a9aa369bc7fc25ea24b107f0
+The release includes the 1.3.32 heap-upload coalescing change (Vodka #669) described in RELEASE-NOTES-1.3.32.wallaby.md, on top of the 1.3.29 and 1.3.31 VRAM-management work.
+Runtime SHA-256: 925b0ac0b7e05cd30bd74858ab6dda72397a465bc4c992ac3cba774421ae3acc
+Launcher SHA-256: 3602e0fefec921cea9b0563c2153052702fb5ca421a37c79595522fd18a4d0c3
