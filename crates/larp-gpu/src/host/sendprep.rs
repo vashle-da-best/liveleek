@@ -291,32 +291,74 @@ fn reaches_min_weight_lists(lists: &[This]) -> bool {
     false
 }
 
+#[derive(Default)]
+struct PlanScratch {
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+    sums: Vec<Summary>,
+}
+
+impl PlanScratch {
+    fn clear(&mut self) {
+        self.written.clear();
+        self.by_copy.clear();
+        self.sums.clear();
+        if self.written.capacity() > 4096 {
+            self.written.shrink_to(1024);
+        }
+        if self.by_copy.capacity() > 4096 {
+            self.by_copy.shrink_to(1024);
+        }
+    }
+}
+
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     let n = lists.len();
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+        let most = {
+            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let (taken, order) = crate::list::detach(lists);
+            host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2])
+        };
+        if most {
+            host.wait_late_most();
+        }
+        return;
+    }
+    let most = {
         let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let (taken, order) = crate::list::detach(lists);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
-        return;
-    }
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-    if !reaches_min_weight_lists(lists) {
-        let (taken, order) = crate::list::detach(lists);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
-        return;
-    }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let (written, by_copy) = {
-        let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
+        if !reaches_min_weight_lists(lists) {
+            let (taken, order) = crate::list::detach(lists);
+            host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2])
+        } else {
+            thread_local! {
+                static SCRATCH: std::cell::RefCell<PlanScratch> = std::cell::RefCell::new(PlanScratch::default());
+            }
+            let mut scratch = SCRATCH.take();
+            let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+            {
+                let line = super::line();
+                scratch.written.extend_from_slice(&line.written);
+                scratch.by_copy.extend_from_slice(&line.by_copy);
+            }
+            for h in &hosts {
+                scratch.sums.push(summary(h, Some((&scratch.written, &scratch.by_copy))));
+            }
+            let bounds = plan_bounds(&scratch.sums);
+            scratch.clear();
+            SCRATCH.set(scratch);
+            let mut any_most = false;
+            for pair in bounds.windows(2) {
+                let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
+                any_most |= host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+            }
+            any_most
+        }
     };
-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-    let bounds = plan_bounds(&sums);
-    for pair in bounds.windows(2) {
-        let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+    if most {
+        host.wait_late_most();
     }
 }
 

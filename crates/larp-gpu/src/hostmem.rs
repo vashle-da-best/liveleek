@@ -188,7 +188,22 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    // 1.3.29: committed render and depth targets are counted apart too: the
+    // allocation LarpCity #3285/#4573 measured NVIDIA 621.40 taking 3x of
+    // on an RTX 5080 (1.000x on an RTX 5070 with 621.47, our probe). The
+    // census line says how many there are and what they take, so a run
+    // shows how much such a driver could add outside the layer's count.
+    let target = desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && desc.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
+    tag_as(resource, pool, place_of(heap), bytes, target);
+}
+
+/// Committed render and depth targets alive ([`committed`]): count, bytes.
+static TARGETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The committed render and depth targets alive: count and bytes.
+pub(crate) fn committed_targets() -> [u64; 2] {
+    TARGETS.each_ref().map(|t| t.load(Ordering::Relaxed))
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -197,6 +212,11 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+}
+
+/// Shared alias heap bytes tracked until the host destroys each heap.
+pub(crate) fn alias_heap_bytes() -> u64 {
+    BYTES[Pool::AliasPool as usize][Place::Card as usize].load(Ordering::Relaxed)
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -225,7 +245,16 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    tag_as(object, pool, place, bytes, false);
+}
+
+/// [`tag`], `target` counting the object into [`TARGETS`] too.
+fn tag_as(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, target: bool) {
+    if target {
+        TARGETS[0].fetch_add(1, Ordering::Relaxed);
+        TARGETS[1].fetch_add(bytes, Ordering::Relaxed);
+    }
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, target }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -251,6 +280,8 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    /// Counted in [`TARGETS`] too.
+    target: bool,
 }
 
 #[repr(C)]
@@ -294,6 +325,10 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.target {
+                TARGETS[0].fetch_sub(1, Ordering::Relaxed);
+                TARGETS[1].fetch_sub(tag.bytes, Ordering::Relaxed);
+            }
         }
         left
     }
@@ -473,14 +508,50 @@ fn attribution() {
         made_compute,
         released,
     );
+    // 1.3.29: what Windows counts for the process on the card past
+    // everything the layer's account holds (its pools and its heaps' free
+    // space): the driver's and the runtime's own memory, and anything made
+    // and not counted. 1.3.28 runs: 1.2 GB at boot, 2.0 to 2.2 GB in play.
+    // Beside it the committed targets (what a driver that adds to them, as
+    // LarpCity #3285 measured, would add to) and the alias pool's fill.
+    if let Some(f) = crate::cardmem::figures() {
+        let layer = a.total(Place::Card);
+        let [targets, target_bytes] = committed_targets();
+        tracing::info!(
+            "card memory outside the layer's account, MB: {} (Windows counts {} for the process, the layer's pools and \
+             heaps {}); committed render and depth targets {} ({} MB)",
+            mb(f.used.saturating_sub(layer)),
+            mb(f.used),
+            mb(layer),
+            targets,
+            mb(target_bytes),
+        );
+        if let Some(([members, own, planned, allocated], active, unlinked)) = crate::poolheap::census() {
+            tracing::info!(
+                members,
+                independent_mib = mb(own),
+                planned_shared_mib = mb(planned),
+                allocated_shared_mib = mb(allocated),
+                active_shared_mib = mb(active),
+                shared_mib_outside_live_layouts = mb(unlinked),
+                "alias pool census: last placement and live shared heaps"
+            );
+        }
+    }
     // 1.3.14.kangaroo: where the buffer heaps' free space lies, so a run
     // shows whether it is held by copies of title memory or by the
     // short-lived (`crate::heaps::Kind::CardCopies`).
-    let [general, copies] = crate::heaps::card_occupancy();
+    let [general, copies, tiles, fixed] = crate::heaps::card_occupancy();
+    let [pieces, own_pieces, resting] = crate::pieces::held();
+    let [moved, moved_bytes] = crate::sparse::moved();
     tracing::info!(
-        "card buffer heaps, MB: for what comes and goes (ray tracing, geometry's tiles, indirect arguments, \
-         copy buffers) {} heaps, {} held, {} free ({} heaps under a quarter held, {} free in them); for copies of \
-         title memory {} heaps, {} held, {} free ({} under a quarter held, {} free in them)",
+        "card buffer heaps, MB: for what comes and goes (ray tracing's scratch, indirect arguments, copy buffers) \
+         {} heaps, {} held, {} free ({} heaps under a quarter held, {} free in them); for copies of title memory {} \
+         heaps, {} held, {} free ({} under a quarter held, {} free in them); for streamed geometry's chunks {} heaps, \
+         {} held, {} free ({} under a quarter held, {} free in them; chunks with memory {} for pieces {} live, {} \
+         resting and {} in buffers of their own; {} chunks moved into fuller heaps since the start, {} MB); for ray \
+         tracing's chunks (positions, structures) {} heaps, {} held, {} free ({} under a quarter held, {} free in \
+         them)",
         general[0],
         mb(general[1]),
         mb(general[2]),
@@ -491,6 +562,22 @@ fn attribution() {
         mb(copies[2]),
         copies[3],
         mb(copies[4]),
+        tiles[0],
+        mb(tiles[1]),
+        mb(tiles[2]),
+        tiles[3],
+        mb(tiles[4]),
+        mb(crate::sparse::geometry_held()),
+        mb(pieces),
+        mb(resting),
+        mb(own_pieces),
+        moved,
+        mb(moved_bytes),
+        fixed[0],
+        mb(fixed[1]),
+        mb(fixed[2]),
+        fixed[3],
+        mb(fixed[4]),
     );
 }
 

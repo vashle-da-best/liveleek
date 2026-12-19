@@ -683,6 +683,10 @@ impl Drop for Live {
 /// Changes of the host copies buffer views find by address: a count, and
 /// the last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Buffer-copy-only subset of [`SEQ`]: texture-object/mip events call
+/// [`texture_changed`] so draw-side buffer memos (`crate::draw::Memo`,
+/// `input_buffers`) stay warm across texture streaming churn.
+static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// The host copy that answers for addresses in `[start, end)` may be
@@ -692,8 +696,21 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    changed_impl(start, end, true);
+}
+
+/// Texture-only variant of [`changed`]: invalidates staged texture/mip views
+/// at `[start, end)` and advances [`seq`] without bumping [`buffer_seq`].
+pub(crate) fn texture_changed(start: u64, end: u64) {
+    changed_impl(start, end, false);
+}
+
+fn changed_impl(start: u64, end: u64, affects_buffers: bool) {
     if end <= start {
         return;
+    }
+    if affects_buffers {
+        BUFFER_SEQ.fetch_add(1, SeqCst);
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -795,11 +812,18 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
-/// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
-/// `find` taken while it was this count is what `find` gives while it still
-/// is.
+/// The count of changes told ([`changed`] and [`texture_changed`]): an answer
+/// of `crate::shadow`'s `find` taken while it was this count is what `find`
+/// gives while it still is.
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
+}
+
+/// The count of buffer-affecting changes told ([`changed`]): stays unchanged
+/// across texture-only invalidations ([`texture_changed`]) so buffer memos
+/// (`crate::draw`'s `Memo` and `input_buffers`) stay hot during texture streaming.
+pub(crate) fn buffer_seq() -> u64 {
+    BUFFER_SEQ.load(SeqCst)
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`

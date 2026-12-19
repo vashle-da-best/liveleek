@@ -11,7 +11,7 @@
 //! the resolving list has run (`crate::list` `resolve_queries`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};
@@ -244,6 +244,49 @@ struct Chunk {
 // read once the list has run.
 unsafe impl Send for Chunk {}
 
+const MAX_POOLED_CHUNKS: usize = 32;
+static CHUNK_POOL: ChunkPool<Chunk> = ChunkPool::new();
+
+/// Lock-minimal pool of host occlusion query chunks (`ID3D12QueryHeap` + mapped
+/// readback buffer) shared across `HostList` resets and drops so new command
+/// lists reuse idle driver resources instead of allocating new query heaps
+/// mid-frame.
+struct ChunkPool<T> {
+    idle: Mutex<Vec<T>>,
+}
+
+impl<T> ChunkPool<T> {
+    const fn new() -> Self {
+        Self { idle: Mutex::new(Vec::new()) }
+    }
+
+    fn acquire(&self, make: impl FnOnce() -> Option<T>) -> Option<T> {
+        let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        // Run driver resource creation outside the pool lock.
+        idle.or_else(make)
+    }
+
+    fn release(&self, chunks: &mut Vec<T>) {
+        if chunks.is_empty() {
+            return;
+        }
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let room = MAX_POOLED_CHUNKS.saturating_sub(idle.len());
+            let keep = chunks.len().min(room);
+            idle.extend(chunks.drain(chunks.len() - keep..));
+        }
+        // Drop any excess driver resources outside the pool lock.
+        chunks.clear();
+    }
+}
+
+impl Drop for Queries {
+    fn drop(&mut self) {
+        CHUNK_POOL.release(&mut self.chunks);
+    }
+}
+
 /// A title query open on a host list.
 pub(crate) struct Open {
     answers: Arc<Answers>,
@@ -312,7 +355,7 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            match CHUNK_POOL.acquire(chunk) {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -602,13 +645,15 @@ pub(crate) fn close(list: &crate::host::HostList) {
     }
 }
 
-/// `list` is reset: its slots are free, the answers it held let go.
+/// `list` is reset: its slots are free, the answers it held let go, and any
+/// query chunks return to the shared pool for reuse by other lists.
 pub(crate) fn reset(list: &crate::host::HostList) {
     let mut q = list.queries().state();
     q.used = 0;
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    CHUNK_POOL.release(&mut q.chunks);
     list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
 }

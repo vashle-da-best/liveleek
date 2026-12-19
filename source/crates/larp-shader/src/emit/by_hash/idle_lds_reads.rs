@@ -56,5 +56,8 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    // Reads seen out of the group's memory on a host (Aftermath LDS fault), each from lanes
+    // outside EXEC: CS_CullWaterPatchesUsingCalmingInfo and plane-shot (funk-larp@f20572e4).
     0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
+    0xbad01f53f53248e5, // plane-shot
 ]

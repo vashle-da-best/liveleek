@@ -4,6 +4,63 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(feature = "pgo-flush")]
+fn start_pgo_flusher() {
+    use std::ffi::{CStr, CString};
+    use std::path::PathBuf;
+
+    unsafe extern "C" {
+        fn __llvm_profile_get_filename() -> *const std::ffi::c_char;
+        fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
+        fn __llvm_profile_write_file() -> i32;
+    }
+
+    // Resolve the directory baked by `-Cprofile-generate=<dir>` (or `LLVM_PROFILE_FILE`)
+    // before overriding the filename. Writing repeatedly to the default `%m` filename
+    // triggers compiler-rt online merge (`mem += disk`) which doubles counters on every
+    // flush and overflows u64 after ~32 minutes. Writing to a fresh temp file and
+    // renaming avoids online merge and keeps the last clean snapshot atomic on exit.
+    let dir: PathBuf = unsafe {
+        let raw = __llvm_profile_get_filename();
+        if !raw.is_null() {
+            let s = CStr::from_ptr(raw).to_string_lossy();
+            Path::new(s.as_ref())
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."))
+        } else {
+            PathBuf::from(".")
+        }
+    };
+    let pid = std::process::id();
+    let final_path = dir.join(format!("larp_{pid}.profraw"));
+    let tmp_path = dir.join(format!("larp_{pid}.tmp.profraw"));
+    let Ok(ctmp) = CString::new(tmp_path.to_string_lossy().as_bytes()) else {
+        tracing::warn!("pgo: profile path contains NUL; periodic flush disabled");
+        return;
+    };
+    // Redirect atexit / future writes away from the `%m` filename immediately.
+    unsafe { __llvm_profile_set_filename(ctmp.as_ptr()) };
+
+    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let _ = std::fs::remove_file(&tmp_path);
+            // SAFETY: `ctmp` stays alive for the lifetime of this thread and
+            // `libclang_rt.profile` is linked when built with `-Cprofile-generate`.
+            let rc = unsafe {
+                __llvm_profile_set_filename(ctmp.as_ptr());
+                __llvm_profile_write_file()
+            };
+            if rc == 0 {
+                let _ = std::fs::rename(&tmp_path, &final_path);
+            }
+            tracing::info!(rc, path = %final_path.display(), "pgo: flushed llvm profile snapshot");
+        }
+    });
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -14,6 +71,8 @@ pub fn run(
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
+    #[cfg(feature = "pgo-flush")]
+    start_pgo_flusher();
     use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};

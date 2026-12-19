@@ -109,6 +109,8 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod compact;
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -986,6 +988,24 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// OMM array GPU addresses linked into each geometry when this BLAS was built (empty when none).
+    omm_arrays: Vec<u64>,
+    /// The opacity micromap arrays this bottom level was built with.
+    omms: Option<Arc<Omms>>,
+}
+
+/// The opacity micromap arrays a bottom level was built with.
+struct Omms(#[allow(dead_code)] Vec<ID3D12Resource>);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Omms {}
+// SAFETY: as above.
+unsafe impl Sync for Omms {}
+
+impl Omms {
+    fn of(links: &[Option<crate::rt_omm_bake::OmmLink>]) -> Option<Arc<Omms>> {
+        let arrays: Vec<ID3D12Resource> = links.iter().flatten().map(|l| l.array.clone()).collect();
+        (!arrays.is_empty()).then(|| Arc::new(Omms(arrays)))
+    }
 }
 
 impl Structure {
@@ -1087,7 +1107,7 @@ static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 /// What the instance pass reads of a bottom level, with the chunks of its span (what a top
 /// level built over it holds of its memory); `None` for a top level.
 #[allow(clippy::type_complexity)]
-fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)> {
+fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>, usize)> {
     use windows::core::Interface;
     (!s.top).then(|| {
         (
@@ -1095,6 +1115,7 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
             s.resource.as_raw() as usize,
             s.range.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize),
             s.span.as_ref().map(|p| p.chunks()),
+            s.omms.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize),
         )
     })
 }
@@ -1102,10 +1123,12 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 /// Maps `s` at `at`.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     let new = bottom(&s);
+    let new_omms = (!s.top).then(|| s.omm_arrays.clone());
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
-    if new != old.as_ref().and_then(bottom) {
+    let old_omms = old.as_ref().filter(|o| !o.top).map(|o| &o.omm_arrays);
+    if new != old.as_ref().and_then(bottom) || new_omms.as_ref() != old_omms {
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
 }
@@ -1190,10 +1213,71 @@ static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::new(None);
+/// Timestamp (ms) when `live()` was last read for a TLAS build.
+static LAST_TLAS_MS: AtomicU64 = AtomicU64::new(0);
+/// Counter of stale or idle `LIVE` snapshots retired by [`trim_live_tables`].
+static LIVE_TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+fn rt_trim_live_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_RT_TRIM_LIVE").is_none() || larp_core::switch::on("LARP_RT_TRIM_LIVE")
+    })
+}
+
+fn should_trim_live_table(
+    made_at: u64,
+    current_bottoms: u64,
+    last_tlas_ms: u64,
+    now_ms: u64,
+    pressured: bool,
+) -> bool {
+    made_at != current_bottoms || (pressured && now_ms.saturating_sub(last_tlas_ms) >= 2_000)
+}
+
+/// Drops a stale or idle cached bottom-level [`Live`] snapshot through
+/// [`crate::host::retire`] so unreferenced BLAS `Lease`s, `Span`s, and `Omms`
+/// return to VRAM promptly during `host::sweep()`.
+pub(crate) fn trim_live_tables(now_ms: u64, pressured: bool) -> bool {
+    if !rt_trim_live_enabled() {
+        return false;
+    }
+    let current_bottoms = BOTTOMS.load(Ordering::Acquire);
+    let last_tlas = LAST_TLAS_MS.load(Ordering::Relaxed);
+    let needs_trim = {
+        let guard = LIVE.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|(made_at, _)| {
+            should_trim_live_table(*made_at, current_bottoms, last_tlas, now_ms, pressured)
+        })
+    };
+    if !needs_trim {
+        return false;
+    }
+    let taken = {
+        let mut guard = LIVE.write().unwrap_or_else(|e| e.into_inner());
+        let current_bottoms = BOTTOMS.load(Ordering::Acquire);
+        let last_tlas = LAST_TLAS_MS.load(Ordering::Relaxed);
+        if guard.as_ref().is_some_and(|(made_at, _)| {
+            should_trim_live_table(*made_at, current_bottoms, last_tlas, now_ms, pressured)
+        }) {
+            guard.take().map(|(_, live)| live)
+        } else {
+            None
+        }
+    };
+    if let Some(stale) = taken {
+        LIVE_TRIMMED.fetch_add(1, Ordering::Relaxed);
+        crate::host::retire(stale);
+        true
+    } else {
+        false
+    }
+}
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
+    LAST_TLAS_MS.store(crate::host::now_ms(), Ordering::Relaxed);
     let at_fast = BOTTOMS.load(Ordering::Acquire);
     if let Some((made_at, live)) = LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
         && *made_at == at_fast
@@ -1201,7 +1285,7 @@ fn live() -> Arc<Live> {
         return live.clone();
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, buffers, leases, spans, ranges) = {
+    let (at, table, offsets, buffers, leases, spans, omms, ranges) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1219,6 +1303,7 @@ fn live() -> Arc<Live> {
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
         let mut leases = Vec::with_capacity(cap);
         let mut spans = Vec::with_capacity(cap);
+        let mut omms = Vec::new();
         let mut ranges = Vec::with_capacity(cap);
         if let Some(m) = m.as_ref() {
             for (&address, s) in m.iter() {
@@ -1236,18 +1321,21 @@ fn live() -> Arc<Live> {
                 if let Some(span) = &s.span {
                     spans.push(span.clone());
                 }
+                if let Some(o) = &s.omms {
+                    omms.push(o.clone());
+                }
                 if let Some(range) = &s.range {
                     ranges.push(range.clone());
                 }
             }
         }
-        (at, table, offsets, buffers, leases, spans, ranges)
+        (at, table, offsets, buffers, leases, spans, omms, ranges)
     };
     let live = Arc::new(Live {
         table,
         offsets,
         ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        holds: Arc::new(Holds { buffers, leases, spans, omms }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
@@ -1268,6 +1356,8 @@ struct Holds {
     leases: Vec<Arc<Lease>>,
     #[allow(dead_code)]
     spans: Vec<Arc<Span>>,
+    #[allow(dead_code)]
+    omms: Vec<Arc<Omms>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -1312,6 +1402,16 @@ fn ended(at: u64, gone: Option<Structure>) {
     if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
         crate::host::retire_release(0, old);
         bump_heap_structures_gen();
+    }
+    if gone.as_ref().is_some_and(|s| !s.top) {
+        forget_deferred_omm(at);
+        let mut retired = Vec::new();
+        crate::rt_omm_bake::take_blas_omms(at, &mut retired);
+        crate::rt_omm_bake::clear_blas_sources(at);
+        crate::rt_omm_bake::clear_non_opaque_rehyd_blas(at);
+        if !retired.is_empty() {
+            crate::host::retire(retired);
+        }
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1473,6 +1573,8 @@ struct Lease {
     resource: ID3D12Resource,
     /// The range's card address.
     gpu: u64,
+    /// Exclusive ownership state between in-place rebuild and GPU compaction.
+    used: compact::Use,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -1511,7 +1613,7 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        Some(Lease { slab: id, at, len, resource, gpu, used: compact::Use::new() })
     }
 }
 
@@ -2294,13 +2396,18 @@ fn check_in_place(at: u64, got: &[u8]) {
 }
 
 /// One structure of a call, as the host builds it.
+#[derive(Clone)]
 struct Job {
     dest: u64,
     top: bool,
     flags: u32,
     count: u32,
+    /// True when this job was pulled from `DEFERRED_OMM` for a post-rehydrate OMM rebuild.
+    deferred: bool,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    /// Bottom level: non-opaque geometries eligible for OMM lookup `(geom_index, title_vb, quantised, title_stride, vfmt)`.
+    omm_geoms: Vec<(usize, u64, bool, u32, u32)>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
     decodes: Vec<(usize, (u64, u64), u32, bool)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
@@ -2355,12 +2462,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let mut rebuild_bytes = 0u64;
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
+            forget_deferred_omm(job.dest);
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -2371,16 +2480,28 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let standing = (job.flags & 0x20 != 0)
                 .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
                 .flatten();
+            let missing_blas = !job.top && (job.flags & 0x20 != 0) && standing.is_none();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
+            let scratch_need = if standing.is_some() {
+                job.info.UpdateScratchDataSizeInBytes
+            } else {
+                job.info.ScratchDataSizeInBytes
+            };
+            let rebuild = missing_blas.then_some((&mut rebuild_bytes, job.info.UpdateScratchDataSizeInBytes));
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches, scratch_need, rebuild) else {
+                continue;
+            };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
-            job.scratch = Some(scratch);
+            job.scratch = match scratch {
+                TitleScratchChoice::Title(s) => Some(s),
+                TitleScratchChoice::Local => None,
+            };
             jobs.push(job);
         }
     }
@@ -2398,7 +2519,39 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+enum TitleScratchChoice {
+    Title((u64, u64)),
+    Local,
+}
+
+/// Reserve a disjoint slice of the command-list layer scratch buffer for a
+/// promoted BLAS update whose title scratch slice only fits a refit
+/// (adapted from vodka#3863). Never extends the title range into the next job;
+/// bounds transient cost to 16 MiB per build and 64 MiB per `built` call.
+fn reserve_rebuild(gpu: u64, range: u64, full: u64, update: u64, reserved: &mut u64) -> bool {
+    const MAX_BUILD: u64 = 16 * 1024 * 1024;
+    const MAX_BATCH: u64 = 64 * 1024 * 1024;
+    let largest = full.max(update);
+    if gpu == 0 || !gpu.is_multiple_of(256) || range == 0 || range >= full || largest > MAX_BUILD {
+        return false;
+    }
+    let Some(next) = reserved.checked_add(largest.next_multiple_of(256)) else {
+        return false;
+    };
+    if next > MAX_BATCH {
+        return false;
+    }
+    *reserved = next;
+    true
+}
+
+fn title_scratch(
+    dest: u64,
+    at: u64,
+    all: &[u64],
+    need: u64,
+    rebuild: Option<(&mut u64, u64)>,
+) -> Option<TitleScratchChoice> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2425,8 +2578,13 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     if !gpu.is_multiple_of(256) {
         return refuse(C_SCRATCH_UNALIGNED);
     }
+    if let Some((reserved, update)) = rebuild
+        && reserve_rebuild(gpu, range, need, update, reserved)
+    {
+        return Some(TitleScratchChoice::Local);
+    }
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((gpu, range))
+    Some(TitleScratchChoice::Title((gpu, range)))
 }
 
 /// The compacted-size asks of the 80-byte build description at `d`: its post-build
@@ -2485,11 +2643,23 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
+        let copy_start = COPIES.with(|c| c.borrow().len());
         if let Some(mut job) = job(dest, d + 8) {
             job.flags = effective_build_flags(job.top, job.flags & !PERFORM_UPDATE);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
+            if !job.top && !job.omm_geoms.is_empty() && larp_shader::emit::rt_omm_bake_enabled() {
+                let rehyd_geoms: Vec<u32> = job.omm_geoms.iter().map(|g| g.0 as u32).collect();
+                crate::rt_omm_bake::mark_non_opaque_rehyd_blas(job.dest, rehyd_geoms);
+                let ranges: Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)> = COPIES.with(|c| {
+                    c.borrow()[copy_start..]
+                        .iter()
+                        .map(|(copy, at, len)| (Arc::downgrade(copy), *at, *len))
+                        .collect()
+                });
+                remember_deferred_omm(&job, ranges, std::iter::empty());
+            }
             jobs.push(job);
         }
     }
@@ -2554,6 +2724,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
+        let (omm_arrays, omms) = (from.omm_arrays.clone(), from.omms.clone());
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2611,6 +2782,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
+            #[cfg(not(feature = "diagnostics"))]
+            l.note_program(|| format!("rt copy_positions [quads={quads} groups={groups}]"));
             // SAFETY: an open list; the pool lives as long as the process, both ranges while
             // the list holds them.
             unsafe {
@@ -2654,6 +2827,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                omm_arrays,
+                omms,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2693,7 +2868,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         top,
         flags,
         count,
+        deferred: false,
         geometries: Vec::new(),
+        omm_geoms: Vec::new(),
         decodes: Vec::new(),
         positions: Vec::new(),
         transforms: Vec::new(),
@@ -2723,8 +2900,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             return refuse(Refusal::Alignment);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
-        #[cfg(feature = "diagnostics")]
-        {
+        let want_tlas_obs = larp_shader::emit::rt_omm_bake_enabled()
+            && crate::rt_omm_bake::has_non_opaque_rehyd_blases();
+        if cfg!(feature = "diagnostics") || want_tlas_obs {
             let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
             // SAFETY: plain data of that many bytes.
             let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
@@ -2732,16 +2910,23 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             // what the build reads, also when the ring member is a buffer the GPU
             // owns (its shader writes come after the build): not a stale read.
             if crate::host::read_title(at as *const u8, bytes) {
-                job.described = d;
+                if want_tlas_obs {
+                    crate::rt_omm_bake::observe_tlas_instances(dest, count, bytes);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    job.described = d;
+                }
             }
         }
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
     let mut copies = Vec::new();
+    let omm_enabled = larp_shader::emit::rt_omm_bake_enabled();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
+            Ok((g, decode, positions, transform, omm_geom, seen)) => {
                 if let Some((source, triangles, swap)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap));
                 }
@@ -2752,6 +2937,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
                 }
                 if let Some((at, bytes)) = transform {
                     job.transforms.push((job.geometries.len(), at, bytes));
+                }
+                if omm_enabled && (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0 {
+                    job.omm_geoms.push((job.geometries.len(), omm_geom.0, omm_geom.1, omm_geom.2, omm_geom.3));
                 }
                 job.geometries.push(g);
                 #[cfg(feature = "diagnostics")]
@@ -2764,6 +2952,44 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
     Some(job)
+}
+
+fn prebuild_with_omm_headroom(
+    device: &ID3D12Device5,
+    top: bool,
+    flags: u32,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    instances: u64,
+    stand_in: u64,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    let inputs = host_inputs(top, flags, count, geometries, instances);
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    if info.ResultDataMaxSizeInBytes > 0
+        && !top
+        && larp_shader::emit::rt_omm_bake_enabled()
+        && crate::rt_hw::tier_1_2_supported(device)
+        && geometries
+            .iter()
+            .any(|g| (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0)
+    {
+        let omm_pin = build_synthetic_omm_pin(geometries, stand_in);
+        let omm_inputs = host_inputs(false, flags & !0x20, count, &omm_pin.descs, 0);
+        let mut omm_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: `omm_pin` descriptors live through the call; D3D12 reads no address.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&omm_inputs, &mut omm_info) };
+        if omm_info.ResultDataMaxSizeInBytes > 0 {
+            info.ResultDataMaxSizeInBytes =
+                info.ResultDataMaxSizeInBytes.max(omm_info.ResultDataMaxSizeInBytes);
+            info.ScratchDataSizeInBytes =
+                info.ScratchDataSizeInBytes.max(omm_info.ScratchDataSizeInBytes);
+            info.UpdateScratchDataSizeInBytes =
+                info.UpdateScratchDataSizeInBytes.max(omm_info.UpdateScratchDataSizeInBytes);
+        }
+    }
+    info
 }
 
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
@@ -2782,9 +3008,15 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = prebuild_with_omm_headroom(
+        &ready.device,
+        job.top,
+        job.flags & !0x20,
+        job.count,
+        &geometries,
+        instances,
+        stand_in,
+    );
 }
 
 thread_local! {
@@ -2989,10 +3221,15 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = prebuild_with_omm_headroom(
+            &ready.device,
+            h.top,
+            h.flags,
+            h.count,
+            &geometries,
+            instances,
+            stand_in,
+        );
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3032,6 +3269,7 @@ fn geometry(
         Option<((u64, u64), u32, bool)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
+        (u64, bool, u32, u32),
         Seen,
     ),
     Refusal,
@@ -3132,7 +3370,7 @@ fn geometry(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, seen))
+    Ok((desc, decode, positions, transform_bytes, (vb, quantised, stride as u32, vertex_format), seen))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -3227,7 +3465,19 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let built_dests: Vec<u64> = jobs.iter().map(|j| j.dest).collect();
+        let mut passes = record_jobs(ready, l, state, jobs, rehydrate);
+        if !rehydrate
+            && larp_shader::emit::rt_omm_bake_enabled()
+            && crate::rt_hw::tier_1_2_supported(&ready.device)
+        {
+            let deferred = take_deferred_omm_jobs(ready, l, &built_dests);
+            if !deferred.is_empty() {
+                crate::rt_omm_bake::note_deferred_rebuild();
+                passes |= record_jobs(ready, l, state, deferred, true);
+            }
+            maybe_log_omm_summary();
+        }
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3236,6 +3486,701 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     if done.is_none() {
         C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Maximum pending `DEFERRED_OMM` BLAS entries retained (LRU eviction).
+const MAX_DEFERRED_OMM_BUILDS: usize = 2048;
+/// Maximum consecutive deferred shadow-range validation failures before pruning an entry.
+const MAX_DEFERRED_VALIDATION_FAILURES: u8 = 4;
+/// Maximum event-driven re-arms per geometry after failing to link once tried.
+const MAX_DEFERRED_REARMS_PER_GEOM: u8 = 3;
+
+struct DeferredOmmEntry {
+    job: Job,
+    ranges: Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>,
+    linked: std::collections::BTreeSet<u32>,
+    tried: std::collections::BTreeSet<u32>,
+    rearms: BTreeMap<u32, u8>,
+    validation_failures: u8,
+}
+
+impl DeferredOmmEntry {
+    fn has_eligible_unlinked_vertex(&self, vb: u64, max_rearms: u8) -> bool {
+        self.job.omm_geoms.iter().any(|&(geom, g_vb, ..)| {
+            let g = geom as u32;
+            g_vb == vb
+                && !self.linked.contains(&g)
+                && (!self.tried.contains(&g) || self.rearms.get(&g).copied().unwrap_or(0) < max_rearms)
+        })
+    }
+
+    fn rearm_all(&mut self, max_rearms: u8) {
+        let rearms = &mut self.rearms;
+        self.tried.retain(|&g| {
+            let count = rearms.entry(g).or_insert(0);
+            if *count >= max_rearms {
+                true
+            } else {
+                *count += 1;
+                false
+            }
+        });
+    }
+
+    fn rearm_for_vb(&mut self, vb: u64, max_rearms: u8) {
+        let rearms = &mut self.rearms;
+        for &(geom, g_vb, ..) in &self.job.omm_geoms {
+            if g_vb != vb {
+                continue;
+            }
+            let g = geom as u32;
+            if self.tried.contains(&g) {
+                let count = rearms.entry(g).or_insert(0);
+                if *count < max_rearms {
+                    *count += 1;
+                    self.tried.remove(&g);
+                }
+            }
+        }
+    }
+
+    fn ready_unlinked_untried_geoms_with(
+        &self,
+        mut has_conflict: impl FnMut(u64, u32) -> bool,
+        mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+        mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+    ) -> Vec<u32> {
+        let dest = self.job.dest;
+        let mut ready = Vec::new();
+        for &(g, title_vb, quantised, title_stride, _) in &self.job.omm_geoms {
+            let g_u32 = g as u32;
+            if self.linked.contains(&g_u32) || self.tried.contains(&g_u32) {
+                continue;
+            }
+            if deferred_geom_source_ready_with(
+                dest,
+                g,
+                title_vb,
+                quantised,
+                title_stride,
+                &mut has_conflict,
+                &mut has_rt_mat,
+                &mut has_vertex,
+            ) {
+                ready.push(g_u32);
+            }
+        }
+        ready
+    }
+}
+
+#[derive(Default)]
+struct DeferredOmmStore {
+    builds: std::collections::HashMap<u64, DeferredOmmEntry>,
+    by_vertex: BTreeMap<u64, Vec<u64>>,
+    order: std::collections::VecDeque<u64>,
+}
+
+impl DeferredOmmStore {
+    fn unlink_by_vertex(&mut self, dest: u64, job: &Job) {
+        for &(_, vb, _, _, _) in &job.omm_geoms {
+            if let Some(list) = self.by_vertex.get_mut(&vb) {
+                list.retain(|&d| d != dest);
+                if list.is_empty() {
+                    self.by_vertex.remove(&vb);
+                }
+            }
+        }
+    }
+
+    fn remove_dest(&mut self, dest: u64) -> Option<DeferredOmmEntry> {
+        let removed = self.builds.remove(&dest)?;
+        self.unlink_by_vertex(dest, &removed.job);
+        self.order.retain(|&d| d != dest);
+        Some(removed)
+    }
+
+    fn insert_with_cap(
+        &mut self,
+        job: Job,
+        ranges: Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>,
+        initial_linked: impl IntoIterator<Item = u32>,
+        cap: usize,
+    ) {
+        let dest = job.dest;
+        self.remove_dest(dest);
+        if cap > 0 {
+            while self.builds.len() >= cap {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some(evicted) = self.builds.remove(&oldest) {
+                    self.unlink_by_vertex(oldest, &evicted.job);
+                }
+            }
+        }
+        for &(_, vb, _, _, _) in &job.omm_geoms {
+            if vb == 0 {
+                continue;
+            }
+            let list = self.by_vertex.entry(vb).or_default();
+            if !list.contains(&dest) {
+                list.push(dest);
+            }
+        }
+        self.builds.insert(
+            dest,
+            DeferredOmmEntry {
+                job,
+                ranges,
+                linked: initial_linked.into_iter().collect(),
+                tried: std::collections::BTreeSet::new(),
+                rearms: BTreeMap::new(),
+                validation_failures: 0,
+            },
+        );
+        self.order.push_back(dest);
+    }
+
+    fn record_linked(&mut self, dest: u64, linked: &[u32]) {
+        if let Some(entry) = self.builds.get_mut(&dest) {
+            for &g in linked {
+                entry.linked.insert(g);
+                entry.tried.remove(&g);
+            }
+        }
+    }
+
+    fn record_validation_success(&mut self, dest: u64, tried_geoms: &[u32]) {
+        if let Some(entry) = self.builds.get_mut(&dest) {
+            entry.validation_failures = 0;
+            entry.tried.extend(tried_geoms.iter().copied());
+        }
+    }
+
+    fn record_validation_failure(&mut self, dest: u64) -> bool {
+        let Some(entry) = self.builds.get_mut(&dest) else {
+            return false;
+        };
+        entry.validation_failures = entry.validation_failures.saturating_add(1);
+        if entry.validation_failures >= MAX_DEFERRED_VALIDATION_FAILURES {
+            self.remove_dest(dest);
+            true
+        } else {
+            self.order.retain(|&d| d != dest);
+            self.order.push_back(dest);
+            false
+        }
+    }
+
+    fn select_pending_blas_with(
+        &mut self,
+        dest: u64,
+        mut has_conflict: impl FnMut(u64, u32) -> bool,
+        mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+        mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+    ) -> Vec<u32> {
+        let Some(entry) = self.builds.get_mut(&dest) else {
+            return Vec::new();
+        };
+        entry.rearm_all(MAX_DEFERRED_REARMS_PER_GEOM);
+        entry.ready_unlinked_untried_geoms_with(&mut has_conflict, &mut has_rt_mat, &mut has_vertex)
+    }
+
+    fn select_pending_vb_with(
+        &mut self,
+        dest: u64,
+        vb: u64,
+        mut has_conflict: impl FnMut(u64, u32) -> bool,
+        mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+        mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+    ) -> Vec<u32> {
+        let Some(entry) = self.builds.get_mut(&dest) else {
+            return Vec::new();
+        };
+        entry.rearm_for_vb(vb, MAX_DEFERRED_REARMS_PER_GEOM);
+        entry.ready_unlinked_untried_geoms_with(&mut has_conflict, &mut has_rt_mat, &mut has_vertex)
+    }
+
+    fn rotate_probe_ready_with(
+        &mut self,
+        skip_dests: &[u64],
+        budget: usize,
+        dests: &mut Vec<(u64, Vec<u32>)>,
+        mut has_conflict: impl FnMut(u64, u32) -> bool,
+        mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+        mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+    ) {
+        if dests.len() >= budget || self.order.is_empty() {
+            return;
+        }
+        let probe_limit = budget.min(self.order.len());
+        for _ in 0..probe_limit {
+            if dests.len() >= budget {
+                break;
+            }
+            let Some(d) = self.order.pop_front() else {
+                break;
+            };
+            let Some(entry) = self.builds.get(&d) else {
+                continue;
+            };
+            self.order.push_back(d);
+            if skip_dests.contains(&d) || dests.iter().any(|&(cand, _)| cand == d) {
+                continue;
+            }
+            let ready_geoms = entry.ready_unlinked_untried_geoms_with(
+                &mut has_conflict,
+                &mut has_rt_mat,
+                &mut has_vertex,
+            );
+            if !ready_geoms.is_empty() {
+                dests.push((d, ready_geoms));
+            }
+        }
+    }
+}
+
+fn validate_deferred_ranges_with<T>(
+    ranges: &[(std::sync::Weak<T>, u64, u64)],
+    mut find: impl FnMut(u64, u64) -> Option<(Arc<T>, u64)>,
+) -> Option<Vec<(Arc<T>, u64, u64)>> {
+    let mut upgraded = Vec::with_capacity(ranges.len());
+    for (weak, at, len) in ranges {
+        let stored = weak.upgrade()?;
+        let (found, left) = find(*at, *len)?;
+        if left < *len || !Arc::ptr_eq(&found, &stored) {
+            return None;
+        }
+        upgraded.push((stored, *at, *len));
+    }
+    Some(upgraded)
+}
+
+static DEFERRED_OMM: Mutex<Option<DeferredOmmStore>> = Mutex::new(None);
+static OMM_NON_OPAQUE_REHYD: AtomicU64 = AtomicU64::new(0);
+static OMM_NON_OPAQUE_BUILT: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_STATIC: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_UPDATABLE: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_UPDATE: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_COMPACTABLE: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_UNIQUE_STATIC_DESTS: AtomicU64 = AtomicU64::new(0);
+static OMM_BUILT_UNIQUE_ALL_DESTS: AtomicU64 = AtomicU64::new(0);
+static OMM_JOIN_HIT: AtomicU64 = AtomicU64::new(0);
+static OMM_JOIN_MISS: AtomicU64 = AtomicU64::new(0);
+static OMM_PREPARE_NONE: AtomicU64 = AtomicU64::new(0);
+static OMM_COMPUTE_ILLEGAL: AtomicU64 = AtomicU64::new(0);
+static OMM_NO_FIT: AtomicU64 = AtomicU64::new(0);
+
+const MAX_BUILT_UNIQUE_DESTS: usize = 4096;
+
+#[derive(Default)]
+struct BuiltUniqueDests {
+    all: crate::host::FastMap<u64, ()>,
+    static_only: crate::host::FastMap<u64, ()>,
+}
+
+fn record_built_non_opaque_telemetry(dest: u64, flags: u32) {
+    let allow_update = (flags & 0x1) != 0;
+    let allow_compaction = (flags & ALLOW_COMPACTION) != 0;
+    let perform_update = (flags & 0x20) != 0;
+    let is_static = (flags & (0x1 | 0x20)) == 0;
+    if is_static {
+        OMM_BUILT_STATIC.fetch_add(1, Ordering::Relaxed);
+    } else if allow_update && !perform_update {
+        OMM_BUILT_UPDATABLE.fetch_add(1, Ordering::Relaxed);
+    }
+    if perform_update {
+        OMM_BUILT_UPDATE.fetch_add(1, Ordering::Relaxed);
+    }
+    if allow_compaction {
+        OMM_BUILT_COMPACTABLE.fetch_add(1, Ordering::Relaxed);
+    }
+    static ALL_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static STATIC_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ALL_FULL.load(Ordering::Relaxed) || (is_static && !STATIC_FULL.load(Ordering::Relaxed)) {
+        static UNIQUE: Mutex<Option<BuiltUniqueDests>> = Mutex::new(None);
+        let mut guard = UNIQUE.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(BuiltUniqueDests::default);
+        if !ALL_FULL.load(Ordering::Relaxed) {
+            if set.all.len() < MAX_BUILT_UNIQUE_DESTS {
+                if set.all.insert(dest, ()).is_none() {
+                    OMM_BUILT_UNIQUE_ALL_DESTS.store(set.all.len() as u64, Ordering::Relaxed);
+                    if set.all.len() >= MAX_BUILT_UNIQUE_DESTS {
+                        ALL_FULL.store(true, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                ALL_FULL.store(true, Ordering::Relaxed);
+            }
+        }
+        if is_static && !STATIC_FULL.load(Ordering::Relaxed) {
+            if set.static_only.len() < MAX_BUILT_UNIQUE_DESTS {
+                if set.static_only.insert(dest, ()).is_none() {
+                    OMM_BUILT_UNIQUE_STATIC_DESTS
+                        .store(set.static_only.len() as u64, Ordering::Relaxed);
+                    if set.static_only.len() >= MAX_BUILT_UNIQUE_DESTS {
+                        STATIC_FULL.store(true, Ordering::Relaxed);
+                    }
+                }
+            } else {
+                STATIC_FULL.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn omm_join_counts() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, usize) {
+    let deferred_queued = DEFERRED_OMM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |s| s.builds.len());
+    (
+        OMM_NON_OPAQUE_REHYD.load(Ordering::Relaxed),
+        OMM_NON_OPAQUE_BUILT.load(Ordering::Relaxed),
+        OMM_BUILT_STATIC.load(Ordering::Relaxed),
+        OMM_BUILT_UPDATABLE.load(Ordering::Relaxed),
+        OMM_BUILT_UPDATE.load(Ordering::Relaxed),
+        OMM_BUILT_COMPACTABLE.load(Ordering::Relaxed),
+        OMM_BUILT_UNIQUE_STATIC_DESTS.load(Ordering::Relaxed),
+        OMM_BUILT_UNIQUE_ALL_DESTS.load(Ordering::Relaxed),
+        OMM_JOIN_HIT.load(Ordering::Relaxed),
+        OMM_JOIN_MISS.load(Ordering::Relaxed),
+        OMM_PREPARE_NONE.load(Ordering::Relaxed),
+        OMM_COMPUTE_ILLEGAL.load(Ordering::Relaxed),
+        OMM_NO_FIT.load(Ordering::Relaxed),
+        deferred_queued,
+    )
+}
+
+fn maybe_log_omm_summary() {
+    static LAST_SECS: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let prev = LAST_SECS.load(Ordering::Relaxed);
+    let interval = if crate::rt_omm_bake::omm_diag() { 5 } else { 30 };
+    if elapsed.saturating_sub(prev) < interval {
+        return;
+    }
+    if LAST_SECS
+        .compare_exchange(prev, elapsed, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        let (total, ia, mesh, bindless) = crate::rt_omm_bake::vertex_source_counts();
+        let (
+            non_opaque_rehyd,
+            non_opaque_built,
+            built_static,
+            built_updatable,
+            built_update,
+            built_compactable,
+            unique_static_dests,
+            unique_all_dests,
+            join_hit,
+            join_miss,
+            prep_none,
+            cmp_illegal,
+            no_fit,
+            deferred_queued,
+        ) = omm_join_counts();
+        #[cfg(feature = "diagnostics")]
+        let rt_inst_misses = made().map_or(0, |r| {
+            const _: () = assert!(larp_shader::emit::sites::RT_COUNTS < COUNTS_DWORDS);
+            // SAFETY: `counts_data` is the persistent mapping of `Ready::counts`.
+            unsafe {
+                std::ptr::read_volatile(
+                    (r.counts_data as *const u32).add(larp_shader::emit::sites::RT_COUNTS as usize),
+                )
+            }
+        });
+        #[cfg(not(feature = "diagnostics"))]
+        let rt_inst_misses = 0u32;
+        let rt_c_larger = C[C_LARGER].load(Ordering::Relaxed);
+        let rt_x_arrays_refused = POS[X_ARRAYS_REFUSED].load(Ordering::Relaxed);
+        let rt_h_none_shown = H[H_NONE_SHOWN].load(Ordering::Relaxed);
+        tracing::info!(
+            total,
+            ia,
+            mesh,
+            bindless,
+            non_opaque_rehyd,
+            non_opaque_built,
+            built_static,
+            built_updatable,
+            built_update,
+            built_compactable,
+            unique_static_dests,
+            unique_all_dests,
+            join_hit,
+            join_miss,
+            prep_none,
+            cmp_illegal,
+            no_fit,
+            deferred_queued,
+            rt_inst_misses,
+            rt_c_larger,
+            rt_x_arrays_refused,
+            rt_h_none_shown,
+            "host ray tracing, OMMs: {}",
+            crate::rt_omm_bake::summary()
+        );
+    }
+}
+
+fn remember_deferred_omm(
+    job: &Job,
+    ranges: Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>,
+    initial_linked: impl IntoIterator<Item = u32>,
+) {
+    let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+    let store = guard.get_or_insert_with(DeferredOmmStore::default);
+    store.insert_with_cap(job.clone(), ranges, initial_linked, MAX_DEFERRED_OMM_BUILDS);
+}
+
+fn forget_deferred_omm(dest: u64) {
+    let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = guard.as_mut() else { return };
+    store.remove_dest(dest);
+}
+
+fn record_deferred_omm_linked(dest: u64, linked: &[u32]) {
+    if linked.is_empty() {
+        return;
+    }
+    let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = guard.as_mut() else { return };
+    store.record_linked(dest, linked);
+}
+
+fn apply_deferred_validation_results(succeeded: &[(u64, Vec<u32>)], failed: &[u64]) {
+    let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = guard.as_mut() else { return };
+    for (dest, tried_geoms) in succeeded {
+        store.record_validation_success(*dest, tried_geoms);
+    }
+    for &dest in failed {
+        store.record_validation_failure(dest);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deferred_geom_source_ready_with(
+    dest: u64,
+    g: usize,
+    title_vb: u64,
+    quantised: bool,
+    title_stride: u32,
+    mut has_conflict: impl FnMut(u64, u32) -> bool,
+    mut has_rt_mat: impl FnMut(u64, u32) -> bool,
+    mut has_vertex: impl FnMut(u64, u64, u32) -> bool,
+) -> bool {
+    let g_u32 = g as u32;
+    if has_conflict(dest, g_u32) {
+        return false;
+    }
+    if has_rt_mat(dest, g_u32) {
+        return true;
+    }
+    if title_vb == 0 {
+        return false;
+    }
+    let header = if quantised { HEADER } else { 0 };
+    has_vertex(title_vb, header, title_stride)
+        || (header != HEADER && has_vertex(title_vb, HEADER, title_stride))
+        || (header != 0 && has_vertex(title_vb, 0, title_stride))
+}
+
+fn deferred_keys_for_vertex(
+    by_vertex: &BTreeMap<u64, Vec<u64>>,
+    va: u64,
+    span: Option<(u64, u64)>,
+) -> Vec<u64> {
+    if let Some((span_start, span_end)) = span {
+        return by_vertex.range(span_start..span_end).map(|(&k, _)| k).collect();
+    }
+    let mut keys = Vec::new();
+    if by_vertex.contains_key(&va) {
+        keys.push(va);
+    }
+    if let Some(prefixed) = va.checked_add(HEADER)
+        && by_vertex.contains_key(&prefixed)
+    {
+        keys.push(prefixed);
+    }
+    keys
+}
+
+fn take_deferred_omm_jobs(ready: &Ready, l: &HostList, skip_dests: &[u64]) -> Vec<Job> {
+    const MAX_VERTEX_SCAN_PER_CALL: usize = 2048;
+
+    let deferred_len = {
+        let guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map_or(0, |s| s.builds.len())
+    };
+    if deferred_len == 0 {
+        crate::rt_omm_bake::clear_pending_vertex_rebuilds();
+        return Vec::new();
+    }
+    let budget = crate::rt_omm_bake::effective_rebuild_budget(deferred_len);
+    if budget == 0 {
+        return Vec::new();
+    }
+    let pending_blases = crate::rt_omm_bake::take_pending_blas_rebuilds(budget);
+    let mut requeue_blases: Vec<u64> = Vec::new();
+    let mut requeue_vas: Vec<u64> = Vec::new();
+    let candidate_dests: Vec<(u64, Vec<u32>)> = {
+        let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Vec::new();
+        };
+        let mut dests: Vec<(u64, Vec<u32>)> = Vec::new();
+        for (idx, &d) in pending_blases.iter().enumerate() {
+            if !store.builds.contains_key(&d)
+                || skip_dests.contains(&d)
+                || dests.iter().any(|&(cand, _)| cand == d)
+            {
+                continue;
+            }
+            if dests.len() >= budget {
+                requeue_blases.extend_from_slice(&pending_blases[idx..]);
+                break;
+            }
+            let ready_geoms = store.select_pending_blas_with(
+                d,
+                crate::rt_omm_bake::has_rt_material_conflict,
+                |dest, g| crate::rt_omm_bake::rt_material_source(dest, g).is_some(),
+                crate::rt_omm_bake::has_vertex_source_with_header,
+            );
+            if !ready_geoms.is_empty() {
+                dests.push((d, ready_geoms));
+            }
+        }
+        if dests.len() < budget {
+            let pending_vas = crate::rt_omm_bake::take_matching_vertex_rebuilds(
+                budget - dests.len(),
+                MAX_VERTEX_SCAN_PER_CALL,
+                |va, span| {
+                    let keys = deferred_keys_for_vertex(&store.by_vertex, va, span);
+                    keys.iter().any(|k| {
+                        store.by_vertex.get(k).is_some_and(|list| {
+                            list.iter().any(|d| {
+                                !skip_dests.contains(d)
+                                    && store.builds.get(d).is_some_and(|entry| {
+                                        entry.has_eligible_unlinked_vertex(*k, MAX_DEFERRED_REARMS_PER_GEOM)
+                                    })
+                            })
+                        })
+                    })
+                },
+            );
+            for (idx, &va) in pending_vas.iter().enumerate() {
+                if dests.len() >= budget {
+                    requeue_vas.extend_from_slice(&pending_vas[idx..]);
+                    break;
+                }
+                let span = crate::rt_omm_bake::vertex_span_for(va);
+                let matching_keys = deferred_keys_for_vertex(&store.by_vertex, va, span);
+                let mut overflowed = false;
+                for key in matching_keys {
+                    let Some(matching_dests) = store.by_vertex.get(&key).cloned() else {
+                        continue;
+                    };
+                    for d in matching_dests {
+                        if skip_dests.contains(&d) || dests.iter().any(|&(cand, _)| cand == d) {
+                            continue;
+                        }
+                        if dests.len() >= budget {
+                            overflowed = true;
+                            break;
+                        }
+                        let ready_geoms = store.select_pending_vb_with(
+                            d,
+                            key,
+                            crate::rt_omm_bake::has_rt_material_conflict,
+                            |dest, g| crate::rt_omm_bake::rt_material_source(dest, g).is_some(),
+                            crate::rt_omm_bake::has_vertex_source_with_header,
+                        );
+                        if !ready_geoms.is_empty() {
+                            dests.push((d, ready_geoms));
+                        }
+                    }
+                    if overflowed {
+                        break;
+                    }
+                }
+                if overflowed {
+                    requeue_vas.extend_from_slice(&pending_vas[idx..]);
+                    break;
+                }
+            }
+        }
+        store.rotate_probe_ready_with(
+            skip_dests,
+            budget,
+            &mut dests,
+            crate::rt_omm_bake::has_rt_material_conflict,
+            |dest, g| crate::rt_omm_bake::rt_material_source(dest, g).is_some(),
+            crate::rt_omm_bake::has_vertex_source_with_header,
+        );
+        dests
+    };
+    crate::rt_omm_bake::requeue_pending_blas_rebuilds(&requeue_blases);
+    crate::rt_omm_bake::requeue_pending_vertex_rebuilds(&requeue_vas);
+    if candidate_dests.is_empty() {
+        return Vec::new();
+    }
+    let (alive, dead): (Vec<(u64, Vec<u32>)>, Vec<(u64, Vec<u32>)>) = {
+        let guard = map_read();
+        let Some(m) = guard.as_ref() else {
+            return Vec::new();
+        };
+        candidate_dests
+            .into_iter()
+            .partition(|(d, _)| m.get(d).is_some_and(|s| !s.top))
+    };
+    #[allow(clippy::type_complexity)]
+    let taken: Vec<(u64, Job, Vec<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>, Vec<u32>)> = {
+        let mut guard = DEFERRED_OMM.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Vec::new();
+        };
+        for (d, _) in dead {
+            store.remove_dest(d);
+        }
+        alive
+            .into_iter()
+            .filter_map(|(d, ready_geoms)| {
+                let entry = store.builds.get(&d)?;
+                Some((d, entry.job.clone(), entry.ranges.clone(), ready_geoms))
+            })
+            .collect()
+    };
+    let mut validation_failed: Vec<u64> = Vec::new();
+    let mut validation_succeeded: Vec<(u64, Vec<u32>)> = Vec::new();
+    let mut jobs = Vec::with_capacity(taken.len());
+    for (dest, mut job, ranges, ready_geoms) in taken {
+        let Some(upgraded) = validate_deferred_ranges_with(&ranges, |at, len| {
+            crate::shadow::find(at, len).map(|c| {
+                let left = c.left(at);
+                (c, left)
+            })
+        }) else {
+            validation_failed.push(dest);
+            continue;
+        };
+        validation_succeeded.push((dest, ready_geoms));
+        for (stored, at, len) in &upgraded {
+            stored.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+        }
+        job.deferred = true;
+        size_job(ready, &mut job);
+        jobs.push(job);
+    }
+    if !validation_failed.is_empty() || !validation_succeeded.is_empty() {
+        apply_deferred_validation_results(&validation_succeeded, &validation_failed);
+    }
+    jobs
 }
 
 /// Takes the next entry for a job index from an index-sorted table list.
@@ -3315,8 +4260,9 @@ mod indexed_table_tests {
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+fn record_jobs(ready: &Ready, l: &HostList, state: &mut crate::draw::State, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
+    compact::settle();
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
@@ -3336,21 +4282,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
-        // SAFETY: a live buffer.
+        // SAFETY: a live buffer; flush prior title compute UAV writes before DECODE/POSITIONS read them.
         let base = unsafe { out.GetGPUVirtualAddress() };
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
         let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
         for job in &mut jobs {
             for &(g, (source, bias), triangles, swap) in &job.decodes {
+                let groups = triangles.div_ceil(2).div_ceil(64).clamp(1, MOST_GROUPS);
+                #[cfg(not(feature = "diagnostics"))]
+                l.note_program(|| format!("rt decode [g={g} tri={triangles} groups={groups}]"));
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
+                    let constants = [triangles, u32::from(swap), bias as u32, groups * 64];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                    l.list.Dispatch(groups, 1, 1);
                     job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
                 at += decoded_indices(triangles);
@@ -3362,13 +4312,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
+                let groups = vertices.div_ceil(64).clamp(1, MOST_GROUPS);
+                #[cfg(not(feature = "diagnostics"))]
+                l.note_program(|| format!("rt positions [g={g} v={vertices} groups={groups}]"));
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [vertices, stride, bias as u32, 0];
+                    let constants = [vertices, stride, bias as u32, groups * 64];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    l.list.Dispatch(groups, 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -3441,7 +4394,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // title's own compute writes to the instance buffer this pass reads must land too
             // (funk-larp 13fdf3c31, by way of DropItLikeItsHot larp-dilih 1.2.4.2).
             l.list.ResourceBarrier(&[uav_barrier()]);
-            l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+            let groups = job.count.div_ceil(64).clamp(1, MOST_GROUPS);
+            #[cfg(not(feature = "diagnostics"))]
+            l.note_program(|| format!("rt instances [n={} groups={groups}]", job.count));
+            l.list.Dispatch(groups, 1, 1);
         }
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
@@ -3483,6 +4439,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let omm_enabled = larp_shader::emit::rt_omm_bake_enabled()
+        && crate::rt_hw::tier_1_2_supported(&ready.device);
+    let mut omm_pins: Vec<OmmBuildPin> = Vec::new();
+    let mut resolved_omm_dests: Vec<u64> = Vec::new();
+    let mut partial_omm_dests: Vec<(u64, Vec<u32>)> = Vec::new();
+    let mut to_compact: Vec<compact::Built> = Vec::new();
+    let mut pre_omm_uav_barrier = false;
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -3510,23 +4473,236 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     s.lease.clone(),
                     s.build_flags,
                     s.geom_sig,
+                    !s.omm_arrays.is_empty(),
                 )
             });
-            let mut flags = job.flags;
-            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
-            let update = flags & 0x20 != 0;
-            if update
-                && !mapped
-                    .as_ref()
-                    .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
-            {
-                C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                flags &= !0x20;
+            let mut job_prepared_omm: Option<crate::rt_omm_bake::PreparedBake> = None;
+            let mut omm_links: Vec<Option<crate::rt_omm_bake::OmmLink>> = Vec::new();
+            if !job.top && omm_enabled && !job.omm_geoms.is_empty() {
+                if !rehydrate {
+                    record_built_non_opaque_telemetry(job.dest, job.flags);
+                }
+                let mut bake_inputs: Vec<crate::rt_omm_bake::BakeGeometryInput> = Vec::new();
+                let mut hit_geoms = vec![false; job.geometries.len()];
+                for &(g, title_vb, quantised, title_stride, vfmt) in &job.omm_geoms {
+                    let d = &job.geometries[g];
+                    if (d.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) != 0 {
+                        continue;
+                    }
+                    if rehydrate {
+                        OMM_NON_OPAQUE_REHYD.fetch_add(1, Ordering::Relaxed);
+                        if crate::rt_omm_bake::has_rt_material_conflict(job.dest, g as u32) {
+                            continue;
+                        }
+                    } else {
+                        OMM_NON_OPAQUE_BUILT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let rt_src = if rehydrate {
+                        crate::rt_omm_bake::rt_material_source(job.dest, g as u32)
+                    } else {
+                        None
+                    };
+                    if rt_src.is_none() && title_vb == 0 {
+                        continue;
+                    }
+                    let header = if quantised { HEADER } else { 0 };
+                    let found_src = rt_src.or_else(|| {
+                        crate::rt_omm_bake::source_for_vertex_with_header(title_vb, header, title_stride)
+                            .or_else(|| {
+                                (header != HEADER)
+                                    .then(|| {
+                                        crate::rt_omm_bake::source_for_vertex_with_header(
+                                            title_vb,
+                                            HEADER,
+                                            title_stride,
+                                        )
+                                    })
+                                    .flatten()
+                            })
+                            .or_else(|| {
+                                (header != 0)
+                                    .then(|| {
+                                        crate::rt_omm_bake::source_for_vertex_with_header(
+                                            title_vb,
+                                            0,
+                                            title_stride,
+                                        )
+                                    })
+                                    .flatten()
+                            })
+                    });
+                    // SAFETY: `d` is `TRIANGLES`.
+                    let t = unsafe { d.Anonymous.Triangles };
+                    let Some(src) = found_src else {
+                        OMM_JOIN_MISS.fetch_add(1, Ordering::Relaxed);
+                        static MISS_LOG_COUNT: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if MISS_LOG_COUNT.load(Ordering::Relaxed) < 16 {
+                            static MISS_LOG_SEEN: Mutex<Option<std::collections::HashSet<u64>>> =
+                                Mutex::new(None);
+                            let mut guard = MISS_LOG_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                            let seen = guard.get_or_insert_with(std::collections::HashSet::new);
+                            if seen.len() < 16 && seen.insert(title_vb) {
+                                MISS_LOG_COUNT.store(seen.len(), Ordering::Relaxed);
+                                drop(guard);
+                                let observed = crate::rt_omm_bake::observed_draw_buffer_for(title_vb)
+                                    .or_else(|| {
+                                        title_vb
+                                            .checked_sub(HEADER)
+                                            .and_then(crate::rt_omm_bake::observed_draw_buffer_for)
+                                    });
+                                tracing::info!(
+                                    rehydrate,
+                                    dest = format_args!("{:#x}", job.dest),
+                                    geom = g,
+                                    title_vb = format_args!("{title_vb:#x}"),
+                                    vfmt,
+                                    quantised,
+                                    stride = title_stride,
+                                    vcount = t.VertexCount,
+                                    icount = t.IndexCount,
+                                    ifmt = t.IndexFormat.0,
+                                    flags = d.Flags.0,
+                                    observed_draw_buf = ?observed,
+                                    "LARP_RT_OMM_HOOK: blas non-opaque miss"
+                                );
+                            }
+                        }
+                        continue;
+                    };
+                    OMM_JOIN_HIT.fetch_add(1, Ordering::Relaxed);
+                    hit_geoms[g] = true;
+                    crate::rt_omm_bake::register_alpha_source(job.dest, g as u32, src);
+                    let tri_count = triangles_of(d);
+                    let index_width = match t.IndexFormat {
+                        DXGI_FORMAT_R16_UINT => 2,
+                        DXGI_FORMAT_R32_UINT => 4,
+                        _ => 0,
+                    };
+                    bake_inputs.push(crate::rt_omm_bake::BakeGeometryInput {
+                        geometry_index: g as u32,
+                        tri_count,
+                        vertex_count: t.VertexCount,
+                        index_gpu_va: t.IndexBuffer,
+                        index_width,
+                        decoded_first: None,
+                    });
+                }
+                if !bake_inputs.is_empty() {
+                    match crate::rt_omm_bake::prepare_pending(&ready.device, job.dest, &bake_inputs) {
+                        crate::rt_omm_bake::PrepareOutcome::Prepared(p) => {
+                            job_prepared_omm = Some(p);
+                        }
+                        crate::rt_omm_bake::PrepareOutcome::AllCached => {}
+                        crate::rt_omm_bake::PrepareOutcome::StagingFailed => {
+                            OMM_PREPARE_NONE.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if let Some(ref p) = job_prepared_omm
+                        && !crate::rt_omm_bake::compute_textures_legal(l, p)
+                    {
+                        OMM_COMPUTE_ILLEGAL.fetch_add(1, Ordering::Relaxed);
+                        p.note_aborted();
+                        job_prepared_omm = None;
+                    }
+                }
+                omm_links = (0..job.geometries.len() as u32)
+                    .map(|g| {
+                        if (job.geometries[g as usize].Flags.0
+                            & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0)
+                            != 0
+                        {
+                            return None;
+                        }
+                        let expected_tris = triangles_of(&job.geometries[g as usize]);
+                        job_prepared_omm
+                            .as_ref()
+                            .and_then(|p| p.link_for(g).map(|(link, _)| link))
+                            .or_else(|| {
+                                hit_geoms[g as usize]
+                                    .then(|| {
+                                        crate::rt_omm_bake::omm_of(job.dest, g)
+                                            .filter(|l| l.tri_count == expected_tris && l.is_ready())
+                                    })
+                                    .flatten()
+                            })
+                    })
+                    .collect();
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
-            let info = job.info;
+            let base_geom_sig = geom_signature(job.top, job.count, &job.geometries);
+            let mut chosen_omm: Option<(OmmBuildPin, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO, u64, Vec<u64>)> = None;
+            if omm_links.iter().any(Option::is_some) {
+                let pin = build_omm_pin(&job.geometries, &omm_links);
+                let omm_arrays: Vec<u64> = omm_links
+                    .iter()
+                    .map(|l| l.as_ref().map_or(0, |o| o.linkage.array))
+                    .collect();
+                let omm_sig = geom_signature_with_omms(job.top, job.count, &job.geometries, &omm_arrays);
+                let mut omm_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                let prebuild_inputs = host_inputs(false, job.flags & !0x20, job.count, &pin.descs, 0);
+                // SAFETY: `pin.descs` and its pinned `Triangles`/`Linkage` slices live through this call.
+                unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&prebuild_inputs, &mut omm_info) };
+                let omm_updating = (job.flags & 0x20 != 0)
+                    && mapped
+                        .as_ref()
+                        .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, job.flags, omm_sig));
+                let full = omm_info.ResultDataMaxSizeInBytes;
+                let writes = if omm_updating { mapped.as_ref().map_or(full, |s| s.2) } else { full };
+                let fits_span = job.span.as_ref().is_none_or(|(_, spanned)| writes <= *spanned);
+                let need_scratch = if omm_updating {
+                    omm_info.UpdateScratchDataSizeInBytes
+                } else {
+                    omm_info.ScratchDataSizeInBytes
+                };
+                let fits_scratch = job.scratch.is_none_or(|(_, range)| need_scratch <= range);
+                if full > 0 && fits_span && fits_scratch {
+                    chosen_omm = Some((pin, omm_info, omm_sig, omm_arrays));
+                } else {
+                    OMM_NO_FIT.fetch_add(1, Ordering::Relaxed);
+                    static NO_FIT_LOG: AtomicU64 = AtomicU64::new(0);
+                    if NO_FIT_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::info!(
+                            dest = format_args!("{:#x}", job.dest),
+                            full,
+                            fits_span,
+                            fits_scratch,
+                            omm_updating,
+                            need_scratch,
+                            "LARP_RT_OMM_HOOK: blas omm did not fit"
+                        );
+                    }
+                    if let Some(ref p) = job_prepared_omm {
+                        p.note_aborted();
+                    }
+                    job_prepared_omm = None;
+                }
+            }
+            let (mut flags, geom_sig, info, omm_arrays) = match &chosen_omm {
+                Some((_, omm_info, omm_sig, arrays)) => (job.flags, *omm_sig, *omm_info, arrays.clone()),
+                None => {
+                    if !job.top && omm_enabled {
+                        let mut retired = Vec::new();
+                        crate::rt_omm_bake::take_blas_omms(job.dest, &mut retired);
+                        if !retired.is_empty() {
+                            crate::host::retire(retired);
+                        }
+                    }
+                    (job.flags, base_geom_sig, job.info, Vec::new())
+                }
+            };
+            let update = flags & 0x20 != 0;
+            if update {
+                match mapped
+                    .as_ref()
+                    .and_then(|s| resolve_in_place_update_flags((s.0, s.1, s.6, s.7), chosen_omm.is_some() || s.8, job.top, flags, geom_sig))
+                {
+                    Some(effective) => flags = effective,
+                    None => {
+                        C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                        flags &= !0x20;
+                    }
+                }
+            }
             let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
@@ -3537,7 +4713,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| {
+                    !job.deferred
+                        && s.0 == job.top
+                        && s.2 >= info.ResultDataMaxSizeInBytes
+                        && s.5.as_ref().is_some_and(|l| l.used.rebuild())
+                }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -3549,6 +4730,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
+                if let Some(ref p) = job_prepared_omm {
+                    p.note_aborted();
+                }
                 gone(m, job.dest);
                 continue;
             };
@@ -3560,6 +4744,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
+                    if let Some(ref p) = job_prepared_omm {
+                        p.note_aborted();
+                    }
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
@@ -3570,6 +4757,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
                 Some((_, range)) if need > range => {
+                    if let Some(ref p) = job_prepared_omm {
+                        p.note_aborted();
+                    }
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
@@ -3581,6 +4771,58 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     Err(offset)
                 }
             };
+            if let Some(ref prepared) = job_prepared_omm
+                && chosen_omm.is_some()
+            {
+                if !pre_omm_uav_barrier {
+                    // SAFETY: an open list; flushes prior shader UAV writes before OMM bake reads them.
+                    unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+                    pre_omm_uav_barrier = true;
+                }
+                if crate::rt_omm_bake::record_prepared_on_host(l, state, prepared) {
+                    passes = true;
+                    crate::rt_omm_bake::commit_prepared(prepared);
+                } else {
+                    prepared.note_aborted();
+                    gone(m, job.dest);
+                    continue;
+                }
+            }
+            let all_omm_linked = !job.top
+                && omm_enabled
+                && !job.omm_geoms.is_empty()
+                && chosen_omm.is_some()
+                && job
+                    .omm_geoms
+                    .iter()
+                    .all(|&(g, ..)| omm_links.get(g).is_some_and(Option::is_some));
+            let linked_geoms: Vec<u32> = if chosen_omm.is_some() {
+                job.omm_geoms
+                    .iter()
+                    .filter_map(|&(g, ..)| omm_links.get(g).is_some_and(Option::is_some).then_some(g as u32))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // (what the structure names from here on, whatever links are made or let go later)
+            let omms = chosen_omm.as_ref().and_then(|_| Omms::of(&omm_links));
+            let desc_ptr = if let Some((pin, _, _, _)) = chosen_omm {
+                for link in omm_links.iter().flatten() {
+                    l.keep(&link.array);
+                }
+                l.hold(Box::new(omm_links));
+                let ptr = pin.descs.as_ptr();
+                omm_pins.push(pin);
+                ptr
+            } else {
+                job.geometries.as_ptr()
+            };
+            // SAFETY: a live buffer.
+            let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
+            let mut inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            if !job.top {
+                inputs.Anonymous.pGeometryDescs = desc_ptr;
+            }
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
                 Some(l) => l.len,
@@ -3666,8 +4908,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    omm_arrays,
+                    omms,
                 },
             );
+            if rehydrate && compact::enabled() {
+                to_compact.extend(m.get(&job.dest).and_then(|s| compact::Built::of(job.dest, s)));
+            }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -3685,6 +4932,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            if all_omm_linked {
+                resolved_omm_dests.push(job.dest);
+            } else if rehydrate && !linked_geoms.is_empty() {
+                partial_omm_dests.push((job.dest, linked_geoms));
+            }
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -3728,21 +4980,64 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
-    SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
-    let scratch = if scratch_len == 0 {
-        None
+    // Keep original title build order by default (matching 1.3.40's 4.3h-stable ordering on
+    // Blackwell); opt-in `LARP_RT_REORDER_BUILDS=1` groups BLAS before TLAS with `between`.
+    let levels: Vec<bool> = descs.iter().map(|(_, k, _)| jobs[*k].top).collect();
+    let (order, between) = if rt_reorder_builds_enabled() {
+        build_order(&levels)
     } else {
-        let Some(scratch) = build_scratch(l, scratch_len) else {
-            // The structures stay mapped but unbuilt this time: they are taken out.
-            let mut m = map();
-            for (_, k, _) in &descs {
-                m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
-            }
-            return passes;
-        };
-        Some(scratch)
+        ((0..descs.len()).collect(), None)
     };
+    let builds: Vec<BatchBuild> = descs
+        .iter()
+        .zip(&scratch_at)
+        .map(|((desc, k, _), &(_, _, dest_size))| {
+            let d = desc.DestAccelerationStructureData;
+            let omm_linked = !jobs[*k].top
+                && unsafe { desc.Inputs.Anonymous.pGeometryDescs } != jobs[*k].geometries.as_ptr();
+            BatchBuild {
+                top: jobs[*k].top,
+                omm_linked,
+                dest: (d, d.saturating_add(dest_size)),
+                reads: build_reads(desc, &jobs[*k].geometries, dest_size),
+            }
+        })
+        .collect();
+    // Optional shared-scratch relocation (`LARP_RT_SCRATCH_RELOCATE=1`, default off):
+    // moves non-OMM BLAS builds sharing title scratch onto disjoint slices of pooled
+    // `build_scratch`. Kept opt-in on Blackwell until DRED-verified; `build_order` and
+    // full WAW/WAR/RAW `BatchHazards` remain always active.
+    let title_scratch = (scratch_at.clone(), scratch_len);
+    let relocated = if scratch_relocate_enabled() {
+        relocate_shared_scratch(
+            &order,
+            between,
+            &builds,
+            &mut scratch_at,
+            &mut scratch_len,
+            BUILD_SCRATCH_CAP,
+        )
+    } else {
+        0
+    };
+    // The layer's scratch, for rehydrate builds and relocated shared title scratch.
+    SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
+    let mut scratch = (scratch_len > 0).then(|| build_scratch(l, scratch_len)).flatten();
+    if scratch.is_none() && relocated > 0 {
+        // Fallback if the relocated scratch budget couldn't be allocated: keep title scratch + barriers.
+        (scratch_at, scratch_len) = title_scratch;
+        scratch = (scratch_len > 0).then(|| build_scratch(l, scratch_len)).flatten();
+    } else if relocated > 0 {
+        SCRATCH_RELOCATED.fetch_add(relocated as u64, Ordering::Relaxed);
+    }
+    if scratch.is_none() && scratch_len > 0 {
+        // The structures stay mapped but unbuilt this time: they are taken out.
+        let mut m = map();
+        for (_, k, _) in &descs {
+            m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
+        }
+        return passes;
+    }
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
@@ -3759,6 +5054,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);
+        // Separate position-copy compute dispatches from RTAS builds: prevents WAR hazards
+        // where a BLAS's scratch/dest aliases another BLAS's inputs still read by `TRIANGLES`,
+        // and keeps compute dispatches and BVH builds in distinct barrier windows on Blackwell.
+        // SAFETY: an open list.
+        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
@@ -3767,36 +5067,54 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        // Track scratch and destination intervals written since the last UAV barrier in this
-        // batch. When the title supplies overlapping scratch ranges (or two builds in one batch
-        // target overlapping destinations), insert a UAV barrier so back-to-back AS builds do not
-        // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
-        let mut active_scratch: Vec<(u64, u64)> = Vec::new();
-        let mut active_dest: Vec<(u64, u64)> = Vec::new();
-        for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
-            let s_addr = match at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
-            };
-            let s_range = (s_addr, s_addr.saturating_add(need));
-            let d_addr = desc.DestAccelerationStructureData;
-            let d_range = (d_addr, d_addr.saturating_add(dest_size));
-            if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {
+        // The ranges written (scratch, destination) and read (inputs, update source) since the
+        // last UAV barrier: a build that writes what one of them touches, or reads what one of
+        // them wrote, waits behind a UAV barrier. Disjoint builds emit zero extra barriers.
+        let waits = batch_barriers(&order, between, &builds, &scratch_at, base);
+        for (n, &i) in order.iter().enumerate() {
+            let (desc, _, slot) = &mut descs[i];
+            if between == Some(n) {
+                // Bottom-to-top barrier: always kept, separating BLAS builds from TLAS builds.
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
-            desc.ScratchAccelerationStructureData = s_addr;
+            if waits[n] {
+                l4.ResourceBarrier(&[uav_barrier()]);
+            }
+            desc.ScratchAccelerationStructureData = scratch_address(scratch_at[i].0, base);
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let b = &builds[i];
+                let upd = desc.SourceAccelerationStructureData != 0;
+                let num = desc.Inputs.NumDescs;
+                l.note_program(|| {
+                    format!(
+                        "rt build [{} upd={upd} omm={} n={num}]",
+                        if b.top { "TLAS" } else { "BLAS" },
+                        b.omm_linked
+                    )
+                });
+            }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
+        compact::record(l, &l4);
         l4.ResourceBarrier(&[uav_barrier()]);
     }
+    compact::built(l, to_compact);
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
+    for dest in resolved_omm_dests {
+        forget_deferred_omm(dest);
+    }
+    for (dest, linked_geoms) in partial_omm_dests {
+        record_deferred_omm_linked(dest, &linked_geoms);
+    }
+    drop(omm_pins);
     drop(jobs);
     passes
 }
@@ -3893,6 +5211,7 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
+    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3932,11 +5251,14 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if copied {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -4013,7 +5335,16 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
+    let mut active_ranges: Vec<(u64, u64)> = Vec::new();
     for (k, range) in writes {
+        let r_span = (range.at, range.at.saturating_add(range.len.max(1)));
+        if active_ranges.iter().any(|&a| ranges_overlap(a, r_span)) {
+            // Serialize duplicate in-place position writes to the same pool range.
+            // SAFETY: an open list; `_pool` lives for the process.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier_for(&copies._pool)]) };
+            active_ranges.clear();
+        }
+        active_ranges.push(r_span);
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
         let mut first = 0u32;
@@ -4033,6 +5364,10 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
             let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
             let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+            #[cfg(not(feature = "diagnostics"))]
+            l.note_program(|| {
+                format!("rt write_copies [g={g}/{geometries} tri={triangles} v={} groups={groups}]", t.VertexCount)
+            });
             let constants = [
                 triangles,
                 first,
@@ -4116,24 +5451,207 @@ fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
     a0 < b1 && b0 < a1
 }
 
-/// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
-/// destination interval written since the previous UAV barrier, resetting the active sets to this
-/// build so callers emit a `uav_barrier()` before recording it.
-fn batch_needs_barrier(
-    active_scratch: &mut Vec<(u64, u64)>,
-    active_dest: &mut Vec<(u64, u64)>,
-    scratch: (u64, u64),
-    dest: (u64, u64),
-) -> bool {
-    let overlaps = active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
-        || active_dest.iter().any(|&r| ranges_overlap(dest, r));
-    if overlaps {
-        active_scratch.clear();
-        active_dest.clear();
+/// Bottom-level builds whose shared title scratch was moved to disjoint slices of `build_scratch`.
+static SCRATCH_RELOCATED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether BLAS builds are reordered ahead of TLAS builds within one call (`LARP_RT_REORDER_BUILDS`,
+/// default off to preserve title order on Blackwell).
+fn rt_reorder_builds_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_RT_REORDER_BUILDS").is_some_and(|v| {
+            matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+/// Whether shared title-scratch BLAS builds are relocated onto disjoint slices of pooled
+/// `build_scratch` (`LARP_RT_SCRATCH_RELOCATE`, default off; `1`/`on`/`true`/`yes` enables).
+fn scratch_relocate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_RT_SCRATCH_RELOCATE").is_some_and(|v| {
+            matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+/// Orders bottom-level builds (`!top`) before top-level builds (`top`), preserving relative order
+/// within each group. Returns `(order, between)` where `between` is the index of the first top
+/// level when both groups are non-empty.
+fn build_order(levels: &[bool]) -> (Vec<usize>, Option<usize>) {
+    let mut order = Vec::with_capacity(levels.len());
+    for (i, &top) in levels.iter().enumerate() {
+        if !top {
+            order.push(i);
+        }
     }
-    active_scratch.push(scratch);
-    active_dest.push(dest);
-    overlaps
+    let bottoms = order.len();
+    for (i, &top) in levels.iter().enumerate() {
+        if top {
+            order.push(i);
+        }
+    }
+    let between = (bottoms > 0 && bottoms < order.len()).then_some(bottoms);
+    (order, between)
+}
+
+/// Card address ranges a bottom-level build's triangle geometries read: vertices, indices, transforms.
+fn geometry_reads(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC], mut read: impl FnMut((u64, u64))) {
+    let bytes = |at: u64, len: u64| (at, at.saturating_add(len));
+    for g in geometries {
+        // SAFETY: triangle descriptions (`geometry` makes only those).
+        let g = unsafe { g.Anonymous.Triangles };
+        if g.VertexBuffer.StartAddress != 0 {
+            let len = u64::from(g.VertexCount).saturating_mul(g.VertexBuffer.StrideInBytes).saturating_add(16);
+            read(bytes(g.VertexBuffer.StartAddress, len));
+        }
+        if g.IndexBuffer != 0 {
+            read(bytes(g.IndexBuffer, u64::from(g.IndexCount) * 4));
+        }
+        if g.Transform3x4 != 0 {
+            read(bytes(g.Transform3x4, 48));
+        }
+    }
+}
+
+/// Ranges one build reads besides its scratch: BLAS geometries, TLAS instance descs, update source.
+fn build_reads(
+    desc: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    dest_size: u64,
+) -> Vec<(u64, u64)> {
+    let mut reads = Vec::new();
+    if desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
+        // SAFETY: a top level's inputs name instance descriptions (`host_inputs`).
+        let at = unsafe { desc.Inputs.Anonymous.InstanceDescs };
+        if at != 0 {
+            reads.push((at, at.saturating_add(u64::from(desc.Inputs.NumDescs) * 64)));
+        }
+    } else {
+        geometry_reads(geometries, |r| reads.push(r));
+    }
+    let source = desc.SourceAccelerationStructureData;
+    if source != 0 {
+        reads.push((source, source.saturating_add(dest_size)));
+    }
+    reads
+}
+
+/// Written (scratch + dest) and read (inputs + update source) ranges since the last UAV barrier.
+#[derive(Default)]
+struct BatchHazards {
+    written: Vec<(u64, u64)>,
+    read: Vec<(u64, u64)>,
+}
+
+impl BatchHazards {
+    fn clear(&mut self) {
+        self.written.clear();
+        self.read.clear();
+    }
+
+    fn conflicts(&self, writes: &[(u64, u64)], reads: &[(u64, u64)]) -> bool {
+        writes.iter().any(|&w| {
+            self.written.iter().any(|&r| ranges_overlap(w, r))
+                || self.read.iter().any(|&r| ranges_overlap(w, r))
+        }) || reads.iter().any(|&r| self.written.iter().any(|&w| ranges_overlap(r, w)))
+    }
+
+    fn add(&mut self, writes: &[(u64, u64)], reads: &[(u64, u64)]) {
+        self.written.extend_from_slice(writes);
+        self.read.extend_from_slice(reads);
+    }
+
+    /// Returns `true` when the next build in a batch races one since the previous UAV barrier
+    /// (WAW, WAR, or RAW), resetting active sets so the caller records a `uav_barrier()` before it.
+    fn needs_barrier(&mut self, writes: &[(u64, u64)], reads: &[(u64, u64)]) -> bool {
+        let conflicts = self.conflicts(writes, reads);
+        if conflicts {
+            self.clear();
+        }
+        self.add(writes, reads);
+        conflicts
+    }
+}
+
+struct BatchBuild {
+    top: bool,
+    omm_linked: bool,
+    dest: (u64, u64),
+    reads: Vec<(u64, u64)>,
+}
+
+#[inline]
+fn scratch_address(at: Result<u64, u64>, base: u64) -> u64 {
+    at.unwrap_or_else(|offset| base + offset)
+}
+
+/// For each build in `order`, whether a UAV barrier is needed before it besides `between`.
+fn batch_barriers(
+    order: &[usize],
+    between: Option<usize>,
+    builds: &[BatchBuild],
+    scratch_at: &[(Result<u64, u64>, u64, u64)],
+    base: u64,
+) -> Vec<bool> {
+    let mut active = BatchHazards::default();
+    order
+        .iter()
+        .enumerate()
+        .map(|(n, &i)| {
+            if between == Some(n) {
+                active.clear();
+            }
+            let (at, need, _) = scratch_at[i];
+            let s = scratch_address(at, base);
+            active.needs_barrier(&[(s, s.saturating_add(need)), builds[i].dest], &builds[i].reads)
+        })
+        .collect()
+}
+
+/// Moves a bottom-level build's shared title scratch onto a disjoint slice of the layer's
+/// `build_scratch` (`Err(offset)`) whenever shared scratch alone would force a UAV barrier
+/// and `scratch_len` stays within `most` bytes. Returns the count of builds relocated.
+fn relocate_shared_scratch(
+    order: &[usize],
+    between: Option<usize>,
+    builds: &[BatchBuild],
+    scratch_at: &mut [(Result<u64, u64>, u64, u64)],
+    scratch_len: &mut u64,
+    most: u64,
+) -> usize {
+    // Layer scratch slices are mutually disjoint and disjoint from all title memory.
+    let mut active = BatchHazards::default();
+    let mut moved = 0;
+    for (n, &i) in order.iter().enumerate() {
+        if between == Some(n) {
+            active.clear();
+        }
+        let (at, need, _) = scratch_at[i];
+        let BatchBuild { top, omm_linked, dest, reads } = &builds[i];
+        let dest = *dest;
+        let Ok(title) = at else {
+            active.needs_barrier(&[dest], reads);
+            continue;
+        };
+        let s_range = (title, title.saturating_add(need));
+        let take = need.max(1).next_multiple_of(256);
+        if !top
+            && !omm_linked
+            && active.conflicts(&[s_range, dest], reads)
+            && !active.conflicts(&[dest], reads)
+            && scratch_len.saturating_add(take) <= most
+        {
+            scratch_at[i].0 = Err(*scratch_len);
+            *scratch_len += take;
+            moved += 1;
+            active.add(&[dest], reads);
+            continue;
+        }
+        active.needs_barrier(&[s_range, dest], reads);
+    }
+    moved
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
@@ -4146,6 +5664,27 @@ fn batch_needs_barrier(
 #[inline]
 fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
     existing.0 == top && existing.1 && existing.2 == (flags & !0x20) && existing.3 == geom_sig
+}
+
+/// Resolves the effective update flags for `record_jobs()` when `flags & 0x20 != 0`.
+///
+/// Plain structures reuse `existing.2 | 0x20` when `top`, `updatable`, and `geom_sig` match;
+/// OMM structures (`has_omm_chosen == true`) require exact `update_compatible` parity.
+#[inline]
+fn resolve_in_place_update_flags(
+    existing: (bool, bool, u32, u64),
+    has_omm_chosen: bool,
+    top: bool,
+    flags: u32,
+    geom_sig: u64,
+) -> Option<u32> {
+    if (flags & 0x20) == 0 {
+        return None;
+    }
+    if has_omm_chosen {
+        return update_compatible(existing, top, flags, geom_sig).then_some(flags);
+    }
+    (existing.0 == top && existing.1 && existing.3 == geom_sig).then_some(existing.2 | 0x20)
 }
 
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place
@@ -4176,6 +5715,101 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
         }
     }
     h.finish()
+}
+
+fn geom_signature_with_omms(
+    top: bool,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    omm_arrays: &[u64],
+) -> u64 {
+    let base = geom_signature(top, count, geometries);
+    if omm_arrays.is_empty() || !omm_arrays.iter().any(|&a| a != 0) {
+        return base;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    base.hash(&mut h);
+    omm_arrays.hash(&mut h);
+    h.finish()
+}
+
+struct OmmBuildPin {
+    descs: Box<[D3D12_RAYTRACING_GEOMETRY_DESC]>,
+    _tris: Box<[D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC]>,
+    _links: Box<[larp_shader::emit::omm::d3d12::Linkage]>,
+}
+
+fn link_desc(
+    desc: &mut D3D12_RAYTRACING_GEOMETRY_DESC,
+    triangles: *const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    linkage: *const larp_shader::emit::omm::d3d12::Linkage,
+) {
+    use larp_shader::emit::omm::d3d12 as ommd;
+    desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE(ommd::GEOMETRY_TYPE_OMM_TRIANGLES);
+    // SAFETY: `desc.Anonymous` is at least two pointers wide (`ommd::OmmTriangles`);
+    // `triangles` and `linkage` live through every use of `desc`.
+    unsafe {
+        std::ptr::write(
+            (&raw mut desc.Anonymous).cast::<ommd::OmmTriangles>(),
+            ommd::OmmTriangles { triangles: triangles.cast(), linkage },
+        );
+    }
+}
+
+fn build_omm_pin_with(
+    base: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    mut linkage_for: impl FnMut(usize) -> Option<larp_shader::emit::omm::d3d12::Linkage>,
+) -> OmmBuildPin {
+    let mut tris_vec = Vec::with_capacity(base.len());
+    let mut links_vec = Vec::with_capacity(base.len());
+    let mut indices = Vec::with_capacity(base.len());
+    for (idx, g) in base.iter().enumerate() {
+        if (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0
+            && let Some(linkage) = linkage_for(idx)
+        {
+            // SAFETY: base geometries are `TRIANGLES`.
+            tris_vec.push(unsafe { g.Anonymous.Triangles });
+            links_vec.push(linkage);
+            indices.push(Some(tris_vec.len() - 1));
+        } else {
+            indices.push(None);
+        }
+    }
+    let tris_box = tris_vec.into_boxed_slice();
+    let links_box = links_vec.into_boxed_slice();
+    let mut descs = base.to_vec();
+    for (g, slot) in descs.iter_mut().zip(indices) {
+        if let Some(i) = slot {
+            link_desc(g, std::ptr::from_ref(&tris_box[i]), std::ptr::from_ref(&links_box[i]));
+        }
+    }
+    OmmBuildPin {
+        descs: descs.into_boxed_slice(),
+        _tris: tris_box,
+        _links: links_box,
+    }
+}
+
+fn build_synthetic_omm_pin(
+    base: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    stand_in: u64,
+) -> OmmBuildPin {
+    let synthetic = larp_shader::emit::omm::d3d12::Linkage {
+        index_buffer: stand_in,
+        index_stride: 4,
+        index_format: DXGI_FORMAT_R32_UINT.0,
+        base_location: 0,
+        array: stand_in,
+    };
+    build_omm_pin_with(base, |_| Some(synthetic))
+}
+
+fn build_omm_pin(
+    base: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    links: &[Option<crate::rt_omm_bake::OmmLink>],
+) -> OmmBuildPin {
+    build_omm_pin_with(base, |idx| links.get(idx).and_then(|l| l.as_ref().map(|o| o.linkage)))
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -4340,7 +5974,7 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint threads; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -4362,14 +5996,16 @@ uint3 corners(uint t, uint first, uint words) {
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    uint p = id.x;
-    if (2u * p >= triangles) return;
+    uint pairs = (triangles + 1u) >> 1;
+    uint step = max(threads, 64u);
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
-    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+    for (uint p = id.x; p < pairs; p += step) {
+        uint3 a = corners(2u * p, first, words);
+        uint3 b = corners(2u * p + 1u, first, words);
+        outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+    }
 }
 ";
 
@@ -4399,21 +6035,23 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
 const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint threads; };
 ByteAddressBuffer vb : register(t0);
 RWByteAddressBuffer outb : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    uint v = id.x;
-    if (v >= vertices) return;
+    uint step = max(threads, 64u);
+    if (id.x >= vertices) return;
     uint4 head = vb.Load4(bias);
     float3 offset = asfloat(head.xyz);
     float3 scale = asfloat(vb.Load3(bias + 16u));
-    uint2 d = vb.Load2(bias + 32u + stride * v);
-    float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
-    float3 p = q * scale + offset;
-    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    for (uint v = id.x; v < vertices; v += step) {
+        uint2 d = vb.Load2(bias + 32u + stride * v);
+        float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
+        float3 p = q * scale + offset;
+        float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
+        outb.Store3(12u * v, asuint(o));
+    }
 }
 ";
 
@@ -4505,6 +6143,7 @@ float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0)
 float unorm8(uint b) { return float(b) / 255.0; }
 float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
+    if (vertices == 0u) return float3(0.0, 0.0, 0.0);
     uint a = vbias + stride * min(v, vertices - 1u);
     if (format == 6u) return asfloat(vb.Load3(a));
     if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
@@ -5748,30 +7387,79 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
-        use super::batch_needs_barrier;
+    fn batch_hazards_cover_scratch_dest_input_and_update_source_aliases() {
+        use super::BatchHazards;
 
-        let mut scratch = Vec::new();
-        let mut dest = Vec::new();
-
+        let mut active = BatchHazards::default();
+        let mut wait = |s: (u64, u64), d: (u64, u64)| active.needs_barrier(&[s, d], &[]);
         // Disjoint scratch and destination ranges emit zero barriers.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000)));
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000)));
-        assert_eq!(scratch.len(), 2);
-        assert_eq!(dest.len(), 2);
-
-        // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000)));
-        assert_eq!(scratch, vec![(0x1800, 0x2800)]);
-        assert_eq!(dest, vec![(0x12000, 0x13000)]);
-
-        // Previous ranges before the barrier no longer collide.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000)));
-
+        assert!(!wait((0x1000, 0x2000), (0x10000, 0x11000)));
+        assert!(!wait((0x2000, 0x3000), (0x11000, 0x12000)));
+        // Overlapping title-supplied scratch triggers a barrier and resets active sets.
+        assert!(wait((0x1800, 0x2800), (0x12000, 0x13000)));
+        // Earlier ranges before the barrier no longer collide.
+        assert!(!wait((0x1000, 0x1800), (0x10000, 0x11000)));
         // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800)));
-        assert_eq!(scratch, vec![(0x4000, 0x5000)]);
-        assert_eq!(dest, vec![(0x12800, 0x13800)]);
+        assert!(wait((0x4000, 0x5000), (0x12800, 0x13800)));
+
+        // Read-after-read: no barrier; write-after-read (scratch over earlier vertices): barrier.
+        let mut a = BatchHazards::default();
+        assert!(!a.needs_barrier(&[(0x1000, 0x2000), (0x10000, 0x11000)], &[(0x50000, 0x51000)]));
+        assert!(!a.needs_barrier(&[(0x2000, 0x3000), (0x11000, 0x12000)], &[(0x50000, 0x51000)]));
+        assert!(a.needs_barrier(&[(0x50800, 0x50900), (0x12000, 0x13000)], &[]));
+
+        // Read-after-write: update whose source was built earlier in the batch.
+        let mut c = BatchHazards::default();
+        assert!(!c.needs_barrier(&[(0x1000, 0x2000), (0x10000, 0x11000)], &[]));
+        assert!(c.needs_barrier(&[(0x2000, 0x3000), (0x30000, 0x31000)], &[(0x10000, 0x11000)]));
+    }
+
+    #[test]
+    fn independent_builds_on_shared_title_scratch_relocate_and_elide_barriers() {
+        use super::{BatchBuild, batch_barriers, build_order, relocate_shared_scratch};
+
+        let mk = |top, omm_linked, dest, reads: &[(u64, u64)]| BatchBuild {
+            top,
+            omm_linked,
+            dest,
+            reads: reads.to_vec(),
+        };
+        // Three independent BLAS builds sharing one title scratch buffer.
+        let builds = [
+            mk(false, false, (0x10000, 0x11000), &[(0x50000, 0x51000)]),
+            mk(false, false, (0x11000, 0x12000), &[(0x52000, 0x53000)]),
+            mk(false, false, (0x12000, 0x13000), &[(0x50000, 0x51000)]),
+        ];
+        let title = [(Ok(0x1000), 0x800, 0x1000); 3];
+        let (order, between) = build_order(&[false, false, false]);
+        assert_eq!(batch_barriers(&order, between, &builds, &title, 0), [false, true, true]);
+
+        let (mut at, mut len) = (title, 0);
+        let moved = relocate_shared_scratch(&order, between, &builds, &mut at, &mut len, 1 << 20);
+        assert_eq!(moved, 2);
+        assert_eq!(at[0].0, Ok(0x1000));
+        assert_eq!((at[1].0, at[2].0, len), (Err(0), Err(0x800), 0x1000));
+        assert_eq!(batch_barriers(&order, between, &builds, &at, 0x7000_0000), [false, false, false]);
+
+        // OMM-linked BLAS builds stay on title scratch with explicit UAV barrier even when enabled.
+        let omm_builds = [
+            mk(false, false, (0x10000, 0x11000), &[]),
+            mk(false, true, (0x11000, 0x12000), &[]),
+        ];
+        let (order_o, between_o) = build_order(&[false, false]);
+        let mut at_o = [(Ok(0x1000), 0x800, 0x1000); 2];
+        let mut len_o = 0;
+        assert_eq!(relocate_shared_scratch(&order_o, between_o, &omm_builds, &mut at_o, &mut len_o, 1 << 20), 0);
+        assert_eq!(batch_barriers(&order_o, between_o, &omm_builds, &at_o, 0), [false, true]);
+
+        // Mixed bottom + top level orders bottom first with `between = Some(1)` and keeps top on title scratch.
+        let mixed = [mk(true, false, (0x20000, 0x21000), &[]), mk(false, false, (0x10000, 0x11000), &[])];
+        let (order, between) = build_order(&[true, false]);
+        assert_eq!((order.as_slice(), between), (&[1usize, 0][..], Some(1)));
+        let mut at_m = [(Ok(0x1000), 0x800, 0x1000); 2];
+        let mut len_m = 0;
+        assert_eq!(relocate_shared_scratch(&order, between, &mixed, &mut at_m, &mut len_m, 1 << 20), 0);
+        assert_eq!(batch_barriers(&order, between, &mixed, &at_m, 0), [false, false]);
     }
 
     #[test]
@@ -5949,6 +7637,19 @@ mod read_in_place_tests {
         let g1 = HEAP_STRUCTURES_GEN.load(Ordering::Acquire);
         assert!(g1 > g0);
         assert!(!heap_structures_cache_hit(cached, 42, g1), "epoch bump must miss");
+    }
+
+    #[test]
+    fn trim_live_tables_decision_handles_stale_and_pressured_idle() {
+        use super::should_trim_live_table;
+        // Fresh and active: keep.
+        assert!(!should_trim_live_table(10, 10, 5_000, 5_500, false));
+        assert!(!should_trim_live_table(10, 10, 5_000, 5_500, true));
+        // Stale BOTTOMS generation: always trim.
+        assert!(should_trim_live_table(10, 11, 5_000, 5_001, false));
+        // Pressured and idle >= 2s since last TLAS build: trim; unpressured idle keeps cache.
+        assert!(!should_trim_live_table(10, 10, 5_000, 8_000, false));
+        assert!(should_trim_live_table(10, 10, 5_000, 7_000, true));
     }
 
     #[test]

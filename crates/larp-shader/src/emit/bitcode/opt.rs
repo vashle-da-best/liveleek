@@ -82,8 +82,35 @@ pub const WIDE: u32 = 128;
 pub const DOM_LOADS: u32 = 256;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | WIDE | DOM_LOADS | FINITE_MUL;
-/// Every pass.
+/// Every pass of `LARP_SHADER_OPT`.
 pub const ALL: u32 = MODULE | FIRST;
+/// D2 pass (`LARP_SHADER_D2`, from larp-more-better v0.6.3 / funk-larp):
+/// drops fence bits of memory nothing wrote, single-wave (`Wave32`) group syncs,
+/// and redundant barriers.
+pub const BARRIER: u32 = 1 << 12;
+/// D2: eliminates clamps and bounds checks decided by interval + known-bits analysis.
+pub const LDSRANGE: u32 = 1 << 13;
+/// D2: simplifies wave operations on wave-uniform values and Wave64->Wave32 exchanges.
+pub const WAVESPLIT: u32 = 1 << 14;
+/// D2: hoists loop-invariant descriptor handles/sizes/CBV rows and deduplicates
+/// dominating G-buffer descriptor/CBV loads within bounded register distance (`funk-larp@2ab3f7fe`).
+pub const DESCHOIST: u32 = 1 << 15;
+/// D2: merges redundant memory-only barriers.
+pub const MEMFENCE: u32 = 1 << 16;
+/// Every D2 pass.
+pub const D2: u32 = BARRIER | LDSRANGE | WAVESPLIT | DESCHOIST | MEMFENCE;
+
+/// Program metadata needed by the D2 passes (`Shader::clean_up`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OptContext {
+    pub is_compute: bool,
+    pub is_mesh: bool,
+    pub threads: Option<[u32; 3]>,
+    pub wave_size: Option<u32>,
+    pub host_wave: u32,
+    pub title_lds_dwords: u32,
+    pub total_lds_dwords: u32,
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -103,6 +130,12 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A `dx.op.discard`.
+    pub discard: bool,
+    /// A write through an unordered view: store, atomic, counter update, or sampler feedback.
+    pub uav_writes: bool,
+    /// A read of input coverage (`dx.op.coverage`, `innerCoverage`).
+    pub coverage_in: bool,
 }
 
 /// What makes two instructions without an effect the same value (used for
@@ -368,12 +401,31 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    idom: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) idom: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
+    /// Per block: its place in `order` (`usize::MAX` not reached).
+    pub(super) rpo: Vec<usize>,
+}
+
+impl Tree {
+    /// Whether block `a` dominates block `b` (both reached).
+    pub(super) fn dominates(&self, a: usize, mut b: usize) -> bool {
+        if self.rpo[a] == usize::MAX || self.rpo[b] == usize::MAX {
+            return false;
+        }
+        while self.rpo[b] > self.rpo[a] {
+            let parent = self.idom[b];
+            if parent == b || parent == usize::MAX {
+                break;
+            }
+            b = parent;
+        }
+        b == a
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -431,7 +483,7 @@ struct Learned {
     or_pairs: Vec<(V, V)>,
 }
 
-fn mask(bits: u32) -> u64 {
+pub(super) fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
 }
 
@@ -445,7 +497,7 @@ fn signed(bits: u32, x: u64) -> i64 {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -456,7 +508,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -515,9 +567,128 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// `LARP_CSE_LOCAL`: keep selected pure ops block-local instead of sharing
+/// them across basic blocks in `merge`'s dominator table (`known`), cutting
+/// predicate/VGPR live-range pressure across divergent CFG joins on NVIDIA PTXAS.
+///
+/// Bit 0 (`1`): `handles` (`dx.op.createHandleFromBinding` / `dx.op.annotateHandle`).
+/// Bit 1 (`2`): `bools` (`and`/`or`/`xor` on `i1`).
+///
+/// Defaults to `bools` (`2`) on NVIDIA (excluding `0x5a51_983c_7d66_607b`
+/// `CS_IrradianceCache_ShadeVerify`, which needs explicit opt-in via `@hash`),
+/// and `0` on non-NVIDIA. Override with `LARP_CSE_LOCAL=0|bools|handles|both`
+/// optionally suffixed with `@<hex>[,<hex>...]`.
+const CSE_LOCAL_HANDLES: u8 = 1;
+const CSE_LOCAL_BOOLS: u8 = 2;
+/// `CS_IrradianceCache_ShadeVerify`: excluded from default NVIDIA `bools` mode
+/// until explicitly opted in via `LARP_CSE_LOCAL=bools@5a51983c7d66607b`.
+const CSE_LOCAL_DEFAULT_EXCLUDE: u64 = 0x5a51_983c_7d66_607b;
+
+#[derive(Clone)]
+struct CseLocalConfig {
+    mode: u8,
+    explicit: bool,
+    hashes: Option<Vec<u64>>,
+}
+
+fn parse_cse_local_config(raw: Option<&str>) -> Option<CseLocalConfig> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (head, hashes) = match raw.split_once('@') {
+        Some((h, list)) => {
+            let parsed: Vec<u64> = list
+                .split(',')
+                .filter_map(|s| {
+                    let s = s.trim();
+                    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+                    u64::from_str_radix(s, 16).ok()
+                })
+                .collect();
+            (h.trim(), Some(parsed))
+        }
+        None => (raw, None),
+    };
+    let mode = if head.eq_ignore_ascii_case("0")
+        || head.eq_ignore_ascii_case("off")
+        || head.eq_ignore_ascii_case("none")
+        || head.eq_ignore_ascii_case("false")
+    {
+        0
+    } else if head.eq_ignore_ascii_case("handles") || head == "1" {
+        CSE_LOCAL_HANDLES
+    } else if head.eq_ignore_ascii_case("bools") || head == "2" {
+        CSE_LOCAL_BOOLS
+    } else if head.eq_ignore_ascii_case("both")
+        || head.eq_ignore_ascii_case("all")
+        || head == "3"
+    {
+        CSE_LOCAL_HANDLES | CSE_LOCAL_BOOLS
+    } else {
+        return None;
+    };
+    Some(CseLocalConfig {
+        mode,
+        explicit: true,
+        hashes,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CSE_LOCAL: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_cse_local_mode(mode: Option<u8>) -> Option<u8> {
+    TEST_CSE_LOCAL.replace(mode)
+}
+
+pub(crate) fn cse_local_mode(code_key: u64) -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_CSE_LOCAL.get() {
+        return mode;
+    }
+    static CONFIG: std::sync::OnceLock<Option<CseLocalConfig>> = std::sync::OnceLock::new();
+    let cfg = CONFIG.get_or_init(|| parse_cse_local_config(std::env::var("LARP_CSE_LOCAL").ok().as_deref()));
+    if let Some(c) = cfg {
+        if let Some(hashes) = &c.hashes {
+            return if hashes.contains(&code_key) { c.mode } else { 0 };
+        }
+        if c.explicit {
+            return c.mode;
+        }
+    }
+    if super::super::host_nvidia() && code_key != CSE_LOCAL_DEFAULT_EXCLUDE {
+        CSE_LOCAL_BOOLS
+    } else {
+        0
+    }
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_with_key(passes, 0);
+    }
+
+    /// Runs the clean-up passes named in `passes` with `ctx` (test helper for D2 passes).
+    #[cfg(test)]
+    pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) {
+        self.optimise_with_key_and_ctx(passes, 0, ctx);
+    }
+
+    /// Runs the clean-up passes named in `passes` for a shader with `code_key`.
+    #[cfg(test)]
+    pub(crate) fn optimise_with_key(&mut self, passes: u32, code_key: u64) {
+        self.optimise_with_key_and_ctx(passes, code_key, &OptContext::default());
+    }
+
+    /// Runs the clean-up passes (including optional [`D2`] passes) for a shader with `code_key` and `ctx`.
+    pub(crate) fn optimise_with_key_and_ctx(&mut self, passes: u32, code_key: u64, ctx: &OptContext) {
+        let cse_local = cse_local_mode(code_key);
         let mut effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
@@ -536,7 +707,7 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.factor_select_i1();
                 }
-                changed |= self.merge(passes, eff);
+                changed |= self.merge(passes, eff, cse_local);
                 if passes & LOADS != 0 {
                     changed |= self.coalesce_raw_loads_guarded(eff);
                 }
@@ -591,11 +762,50 @@ impl Module {
                 dead_clean = false;
             }
         }
+        if passes & D2 != 0 && !self.blocks.is_empty() {
+            let mut d2_changed = false;
+            if passes & WAVESPLIT != 0 {
+                d2_changed |= self.pass_wavesplit(ctx);
+            }
+            if passes & LDSRANGE != 0 {
+                d2_changed |= self.pass_ldsrange(ctx);
+            }
+            if passes & DESCHOIST != 0 {
+                d2_changed |= self.pass_deschoist(ctx);
+            }
+            if passes & BARRIER != 0 {
+                d2_changed |= self.pass_barrier(ctx);
+            }
+            if passes & MEMFENCE != 0 {
+                d2_changed |= self.pass_memfence(ctx);
+            }
+            if d2_changed {
+                dead_clean = false;
+                if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | WIDE) != 0 {
+                    for _ in 0..4 {
+                        let eff = self.effects();
+                        let mut changed = self.merge(passes, &eff, cse_local);
+                        if passes & LOADS != 0 {
+                            changed |= self.coalesce_raw_loads_guarded(&eff);
+                        }
+                        if passes & WIDE != 0 {
+                            changed |= self.coalesce_raw_loads();
+                        }
+                        if passes & FOLD != 0 {
+                            changed |= self.prune();
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if passes & FINITE_MUL != 0 && self.simplify_legacy_mul() {
             dead_clean = false;
             if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS) != 0 {
                 let eff = self.effects();
-                self.merge(passes, &eff);
+                self.merge(passes, &eff, cse_local);
             }
         }
         if passes & DEAD != 0 {
@@ -609,7 +819,39 @@ impl Module {
         }
     }
 
-    fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
+    /// Eliminates `dx.op.discard(false)` and duplicate `dx.op.discard(cond)` calls on the exact
+    /// same SSA predicate within each basic block (`vodka#2512`), keeping the first discard's
+    /// position relative to side effects. Also unlocks Early-Z recovery when a folded `false`
+    /// discard was the only remaining discard in a pixel shader.
+    pub(crate) fn dedup_discards(&mut self) {
+        let Some(discard) = self.funcs.iter().position(|f| f.name == "dx.op.discard") else {
+            return;
+        };
+        let mut seen = Vec::new();
+        for b in 0..self.blocks.len() {
+            seen.clear();
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            body.retain(|&id| {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    return true;
+                };
+                if *f as usize != discard || args.len() != 2 {
+                    return true;
+                }
+                let cond = args[1];
+                if self.int_k(cond) == Some((1, 0)) || seen.contains(&cond) {
+                    return false;
+                }
+                if matches!(cond, V::Inst(_)) {
+                    seen.push(cond);
+                }
+                true
+            });
+            self.blocks[b].body = body;
+        }
+    }
+
+    pub(super) fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
         let Op::Call(f, args) = &self.insts[inst_idx as usize].op else {
             return None;
         };
@@ -707,7 +949,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -784,6 +1026,7 @@ impl Module {
             idom,
             children,
             preds,
+            rpo: number,
         }
     }
 
@@ -2869,7 +3112,7 @@ impl Module {
 
     /// Whether the program holds a store to a buffer or an atomic (texture
     /// stores change no buffer).
-    fn stores_to_buffers(&self) -> bool {
+    pub(super) fn stores_to_buffers(&self) -> bool {
         self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
             let Op::Call(f, _) = &self.insts[i as usize].op else {
                 return false;
@@ -2976,9 +3219,28 @@ impl Module {
         Some(((*f, args[1], args[2], args[3]), m))
     }
 
+    fn is_cse_local(&self, i: u32, mode: u8) -> bool {
+        let inst = &self.insts[i as usize];
+        if mode & CSE_LOCAL_BOOLS != 0
+            && matches!(inst.op, Op::Bin(Bin::And | Bin::Or | Bin::Xor, _, _))
+            && self.types[inst.ty.0 as usize] == TypeDef::Int(1)
+        {
+            return true;
+        }
+        if mode & CSE_LOCAL_HANDLES != 0
+            && let Op::Call(f, _) = &inst.op
+        {
+            let name = self.funcs[*f as usize].name.as_str();
+            if name == "dx.op.createHandleFromBinding" || name == "dx.op.annotateHandle" {
+                return true;
+            }
+        }
+        false
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`DOM_LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
+    fn merge(&mut self, passes: u32, effects: &[Effect], cse_local: u8) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -3073,6 +3335,9 @@ impl Module {
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut read_raw: FxHashMap<(u32, V, V, V), (u8, u32)> = FxHashMap::default();
+        // Pure ops restricted to block-local CSE by `LARP_CSE_LOCAL` (cleared
+        // on block entry only; pure values are unaffected by memory writes).
+        let mut local_pure = InstSet::default();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -3133,6 +3398,7 @@ impl Module {
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             read_raw.clear();
+            local_pure.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
@@ -3194,14 +3460,27 @@ impl Module {
                     continue;
                 }
                 let class = self.class(effects, i);
-                let unchanging = (passes & REUSE != 0 && class == Effect::Pure)
-                    || fixed.is_some_and(|every| self.fixed_read(i, every));
+                let local_only = passes & REUSE != 0
+                    && class == Effect::Pure
+                    && cse_local != 0
+                    && self.is_cse_local(i, cse_local);
+                let unchanging = !local_only
+                    && ((passes & REUSE != 0 && class == Effect::Pure)
+                        || fixed.is_some_and(|every| self.fixed_read(i, every)));
                 let raw_info = if has_raw_load && matches!(class, Effect::Pure | Effect::Reads) {
                     self.raw_buf_load_info(i, &raw_buf_load_fn)
                 } else {
                     None
                 };
-                if unchanging {
+                if local_only {
+                    if let Lookup::Hit(first) =
+                        local_pure.get_or_insert(&self.insts, &self.types, i)
+                    {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                } else if unchanging {
                     if let Some((rkey, cur_mask)) = raw_info
                         && let Some(&(prev_mask, prev_id)) = known_raw.get(&rkey)
                         && (prev_mask & cur_mask) == cur_mask
@@ -6662,8 +6941,22 @@ impl Module {
                     }
                 } else if name == "annotateHandle" {
                     u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
+                } else if name == "discard" {
+                    u.discard = true;
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
+                    u.uav_writes = true;
+                } else if name.starts_with("rawBufferStore")
+                    || name.starts_with("rawBufferVectorStore")
+                    || name.starts_with("bufferStore")
+                    || name.starts_with("textureStore")
+                    || name.starts_with("atomic")
+                    || name.starts_with("writeSamplerFeedback")
+                    || name == "bufferUpdateCounter"
+                {
+                    u.uav_writes = true;
+                } else if name.starts_with("coverage") || name.starts_with("innerCoverage") {
+                    u.coverage_in = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
@@ -13546,4 +13839,74 @@ mod tests {
         assert_eq!(cmp2, 2);
         let _ = f_unk2;
     }
+
+    #[test]
+    fn cse_local_keeps_i1_bools_block_local_and_respects_config() {
+        // Parser & default exclusion checks.
+        assert_eq!(parse_cse_local_config(Some("0")).unwrap().mode, 0);
+        assert_eq!(parse_cse_local_config(Some("handles")).unwrap().mode, CSE_LOCAL_HANDLES);
+        assert_eq!(parse_cse_local_config(Some("bools")).unwrap().mode, CSE_LOCAL_BOOLS);
+        assert_eq!(
+            parse_cse_local_config(Some("both")).unwrap().mode,
+            CSE_LOCAL_HANDLES | CSE_LOCAL_BOOLS
+        );
+        let targeted = parse_cse_local_config(Some("bools@5a51983c7d66607b")).unwrap();
+        assert_eq!(targeted.mode, CSE_LOCAL_BOOLS);
+        assert_eq!(targeted.hashes.as_deref(), Some(&[CSE_LOCAL_DEFAULT_EXCLUDE][..]));
+
+        // Build a 2-block module where b0 computes `p & q` twice (separated by
+        // a memory write) and unconditionally branches to dominated child b1
+        // which computes `p & q` again.
+        let run = |mode: u8| -> (usize, usize) {
+            let prev = set_test_cse_local_mode(Some(mode));
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let (zero, one, two) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+            let b1 = k.m.new_block();
+            let a = k.m.call(k.b, k.reads, vec![zero, zero]);
+            let b = k.m.call(k.b, k.reads, vec![one, zero]);
+            let p = k.m.cmp(k.b, pred::NE, a, zero);
+            let q = k.m.cmp(k.b, pred::NE, b, zero);
+            let and0 = k.m.bin(k.b, Bin::And, p, q);
+            let z0 = k.m.cast(k.b, Cast::ZExt, and0, i32t);
+            // Intervening store should NOT prevent within-block pure i1 CSE.
+            k.m.call(k.b, k.writes, vec![z0, zero]);
+            let and1 = k.m.bin(k.b, Bin::And, p, q);
+            let z1 = k.m.cast(k.b, Cast::ZExt, and1, i32t);
+            k.m.call(k.b, k.writes, vec![z1, one]);
+            k.m.terminate(k.b, Term::Br(b1));
+
+            let and2 = k.m.bin(b1, Bin::And, p, q);
+            let z2 = k.m.cast(b1, Cast::ZExt, and2, i32t);
+            k.m.call(b1, k.writes, vec![z2, two]);
+            k.m.terminate(b1, Term::Ret);
+
+            // Use REUSE only (without CFG simplification merging b0+b1).
+            k.m.optimise(REUSE);
+            set_test_cse_local_mode(prev);
+            let count_i1_and = |blk: usize| {
+                k.m.blocks[blk]
+                    .body
+                    .iter()
+                    .filter(|&&id| {
+                        let inst = &k.m.insts[id as usize];
+                        matches!(inst.op, Op::Bin(Bin::And, _, _))
+                            && k.m.types[inst.ty.0 as usize] == TypeDef::Int(1)
+                    })
+                    .count()
+            };
+            (count_i1_and(k.b), count_i1_and(b1))
+        };
+
+        // Global CSE (`mode = 0`): deduplicates both within b0 and into child b1.
+        assert_eq!(run(0), (1, 0));
+        // Block-local `bools` (`mode = CSE_LOCAL_BOOLS`): deduplicates within b0
+        // (across the intervening store), keeps b1's `i1` `and` local to b1.
+        assert_eq!(run(CSE_LOCAL_BOOLS), (1, 1));
+    }
 }
+
+#[path = "d2.rs"]
+mod d2;
+#[path = "uniform_analysis.rs"]
+mod uniform_analysis;

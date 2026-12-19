@@ -526,6 +526,8 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
+    /// Lock-free 64 KiB page tracker mirroring `lanes.destinations`.
+    in_flight: std::sync::Arc<destinations::InFlightTracker>,
     /// Requests to start, or staging space freed.
     work: Condvar,
     /// A request finished (for full queues and `close`).
@@ -729,10 +731,12 @@ fn scheduler() -> Option<&'static Scheduler> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
+            let destinations = destinations::Destinations::default();
+            let in_flight = destinations.tracker();
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
-                    destinations: Default::default(),
+                    destinations,
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
@@ -744,6 +748,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     lane_now: [0; PRIORITY_CLASSES],
                     oldest: order_oldest(),
                 }),
+                in_flight,
                 work: Condvar::new(),
                 finished: Condvar::new(),
             })
@@ -921,15 +926,9 @@ fn cost(request: &Request) -> u64 {
 }
 
 /// A worker: runs the next read of the most deserving queue.
+/// Thread priority is configured by the spawner using `LARP_DSTORAGE_PRIORITY`
+/// (honoring `LARP_THREAD_PRIORITY=0`).
 fn work(scheduler: &'static Scheduler) {
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut jobs) = lanes.start_merged() else {
@@ -1496,7 +1495,11 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    scheduler.lock().destinations.meets(at, len)
+    match scheduler.in_flight.query(at, len) {
+        destinations::InFlightQuery::None => false,
+        destinations::InFlightQuery::Definite => true,
+        destinations::InFlightQuery::Maybe => scheduler.lock().destinations.meets(at, len),
+    }
 }
 
 // Request options.
@@ -1923,10 +1926,95 @@ fn with_unpacked_source<R>(
     }
     let intermediate_size = request.intermediate_size as usize;
     let mut packed = Scratch::take(&INTERMEDIATE_SCRATCH, intermediate_size);
-    let n = inflate(&src_scratch.as_slice()[..read], packed.as_mut_slice())
-        .map_err(|hr| fail(request, hr, "zlib"))?;
+    let n = match inflate(&src_scratch.as_slice()[..read], packed.as_mut_slice()) {
+        Ok(n) => n,
+        Err(hr) => {
+            if let Some(fresh) = retry_read_uncached(request, src_scratch.as_mut_slice()) {
+                inflate(&src_scratch.as_slice()[..fresh], packed.as_mut_slice())
+                    .map_err(|hr| fail(request, hr, "zlib (uncached retry)"))?
+            } else {
+                return Err(fail(request, hr, "zlib"));
+            }
+        }
+    };
     drop(src_scratch);
     f(&packed.as_slice()[..n])
+}
+
+/// Cold retry path for file-backed zlib streams: if the Windows page cache
+/// delivered a corrupted page, reopen the original file handle with
+/// `FILE_FLAG_NO_BUFFERING`, read the 4 KiB-aligned sector range directly from
+/// disk, and copy the requested slice into `out`.
+#[cold]
+fn retry_read_uncached(request: &Request, out: &mut [u8]) -> Option<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile,
+    };
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const ALIGN: usize = 4096;
+    if request.options & MEMORY_SOURCE != 0 || out.is_empty() || out.len() > (64 << 20) {
+        return None;
+    }
+    let skip = (request.offset % ALIGN as u64) as usize;
+    let start = request.offset - skip as u64;
+    let end = skip.checked_add(out.len())?;
+    let span = end.next_multiple_of(ALIGN);
+    if start.checked_add(span as u64)? > i64::MAX as u64 {
+        return None;
+    }
+    // SAFETY: `request.source` is a live `Instance<File>` held by `QueuedRequest`.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    // SAFETY: reopens the already-open file handle for unbuffered sector reads.
+    let handle = unsafe {
+        ReOpenFile(
+            state.file.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_FLAG_NO_BUFFERING,
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `handle` is an owned Win32 file handle returned by `ReOpenFile`.
+    let uncached = unsafe { std::fs::File::from_raw_handle(handle) };
+    let layout = std::alloc::Layout::from_size_align(span, ALIGN).ok()?;
+    // SAFETY: `span > 0` and `ALIGN` is a power of two.
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    if ptr.is_null() {
+        return None;
+    }
+    struct AlignedBuf(*mut u8, std::alloc::Layout);
+    impl Drop for AlignedBuf {
+        fn drop(&mut self) {
+            // SAFETY: allocated with `self.1`.
+            unsafe { std::alloc::dealloc(self.0, self.1) };
+        }
+    }
+    let guard = AlignedBuf(ptr, layout);
+    // SAFETY: `guard.0` points to `span` writable bytes.
+    let aligned = unsafe { std::slice::from_raw_parts_mut(guard.0, span) };
+    let mut done = 0;
+    while done < span {
+        match uncached.seek_read(&mut aligned[done..], start + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(_) => return None,
+        }
+    }
+    if done < end {
+        return None;
+    }
+    out.copy_from_slice(&aligned[skip..end]);
+    tracing::warn!(
+        offset = request.offset,
+        len = out.len(),
+        "dstorage: retried failed zlib read with FILE_FLAG_NO_BUFFERING"
+    );
+    Some(out.len())
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1936,7 +2024,19 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => match inflate(source, out) {
+            Ok(n) => Ok(n),
+            Err(hr) => {
+                if request.options & MEMORY_SOURCE == 0 {
+                    let mut fresh = vec![0u8; request.source_size as usize];
+                    if let Some(read) = retry_read_uncached(request, &mut fresh) {
+                        return inflate(&fresh[..read], out)
+                            .map_err(|hr| fail(request, hr, "zlib (uncached retry)"));
+                    }
+                }
+                Err(fail(request, hr, "zlib"))
+            }
+        },
     }
 }
 

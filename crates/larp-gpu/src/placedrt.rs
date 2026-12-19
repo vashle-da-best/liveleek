@@ -29,23 +29,120 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::Interface;
 
 /// Whether placed-RT allocation is on (read once, logged).
-/// Defaults to on on native Windows discrete NVIDIA GPUs (#3285);
-/// `LARP_COMMITTED_RT_PLACED_TEST=0|1` overrides explicitly.
+/// `LARP_COMMITTED_RT_PLACED_TEST=0|1` says it. Unset, on native Windows
+/// discrete NVIDIA GPUs only where this driver is measured to take more for
+/// a committed render target than its allocation size ([`driver_ratio`]):
+/// LarpCity #3285 found 3.000x on an RTX 5080 with 621.40; an RTX 5070 with
+/// 621.47 took 1.000x for every format, size and creation call (1.3.29
+/// probe), where placing only cost a CPU-waited initialisation per target
+/// (1.3.28 run: 39 targets, 176 ms in all, 75 ms the longest, on the
+/// thread making the texture).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = match std::env::var("LARP_COMMITTED_RT_PLACED_TEST") {
-            Ok(v) if !v.trim().is_empty() => larp_core::switch::on("LARP_COMMITTED_RT_PLACED_TEST"),
-            _ => crate::host::host().is_some_and(|h| h.is_discrete_nvidia() && !crate::host::on_wine()),
+        let (on, why) = match std::env::var("LARP_COMMITTED_RT_PLACED_TEST") {
+            Ok(v) if !v.trim().is_empty() => {
+                (larp_core::switch::on("LARP_COMMITTED_RT_PLACED_TEST"), "LARP_COMMITTED_RT_PLACED_TEST".to_owned())
+            }
+            _ => match crate::host::host().filter(|h| h.is_discrete_nvidia() && !crate::host::on_wine()) {
+                None => (false, "not a discrete NVIDIA card on Windows".to_owned()),
+                Some(host) => match driver_ratio(host) {
+                    Some(ratio) => (
+                        ratio >= DRIVER_RATIO_ON,
+                        format!("this driver takes {ratio:.2}x the allocation size for a committed target"),
+                    ),
+                    // Not measured: as 1.3.28 did.
+                    None => (true, "the driver's cost could not be measured".to_owned()),
+                },
+            },
         };
         tracing::info!(
             on,
             "committed render targets (2D, one sample, R8G8B8A8_UNORM, _SRGB, B8G8R8A8_UNORM, \
-             R10G10B10A2_UNORM) placed in a heap of their own instead \
-             (LARP_COMMITTED_RT_PLACED_TEST, #3285)"
+             R10G10B10A2_UNORM) placed in a heap of their own instead: {why} (LARP_COMMITTED_RT_PLACED_TEST, #3285)"
         );
         on
     })
+}
+
+/// From this ratio of card memory taken to allocation size a committed
+/// target is placed instead: between the 1.000x of a driver that adds
+/// nothing and the 3.000x of #3285's.
+const DRIVER_RATIO_ON: f64 = 1.5;
+
+/// What the driver takes in the card's own memory for committed render
+/// targets of the kind [`eligible`] picks, as a ratio of their allocation
+/// size: the most of three looks, each over four 2048x2048 R8G8B8A8_UNORM
+/// targets made at once with the layer's call (`CreateCommittedResource3`,
+/// a castable list) and let go. Another thread making memory meanwhile can
+/// only raise a look, toward placing, as 1.3.28 always did; one freeing
+/// meanwhile can lower one look, hence the most of three. About 64 MB for a
+/// few milliseconds, once, at the first committed target.
+fn driver_ratio(host: &crate::host::Host) -> Option<f64> {
+    let device = host.device10()?;
+    let used = || host.video_memory().map(|m| m[1]);
+    let desc1 = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 2048,
+        Height: 2048,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    let plain = D3D12_RESOURCE_DESC {
+        Dimension: desc1.Dimension,
+        Alignment: 0,
+        Width: desc1.Width,
+        Height: desc1.Height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: desc1.Format,
+        SampleDesc: desc1.SampleDesc,
+        Layout: desc1.Layout,
+        Flags: desc1.Flags,
+    };
+    // SAFETY: a plain query on a live device.
+    let size = unsafe { host.device.GetResourceAllocationInfo(0, &[plain]) }.SizeInBytes;
+    if size == 0 || size == u64::MAX {
+        return None;
+    }
+    let casts = [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB];
+    let clear = D3D12_CLEAR_VALUE { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..Default::default() };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    const N: usize = 4;
+    let mut most: Option<f64> = None;
+    for _ in 0..3 {
+        let before = used()?;
+        let mut made = Vec::with_capacity(N);
+        for _ in 0..N {
+            let mut t: Option<ID3D12Resource> = None;
+            // SAFETY: a description, clear value and formats of ours; the out
+            // pointer is ours.
+            let ok = unsafe {
+                device.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                    Some(&clear),
+                    None::<&ID3D12ProtectedResourceSession>,
+                    Some(&casts),
+                    &mut t,
+                )
+            };
+            made.push(ok.ok().and(t)?);
+        }
+        let after = used()?;
+        drop(made);
+        let ratio = after.saturating_sub(before) as f64 / (size * N as u64) as f64;
+        most = Some(most.map_or(ratio, |m: f64| m.max(ratio)));
+    }
+    most
 }
 
 /// The formats measured in #3285.

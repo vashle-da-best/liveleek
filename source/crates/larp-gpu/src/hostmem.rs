@@ -214,6 +214,11 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
 }
 
+/// Shared alias heap bytes tracked until the host destroys each heap.
+pub(crate) fn alias_heap_bytes() -> u64 {
+    BYTES[Pool::AliasPool as usize][Place::Card as usize].load(Ordering::Relaxed)
+}
+
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
@@ -512,21 +517,26 @@ fn attribution() {
     if let Some(f) = crate::cardmem::figures() {
         let layer = a.total(Place::Card);
         let [targets, target_bytes] = committed_targets();
-        let [members, own, held] = crate::poolheap::last_layout();
         tracing::info!(
             "card memory outside the layer's account, MB: {} (Windows counts {} for the process, the layer's pools and \
-             heaps {}); committed render and depth targets {} ({} MB); alias pool: {} members, {} MB with memory of \
-             their own each in {} MB shared (on: {})",
+             heaps {}); committed render and depth targets {} ({} MB)",
             mb(f.used.saturating_sub(layer)),
             mb(f.used),
             mb(layer),
             targets,
             mb(target_bytes),
-            members,
-            mb(own),
-            mb(held),
-            u8::from(crate::cardmem::share_pool_backing()),
         );
+        if let Some(([members, own, planned, allocated], active, unlinked)) = crate::poolheap::census() {
+            tracing::info!(
+                members,
+                independent_mib = mb(own),
+                planned_shared_mib = mb(planned),
+                allocated_shared_mib = mb(allocated),
+                active_shared_mib = mb(active),
+                shared_mib_outside_live_layouts = mb(unlinked),
+                "alias pool census: last placement and live shared heaps"
+            );
+        }
     }
     // 1.3.14.kangaroo: where the buffer heaps' free space lies, so a run
     // shows whether it is held by copies of title memory or by the

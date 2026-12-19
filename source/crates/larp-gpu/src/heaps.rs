@@ -725,7 +725,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
         } else {
             put_in(pool, Heap {
                 heap, size: heap_size, usable: heap_size, free: BTreeMap::from([(0, heap_size)]),
-                free_bytes: heap_size, empty_since_ms: None,
+                free_bytes: heap_size, empty_since_ms: Some(crate::host::now_ms()),
             });
             None
         }
@@ -844,6 +844,70 @@ pub(crate) fn handed_bytes() -> u64 {
     (h.queue.len() + h.releasing) as u64 * HEAP
 }
 
+/// Releases empty upload heaps idle for at least `idle_ms` beyond `keep_empty` warm spares.
+/// Releasing happens outside the pool lock via `hand_or_release` so the render thread never stalls.
+pub(crate) fn trim_idle_upload_heaps(now_ms: u64, idle_ms: u64, keep_empty: usize) -> (usize, u64) {
+    let taken: Vec<(ID3D12Heap, u64)> = {
+        let mut pool = pool(Kind::Upload as usize);
+        let candidates: Vec<(usize, Option<u64>)> = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                slot.as_ref()
+                    .filter(|h| h.empty())
+                    .map(|h| (i, h.empty_since_ms))
+            })
+            .collect();
+        let to_release = select_idle_upload_indices(&candidates, now_ms, idle_ms, keep_empty);
+        let mut out = Vec::with_capacity(to_release.len());
+        for idx in to_release {
+            if let Some(h) = pool.heaps[idx].take() {
+                out.push((h.heap, h.size));
+            }
+        }
+        out
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for (heap, size) in taken {
+        count += 1;
+        bytes = bytes.saturating_add(size);
+        crate::ahead::count(crate::ahead::counter::UPLOAD_TRIMMED);
+        hand_or_release(heap);
+    }
+    (count, bytes)
+}
+
+fn select_idle_upload_indices(
+    empty: &[(usize, Option<u64>)],
+    now_ms: u64,
+    idle_ms: u64,
+    keep_empty: usize,
+) -> Vec<usize> {
+    if empty.len() <= keep_empty {
+        return Vec::new();
+    }
+    let mut excess = empty.len() - keep_empty;
+    let mut aged: Vec<(usize, u64)> = empty
+        .iter()
+        .filter_map(|&(idx, since)| {
+            let since = since?;
+            (now_ms.saturating_sub(since) >= idle_ms).then_some((idx, since))
+        })
+        .collect();
+    aged.sort_by_key(|&(_, since)| since);
+    let mut out = Vec::new();
+    for (idx, _) in aged {
+        if excess == 0 {
+            break;
+        }
+        out.push(idx);
+        excess -= 1;
+    }
+    out
+}
+
 /// Under the host's RAM floor: one empty upload heap beyond the kind's one spare is taken out and
 /// released (handed over); `true` if one was, so the caller goes on next pass.
 pub(crate) fn trim_one() -> bool {
@@ -886,7 +950,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        if on_card(kind) && h.empty() {
+        if (on_card(kind) || kind == Kind::Upload as usize) && h.empty() {
             h.empty_since_ms = Some(crate::host::now_ms());
         }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
@@ -1240,24 +1304,33 @@ pub(crate) fn counts() -> [u64; 5] {
     ]
 }
 
-/// Releases one GPU-local spare that has stayed empty between sweeps.
+/// Releases GPU-local spares that have stayed empty between sweeps.
 /// Allocation and removal use the same pool lock. Driver release happens
 /// after unlocking, as in the normal retirement path.
 pub(crate) fn trim_idle_card_spare(now_ms: u64) -> u64 {
+    let mut total = 0u64;
     for kind in CARD_KINDS.map(|kind| kind as usize) {
-        let released = {
+        let released: Vec<Heap> = {
             let mut card = pool(kind);
-            card.heaps.iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|heap| idle_card_spare(heap.empty(), heap.empty_since_ms, now_ms)))
-                .and_then(Option::take)
+            let mut out = Vec::new();
+            for slot in card.heaps.iter_mut() {
+                if slot
+                    .as_ref()
+                    .is_some_and(|heap| idle_card_spare(heap.empty(), heap.empty_since_ms, now_ms))
+                    && let Some(heap) = slot.take()
+                {
+                    out.push(heap);
+                }
+            }
+            out
         };
-        if let Some(heap) = released {
+        for heap in released {
             let size = heap.size;
+            total = total.saturating_add(size);
             release(heap.heap, kind, size);
-            return size;
         }
     }
-    0
+    total
 }
 
 /// How full the card's heaps of each kind are: for [`Kind::Card`] and
@@ -1551,5 +1624,22 @@ mod tight_tests {
         assert_eq!(tight_len_for(1_000, 1_024, 0, 16 << 20), None);
         assert_eq!(tight_len_for(1_000, 1_024, 96, 16 << 20), None);
         assert_eq!(tight_len_for(17 << 20, 17 << 20, 128, 16 << 20), None);
+    }
+
+    #[test]
+    fn select_idle_upload_indices_keeps_warm_spares_and_oldest_first() {
+        let empty = [
+            (0, Some(10_000)), // age 20s
+            (1, Some(25_000)), // age 5s (too fresh)
+            (2, Some(5_000)),  // age 25s (oldest)
+            (3, Some(12_000)), // age 18s
+            (4, None),         // no timestamp
+        ];
+        // Keep 2 warm spares -> at most 3 excess, 3 are >= 15s old -> picks oldest 3 in order.
+        assert_eq!(select_idle_upload_indices(&empty, 30_000, 15_000, 2), vec![2, 0, 3]);
+        // Keep 4 -> at most 1 excess -> picks only the single oldest idle heap.
+        assert_eq!(select_idle_upload_indices(&empty, 30_000, 15_000, 4), vec![2]);
+        // Keep >= len -> releases none.
+        assert!(select_idle_upload_indices(&empty, 30_000, 15_000, 5).is_empty());
     }
 }

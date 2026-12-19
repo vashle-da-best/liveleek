@@ -155,11 +155,21 @@ fn card_heap_sizes() -> (u64, u64) {
 }
 
 fn heap_bytes(kind: Kind) -> u64 {
-    if kind.on_card() { card_heap_sizes().0 } else { HEAP }
+    match kind {
+        Kind::CardTiles => TILES_HEAP,
+        Kind::CardTilesFixed => TILES_FIXED_HEAP,
+        _ if kind.on_card() => card_heap_sizes().0,
+        _ => HEAP,
+    }
 }
 
 fn most_bytes(kind: Kind) -> u64 {
-    if kind.on_card() { card_heap_sizes().1 } else { MOST }
+    match kind {
+        Kind::CardTiles => TILES_HEAP,
+        Kind::CardTilesFixed => TILES_FIXED_HEAP,
+        _ if kind.on_card() => card_heap_sizes().1,
+        _ => MOST,
+    }
 }
 
 /// Where a buffer's memory is and how it is reached.
@@ -195,16 +205,40 @@ pub(crate) enum Kind {
     /// 256-byte offsets tight pieces leave. Only shaders' reads reach these copies (a write
     /// makes the object leave the class), so a write past a copy cannot reach its neighbour.
     CardCopiesTight = 6,
+    /// 1.3.29: the card's memory for the chunks streamed geometry's reserved buffers map
+    /// (`crate::sparse` `Class::Geometry`, 4 MiB each), in 16 MiB heaps of their own. In the
+    /// 1.3.28 run the heaps for what comes and goes held 520 MB free in 69 heaps, 287 MB of it
+    /// in 10 heaps under a quarter held: chunks that stay mapped for minutes kept heaps that
+    /// frames' short-lived buffers had left (LarpCity #5692 measured the same on a 6 GB card).
+    CardTiles = 7,
+    /// 1.3.29: the card's memory for the chunks of reserved buffers that never move and live
+    /// long: ray tracing's positions' pool (1 MiB chunks) and the title's structure memory
+    /// (64 KiB), in 4 MiB heaps of their own (#5692: 13 x 16 MiB heaps holding 125-145 MB free
+    /// became 39 x 4 MiB holding 15-38 MB).
+    CardTilesFixed = 8,
 }
 
 /// How many kinds there are (`POOLS`, `MAKING`).
-const KINDS: usize = 7;
-const CARD_KINDS: [Kind; 4] = [Kind::Card, Kind::CardCopies, Kind::CardScratch, Kind::CardCopiesTight];
+const KINDS: usize = 9;
+const CARD_KINDS: [Kind; 6] =
+    [Kind::Card, Kind::CardCopies, Kind::CardScratch, Kind::CardCopiesTight, Kind::CardTiles, Kind::CardTilesFixed];
+
+/// The heap and largest piece of the tile kinds ([`Kind::CardTiles`], [`Kind::CardTilesFixed`]).
+const TILES_HEAP: u64 = 16 << 20;
+const TILES_FIXED_HEAP: u64 = 4 << 20;
 
 impl Kind {
     /// Whether its heaps lie in the card's memory.
     fn on_card(self) -> bool {
-        matches!(self, Kind::Card | Kind::CardCopies | Kind::CardScratch | Kind::CardCopiesTight)
+        matches!(
+            self,
+            Kind::Card
+                | Kind::CardCopies
+                | Kind::CardScratch
+                | Kind::CardCopiesTight
+                | Kind::CardTiles
+                | Kind::CardTilesFixed
+        )
     }
 
     /// Whether its buffers are placed tight ([`TIGHT_STEP`]).
@@ -455,7 +489,12 @@ fn create(device: &ID3D12Device, kind: Kind, attempt: Option<u64>) -> Option<(ID
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
-            Kind::Card | Kind::CardCopies | Kind::CardScratch | Kind::CardCopiesTight => {
+            Kind::Card
+            | Kind::CardCopies
+            | Kind::CardScratch
+            | Kind::CardCopiesTight
+            | Kind::CardTiles
+            | Kind::CardTilesFixed => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -686,7 +725,7 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
         } else {
             put_in(pool, Heap {
                 heap, size: heap_size, usable: heap_size, free: BTreeMap::from([(0, heap_size)]),
-                free_bytes: heap_size, empty_since_ms: None,
+                free_bytes: heap_size, empty_since_ms: Some(crate::host::now_ms()),
             });
             None
         }
@@ -805,6 +844,70 @@ pub(crate) fn handed_bytes() -> u64 {
     (h.queue.len() + h.releasing) as u64 * HEAP
 }
 
+/// Releases empty upload heaps idle for at least `idle_ms` beyond `keep_empty` warm spares.
+/// Releasing happens outside the pool lock via `hand_or_release` so the render thread never stalls.
+pub(crate) fn trim_idle_upload_heaps(now_ms: u64, idle_ms: u64, keep_empty: usize) -> (usize, u64) {
+    let taken: Vec<(ID3D12Heap, u64)> = {
+        let mut pool = pool(Kind::Upload as usize);
+        let candidates: Vec<(usize, Option<u64>)> = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                slot.as_ref()
+                    .filter(|h| h.empty())
+                    .map(|h| (i, h.empty_since_ms))
+            })
+            .collect();
+        let to_release = select_idle_upload_indices(&candidates, now_ms, idle_ms, keep_empty);
+        let mut out = Vec::with_capacity(to_release.len());
+        for idx in to_release {
+            if let Some(h) = pool.heaps[idx].take() {
+                out.push((h.heap, h.size));
+            }
+        }
+        out
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for (heap, size) in taken {
+        count += 1;
+        bytes = bytes.saturating_add(size);
+        crate::ahead::count(crate::ahead::counter::UPLOAD_TRIMMED);
+        hand_or_release(heap);
+    }
+    (count, bytes)
+}
+
+fn select_idle_upload_indices(
+    empty: &[(usize, Option<u64>)],
+    now_ms: u64,
+    idle_ms: u64,
+    keep_empty: usize,
+) -> Vec<usize> {
+    if empty.len() <= keep_empty {
+        return Vec::new();
+    }
+    let mut excess = empty.len() - keep_empty;
+    let mut aged: Vec<(usize, u64)> = empty
+        .iter()
+        .filter_map(|&(idx, since)| {
+            let since = since?;
+            (now_ms.saturating_sub(since) >= idle_ms).then_some((idx, since))
+        })
+        .collect();
+    aged.sort_by_key(|&(_, since)| since);
+    let mut out = Vec::new();
+    for (idx, _) in aged {
+        if excess == 0 {
+            break;
+        }
+        out.push(idx);
+        excess -= 1;
+    }
+    out
+}
+
 /// Under the host's RAM floor: one empty upload heap beyond the kind's one spare is taken out and
 /// released (handed over); `true` if one was, so the caller goes on next pass.
 pub(crate) fn trim_one() -> bool {
@@ -847,7 +950,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        if on_card(kind) && h.empty() {
+        if (on_card(kind) || kind == Kind::Upload as usize) && h.empty() {
             h.empty_since_ms = Some(crate::host::now_ms());
         }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
@@ -1111,6 +1214,11 @@ impl Tiles {
         &self.heap
     }
 
+    /// The number of the heap it lies in, among its kind's.
+    pub(crate) fn number(&self) -> usize {
+        self.number
+    }
+
     /// Its offset in the heap, in bytes (on 64 KiB, a tile's size).
     pub(crate) fn at(&self) -> u64 {
         self.at
@@ -1122,6 +1230,51 @@ impl Drop for Tiles {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
         put_back(self.kind as usize, self.number, self.at, self.len);
     }
+}
+
+/// The card's chunk heaps whose chunks move ([`Kind::CardTiles`], `crate::sparse` `moves`):
+/// each one's number, free bytes and bytes pieces may be cut from.
+pub(crate) fn tile_heaps() -> Vec<(usize, u64, u64)> {
+    pool(Kind::CardTiles as usize)
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| h.as_ref().map(|h| (i, h.free_bytes, h.usable)))
+        .collect()
+}
+
+/// A piece of `len` bytes of a chunk heap of the card's ([`Kind::CardTiles`]) with fewer than
+/// `than_free` bytes free, the fullest such heap with room; no heap is made (LarpCity #5692).
+/// For a chunk moved out of an emptier heap (`crate::sparse` `moves`): each move leaves the
+/// heaps fuller where they were fuller, so the emptiest ones go back.
+pub(crate) fn tiles_fuller(account: crate::hostmem::Pool, len: u64, than_free: u64) -> Option<Tiles> {
+    if len == 0 || !len.is_multiple_of(STEP) {
+        return None;
+    }
+    let kind = Kind::CardTiles;
+    let (heap, number, at) = {
+        let mut p = pool(kind as usize);
+        let (_, i, at, n) = p
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref().filter(|h| h.free_bytes < than_free)?;
+                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+                Some((h.free_bytes, i, at, n))
+            })
+            .min_by_key(|&(free, i, ..)| (free, i))?;
+        let h = p.heaps[i].as_mut()?;
+        h.free.remove(&at);
+        if n > len {
+            h.free.insert(at + len, n - len);
+        }
+        h.free_bytes -= len;
+        h.empty_since_ms = None;
+        (h.heap.clone(), i, at)
+    };
+    crate::hostmem::piece(account, kind.place(), len);
+    Some(Tiles { heap, number, at, len, kind, pool: account })
 }
 
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
@@ -1151,34 +1304,48 @@ pub(crate) fn counts() -> [u64; 5] {
     ]
 }
 
-/// Releases one GPU-local spare that has stayed empty between sweeps.
+/// Releases GPU-local spares that have stayed empty between sweeps.
 /// Allocation and removal use the same pool lock. Driver release happens
 /// after unlocking, as in the normal retirement path.
 pub(crate) fn trim_idle_card_spare(now_ms: u64) -> u64 {
+    let mut total = 0u64;
     for kind in CARD_KINDS.map(|kind| kind as usize) {
-        let released = {
+        let released: Vec<Heap> = {
             let mut card = pool(kind);
-            card.heaps.iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|heap| idle_card_spare(heap.empty(), heap.empty_since_ms, now_ms)))
-                .and_then(Option::take)
+            let mut out = Vec::new();
+            for slot in card.heaps.iter_mut() {
+                if slot
+                    .as_ref()
+                    .is_some_and(|heap| idle_card_spare(heap.empty(), heap.empty_since_ms, now_ms))
+                    && let Some(heap) = slot.take()
+                {
+                    out.push(heap);
+                }
+            }
+            out
         };
-        if let Some(heap) = released {
+        for heap in released {
             let size = heap.size;
+            total = total.saturating_add(size);
             release(heap.heap, kind, size);
-            return size;
         }
     }
-    0
+    total
 }
 
 /// How full the card's heaps of each kind are: for [`Kind::Card`] and
 /// [`Kind::CardCopies`], `[heaps, bytes held in pieces, bytes free, heaps
 /// under a quarter held, bytes free in those]`. The last two are what the
 /// pieces left in them keep from the card: memory no reclaim can give back.
-pub(crate) fn card_occupancy() -> [[u64; 5]; 2] {
-    let mut out = [[0u64; 5]; 2];
+pub(crate) fn card_occupancy() -> [[u64; 5]; 4] {
+    let mut out = [[0u64; 5]; 4];
     for kind in CARD_KINDS {
-        let o = &mut out[usize::from(matches!(kind, Kind::CardCopies | Kind::CardCopiesTight))];
+        let o = &mut out[match kind {
+            Kind::CardCopies | Kind::CardCopiesTight => 1,
+            Kind::CardTiles => 2,
+            Kind::CardTilesFixed => 3,
+            _ => 0,
+        }];
         let pool = pool(kind as usize);
         for h in pool.heaps.iter().flatten() {
             let held = h.usable - h.free_bytes;
@@ -1196,6 +1363,19 @@ pub(crate) fn card_occupancy() -> [[u64; 5]; 2] {
 
 fn idle_card_spare(empty: bool, empty_since_ms: Option<u64>, now_ms: u64) -> bool {
     empty && empty_since_ms.is_some_and(|since| now_ms.saturating_sub(since) >= 5_000)
+}
+
+#[test]
+fn reserved_buffers_chunks_have_card_heaps_of_their_own() {
+    for kind in [Kind::CardTiles, Kind::CardTilesFixed] {
+        assert!(kind.on_card() && on_card(kind as usize) && CARD_KINDS.contains(&kind));
+        assert!(!kind.tight());
+    }
+    // A geometry chunk (4 MiB) fits a tiles heap; positions (1 MiB) and structures (64 KiB)
+    // a fixed one; every heap a whole number of chunks.
+    assert!(most_bytes(Kind::CardTiles) >= 4 << 20 && heap_bytes(Kind::CardTiles) % (4 << 20) == 0);
+    assert!(most_bytes(Kind::CardTilesFixed) >= 1 << 20 && heap_bytes(Kind::CardTilesFixed) % (1 << 20) == 0);
+    assert_eq!(KINDS, 9);
 }
 
 #[test]
@@ -1260,10 +1440,10 @@ mod trim_tests {
         assert!(on_card(Kind::CardCopies as usize) && !on_card(Kind::Shared as usize));
         assert_eq!(heap_bytes(Kind::CardCopies), heap_bytes(Kind::Card));
         assert_eq!(most_bytes(Kind::CardCopies), most_bytes(Kind::Card));
-        assert_eq!(POOLS.len(), Kind::CardCopiesTight as usize + 1);
+        assert_eq!(POOLS.len(), Kind::CardTilesFixed as usize + 1);
         assert!(Kind::CardScratch.on_card() && on_card(Kind::CardScratch as usize));
         assert_eq!(heap_bytes(Kind::CardScratch), heap_bytes(Kind::Card));
-        assert_eq!(card_occupancy(), [[0; 5]; 2]);
+        assert_eq!(card_occupancy(), [[0; 5]; 4]);
     }
 
     #[test]
@@ -1444,5 +1624,22 @@ mod tight_tests {
         assert_eq!(tight_len_for(1_000, 1_024, 0, 16 << 20), None);
         assert_eq!(tight_len_for(1_000, 1_024, 96, 16 << 20), None);
         assert_eq!(tight_len_for(17 << 20, 17 << 20, 128, 16 << 20), None);
+    }
+
+    #[test]
+    fn select_idle_upload_indices_keeps_warm_spares_and_oldest_first() {
+        let empty = [
+            (0, Some(10_000)), // age 20s
+            (1, Some(25_000)), // age 5s (too fresh)
+            (2, Some(5_000)),  // age 25s (oldest)
+            (3, Some(12_000)), // age 18s
+            (4, None),         // no timestamp
+        ];
+        // Keep 2 warm spares -> at most 3 excess, 3 are >= 15s old -> picks oldest 3 in order.
+        assert_eq!(select_idle_upload_indices(&empty, 30_000, 15_000, 2), vec![2, 0, 3]);
+        // Keep 4 -> at most 1 excess -> picks only the single oldest idle heap.
+        assert_eq!(select_idle_upload_indices(&empty, 30_000, 15_000, 4), vec![2]);
+        // Keep >= len -> releases none.
+        assert!(select_idle_upload_indices(&empty, 30_000, 15_000, 5).is_empty());
     }
 }

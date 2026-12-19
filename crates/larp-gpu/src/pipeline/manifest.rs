@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 28] = [
+const RUNTIME_ONLY: [&str; 36] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -60,6 +60,8 @@ const RUNTIME_ONLY: [&str; 28] = [
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_STARTUP_WAIT",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
+    "LARP_PSO_EVICT_SECS",
+    "LARP_MAX_LIVE_PSOS",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_PERF_TRACE",
@@ -67,6 +69,12 @@ const RUNTIME_ONLY: [&str; 28] = [
     "LARP_PLANNED_MIP_RECORD",
     "LARP_EARLY_MEMORY_RECLAIM",
     "LARP_TEXTURE_ALLOC_INFO_CACHE",
+    "LARP_TEXTURE_PAGE_DECOMMIT",
+    "LARP_RT_HW_PROBE",
+    "LARP_RT_OMM_FORMAT",
+    "LARP_RT_OMM_LEVEL",
+    "LARP_RT_OMM_STREAM_HDR",
+    "LARP_RT_TRIM_LIVE",
     "LARP_GPU_DETILE_SCRATCH_CAP",
     "LARP_CARD_TIMES",
     "LARP_CARD_HEAP_MB",

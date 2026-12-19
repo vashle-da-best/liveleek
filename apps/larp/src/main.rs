@@ -57,6 +57,10 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
 #[derive(Parser)]
 #[command(
     name = "larp",
@@ -219,6 +223,15 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // Allow larp-gpu warmup workers and post-warmup trims to force mimalloc
+    // decommit (`MEM_DECOMMIT`) on idle/exiting threads so bulk shader
+    // translation does not leave gigabytes pinned in Windows commit charge.
+    larp_gpu::set_allocator_purge(|force| {
+        // SAFETY: `mi_collect` is statically linked by the `mimalloc` global
+        // allocator crate and is thread-safe (operates on the calling thread's
+        // heap and abandoned segments).
+        unsafe { mi_collect(force) };
+    });
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");

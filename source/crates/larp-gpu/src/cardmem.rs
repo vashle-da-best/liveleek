@@ -1255,62 +1255,80 @@ pub(crate) fn may_share_by_need() -> bool {
         && crate::host::host_cell().get().and_then(Option::as_ref).is_some_and(|h| h.is_discrete_nvidia())
 }
 
-/// Whether the members of a placement of the pool share memory, whose host
-/// copies come to `own` bytes with memory of their own each, on a card of
-/// `budget` (as the caller read it for the line it logs): the reason, if
-/// they do. Asked once for a placement, before any host copy of it is made;
-/// once one shares, every later one does (a pool laid out is not taken
-/// apart, and the next placement after an upscaler switch must not double).
-pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
+/// Check eligibility before the layout is built. The pool measures the
+/// savings before allocating and calls `shared_pool_by_need` on success.
+pub(crate) fn share_pool_of(own: u64, figures: Option<Figures>) -> Option<AliasSharing> {
     if share_pool() {
-        return Some("by the card (budget under 10 GB, or LARP_ALIAS_SHARE=1)");
+        return Some(AliasSharing::ByCard);
     }
-    if let Some(&why) = BY_NEED.get() {
-        return Some(why);
+    let figures = figures?;
+    if BY_NEED.get().is_some() || shares_by_need(may_share_by_need(), figures.budget, figures.target(), own) {
+        return Some(AliasSharing::ByNeed);
     }
-    let why = shares_by_need(may_share_by_need(), budget?, own)?;
-    Some(*BY_NEED.get_or_init(|| why))
+    None
 }
 
-/// Set by the first placement of the pool that shares by its need.
-static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-
-/// [`share_pool_of`]'s rule past the card's own: why a pool shares whose
-/// members come to `own` bytes with memory of their own each, on a card with
-/// `budget`. Only under [`SHARE_BY_NEED_UNDER`]: a larger card has room.
-fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
-    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
-        .then_some("memory of their own each would take over a quarter of the card's budget")
+#[derive(Clone, Copy)]
+pub(crate) enum AliasSharing {
+    ByCard,
+    ByNeed,
 }
 
-/// The percentage of the budget past which the members of the alias pool
-/// share memory on a larger card (LarpCity #6272: as a Series X about half
-/// of a 12 GB card's budget at native 4K and three tenths at 1440p, where a
-/// session without sharing went over the budget).
-const SHARE_OVER: u64 = 25;
+impl AliasSharing {
+    /// Explicit overrides and the legacy small-card path keep their
+    /// behavior. For automatic sharing, require meaningful savings over
+    /// the independent allocations after heap alignment and placed members.
+    pub(crate) fn accepts(self, own: u64, planned: u64) -> bool {
+        match self {
+            Self::ByCard => true,
+            Self::ByNeed => own.saturating_sub(planned) >= (own / 16).max(64 << 20),
+        }
+    }
 
-/// The budget from which the alias pool no longer shares by its need: a
-/// budget is under its card's size, so a 16 GB card is under this line and
-/// one of 20 GB or more is not (on a 24 GB card the 4K pool is about a
-/// quarter, and would share in one run and not the next).
-const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::ByCard => "by the card (budget under 10 GB, or LARP_ALIAS_SHARE=1)",
+            Self::ByNeed => "by need (working target and layout savings)",
+        }
+    }
+}
+
+/// Keep considering subsequent generations once shared backing has been
+/// created. A failed or declined layout does not latch this decision.
+static BY_NEED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+pub(crate) fn shared_pool_by_need(sharing: AliasSharing) {
+    if matches!(sharing, AliasSharing::ByNeed) {
+        BY_NEED.get_or_init(|| ());
+    }
+}
+
+/// LarpCity #6272 used a quarter of the budget. Use the existing working
+/// target so the headroom reserved for streaming is excluded from this
+/// decision. Retain the native NVIDIA gate and the 16 GiB budget boundary.
+fn shares_by_need(by_need: bool, budget: u64, target: u64, own: u64) -> bool {
+    by_need && budget < 16 << 30 && target > 0 && own > target / 4
+}
 
 #[test]
-fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
-    let mb = |n: u64| n << 20;
-    // LarpCity #6272's cases: a 12 GB card at native 4K and 1440p as a
-    // Series X shares, a Series S pool at 1080p does not.
-    assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
-    assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
-    assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
-    // Ours: RTX 5070, budget 10,579 MB at 3440x1440.
-    assert!(shares_by_need(true, mb(10579), mb(4000)).is_some());
-    // 24 GB cards have room; the line is 16 GiB.
-    assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
-    assert!(shares_by_need(true, mb(16383), mb(5855)).is_some());
-    assert!(shares_by_need(true, mb(16384), mb(5855)).is_none());
-    // Not a discrete NVIDIA card on Windows: never by need.
-    assert!(shares_by_need(false, mb(11323), mb(5500)).is_none());
+fn alias_sharing_admits_the_observed_ultrawide_pool_with_headroom() {
+    let mib = |n: u64| n << 20;
+    assert!(!shares_by_need(true, mib(10579), mib(10579), mib(2366)));
+    assert!(shares_by_need(true, mib(10579), mib(9043), mib(2366)));
+    assert!(shares_by_need(true, mib(11323), mib(9787), mib(3400)));
+    assert!(!shares_by_need(true, mib(10579), mib(9043), mib(1800)));
+    assert!(!shares_by_need(true, mib(16384), mib(14848), mib(5855)));
+    assert!(!shares_by_need(false, mib(10579), mib(9043), mib(2366)));
+    assert!(!shares_by_need(true, mib(10579), 0, mib(2366)));
+}
+
+#[test]
+fn automatic_alias_sharing_requires_savings_after_all_heap_costs() {
+    let mib = |n: u64| n << 20;
+    assert!(AliasSharing::ByNeed.accepts(mib(2366), mib(1534)));
+    assert!(!AliasSharing::ByNeed.accepts(mib(2366), mib(2300)));
+    assert!(!AliasSharing::ByNeed.accepts(mib(2366), mib(2400)));
+    assert!(AliasSharing::ByCard.accepts(mib(2366), mib(2400)));
 }
 
 /// The bytes [`may_place`] allowed, and reservations committed, since the

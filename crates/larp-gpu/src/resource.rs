@@ -754,7 +754,10 @@ impl PlacedFootprint {
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        Some((
+            host,
+            [pitch.checked_mul(lines)?, row, lines, u64::from(self.row_pitch)],
+        ))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -1360,6 +1363,8 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
+    pooled: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -3053,6 +3058,14 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
         && hosted(resource, true).is_some()
 }
 
+/// The host copy of title texture `this` if it is made, without making it.
+pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, false).map(|(host, _)| host)
+}
+
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
 #[cfg(feature = "diagnostics")]
@@ -3305,6 +3318,7 @@ impl HostTexture {
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
+            pooled: crate::poolheap::pooled(&texture),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -3326,6 +3340,11 @@ impl HostTexture {
         own
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
+        Self::own(texture, 0)
+    }
+
     /// The host copy of a resource object at a loaded handle
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
@@ -3344,11 +3363,35 @@ impl HostTexture {
         self.rest
     }
 
+    /// Whether it lies in the alias pool's heap, where its memory may be
+    /// other members' too.
+    pub(crate) fn pooled(&self) -> bool {
+        self.pooled
+    }
+
     /// The layout each of its subresources has after the lists submitted
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
+    }
+
+    /// The layout of subresource `index` after the lists submitted so far,
+    /// or `None` if `index` is out of bounds for this texture's shape.
+    pub(crate) fn layout_of(&self, index: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = (mips as usize)
+            .checked_mul(slices as usize)?
+            .checked_mul(planes as usize)?;
+        if (index as usize) >= total {
+            return None;
+        }
+        let guard = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.each.is_empty() {
+            Some(guard.all)
+        } else {
+            guard.each.get(index as usize).copied()
+        }
     }
 
     /// A barrier of the title's in a list now submitted leaves the
@@ -3681,40 +3724,69 @@ fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset, placement)) = &in_pool {
-            let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
-            // SAFETY: as the committed creation below, in a live heap at
-            // an offset of its layout's.
-            let made = unsafe {
-                device.CreatePlacedResource2(
-                    pool_heap,
-                    *offset,
-                    &desc1,
-                    D3D12_BARRIER_LAYOUT(state as i32),
-                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                    (!formats.is_empty()).then_some(formats.as_slice()),
-                    &mut texture,
-                )
+        if let Some((place, placement)) = &in_pool {
+            let made = match place {
+                crate::poolheap::Where::Placed(pool_heap, offset) => {
+                    let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
+                    // SAFETY: as the committed creation below, in a live heap at
+                    // an offset of its layout's.
+                    unsafe {
+                        device.CreatePlacedResource2(
+                            pool_heap,
+                            *offset,
+                            &desc1,
+                            D3D12_BARRIER_LAYOUT(state as i32),
+                            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                            (!formats.is_empty()).then_some(formats.as_slice()),
+                            &mut texture,
+                        )
+                    }
+                }
+                crate::poolheap::Where::Tiled(..) => {
+                    let _zone = larp_tracy::zone!("host texture: CreateReservedResource2");
+                    let reserved = crate::poolheap::reserved_desc(&plain);
+                    // SAFETY: as the committed creation below, a texture in
+                    // 64 KiB tiles; its tiles are mapped ahead of any work
+                    // that reaches it (`crate::poolheap::map`, `send`).
+                    unsafe {
+                        device.CreateReservedResource2(
+                            &reserved,
+                            D3D12_BARRIER_LAYOUT(state as i32),
+                            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                            None::<&ID3D12ProtectedResourceSession>,
+                            (!formats.is_empty()).then_some(formats.as_slice()),
+                            &mut texture,
+                        )
+                    }
+                }
             };
-            match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, *placement) => {
-                    pooled.set(true);
-                    return Ok(Some(t));
+            // (`map` counts its own refusals.)
+            let (held, counted) = match (&made, texture.take(), place) {
+                (Ok(()), Some(t), crate::poolheap::Where::Placed(pool_heap, _)) => {
+                    (crate::poolheap::hold(&t, pool_heap, *placement).then_some(t), false)
                 }
-                (made, _) => {
-                    crate::poolheap::refused();
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            error = ?made.err(),
-                            desc = ?d,
-                            offset,
-                            "a texture of the alias pool could not be placed in the pool's heap: committed instead (said \
-                             once; counted)"
-                        );
-                    });
+                (Ok(()), Some(t), crate::poolheap::Where::Tiled(pool_heap, tiles)) => {
+                    (crate::poolheap::map(&t, pool_heap, tiles, *placement).then_some(t), true)
                 }
+                _ => (None, false),
+            };
+            if let Some(t) = held {
+                pooled.set(true);
+                return Ok(Some(t));
             }
+            if !counted {
+                crate::poolheap::refused();
+            }
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = ?made.as_ref().err(),
+                    desc = ?d,
+                    tiled = matches!(place, crate::poolheap::Where::Tiled(..)),
+                    "a texture of the alias pool could not be made in the pool's heap: committed instead (said once; \
+                     counted)"
+                );
+            });
         }
         if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
             let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
@@ -4580,7 +4652,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
 /// none): a staged view of a placed texture there
 /// (`crate::descriptor::stage`) is made again at its next use.
 fn object_changed(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::texture_changed(address, address + 1);
 }
 
 /// The kind of texture object [`object_at`] found.

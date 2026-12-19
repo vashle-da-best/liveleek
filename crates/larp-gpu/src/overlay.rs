@@ -18,6 +18,7 @@ mod font;
 pub mod perf;
 mod painted;
 pub mod panels;
+pub mod warmup;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -279,9 +280,14 @@ fn number_at(place: Place) -> Option<u64> {
     SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.0)
 }
 
-/// Whether a panel is to be drawn.
+/// Whether a panel (or the startup warmup backdrop) is to be drawn.
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+    SHOWN.load(Ordering::Acquire) || warmup::active()
+}
+
+/// Whether the middle panel (F10 settings menu) is currently shown.
+pub(crate) fn menu_shown() -> bool {
+    SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -1028,10 +1034,16 @@ mod copy {
     unsafe impl Send for UploadSlot {}
     unsafe impl Sync for UploadSlot {}
 
-    /// Token returned to callers (`host.rs`, `dlssfg.rs`) so their retire
-    /// queues keep the upload buffer alive until the GPU finishes reading it.
     #[allow(dead_code)]
-    pub(crate) struct Held(Arc<UploadSlot>);
+    enum HeldInner {
+        Slot(Arc<UploadSlot>),
+        Warmup(super::warmup::WarmupHeld),
+    }
+
+    /// Token returned to callers (`host.rs`, `dlssfg.rs`) so their retire
+    /// queues keep the upload/warmup buffers alive until the GPU finishes reading them.
+    #[allow(dead_code)]
+    pub(crate) struct Held(HeldInner);
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1175,12 +1187,24 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<Held>> {
-        let texel = texel(format)?;
-        let buffers: Vec<Held> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        let mut buffers: Vec<Held> = Vec::new();
+        // Draw startup Miami Vice warmup backdrop + bouncing XII logo +
+        // preserved title button prompts FIRST, under the top compiler bar,
+        // F9 stats corner panel, and F10 settings menu.
+        if super::warmup::active()
+            && let Some(held) = super::warmup::record(host, list, back, format, width, height)
+        {
+            buffers.push(Held(HeldInner::Warmup(held)));
+        }
+        if let Some(texel) = texel(format) {
+            for &place in &PLACES {
+                if SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire)
+                    && let Some(held) = record_one(host, list, back, format, texel, width, height, place)
+                {
+                    buffers.push(held);
+                }
+            }
+        }
         (!buffers.is_empty()).then_some(buffers)
     }
 
@@ -1332,7 +1356,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(Held(Arc::clone(slot)))
+        Some(Held(HeldInner::Slot(Arc::clone(slot))))
     }
 
     /// The painted picture in `d`, blended over the middle of the output.
@@ -1356,7 +1380,7 @@ mod copy {
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| Held(Arc::clone(slot)))
+            .then(|| Held(HeldInner::Slot(Arc::clone(slot))))
     }
 
 }

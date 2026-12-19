@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
@@ -203,10 +203,14 @@ fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
     freed
 }
 
-/// The title's `VirtualFree` (kernel32 and the memory API set, listed only
-/// while [`tracking`]): the host's, and a released reservation of the
-/// title's is forgotten ([`release_reservation`]).
+/// The title's `VirtualFree` (kernel32 and the memory API set, listed while
+/// [`tracking`] or [`small_arena_enabled`]): small-arena blocks return to their
+/// arena ([`slots::free`]), and any other released reservation is forgotten
+/// ([`release_reservation`]).
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    if let Some(done) = slots::free(address as usize, size, kind) {
+        return done;
+    }
     // SAFETY: the title's own arguments, to the host function of the same name.
     let free = || unsafe { VirtualFree(address, size, kind) };
     if kind & MEM_RELEASE == 0 {
@@ -439,12 +443,59 @@ pub extern "system" fn XMemVirtualAlloc(
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     // The write-combined heap is committed as the title allocates from it
     // (`larp_gpu::wcdemand`), where its allocator's entries are hooked.
-    let on_demand = base.is_null() && larp_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
+    // Guard with `size > slots::MOST` so small (<= 64 KiB) 2 MiB-page texture
+    // blocks sharing `WC_HEAP`'s `(kind, flags, protect)` are routed to the
+    // small-block arena instead of stripping `MEM_COMMIT` as a multi-GiB WC heap.
+    let on_demand = base.is_null()
+        && size > slots::MOST
+        && larp_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
     if on_demand {
         kind &= !MEM_COMMIT;
     }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+    }
+    // Small blocks of 2 MiB pages at an address of our choice take a 2 MiB-aligned
+    // slot inside a pre-reserved arena (`slots`) instead of creating hundreds of
+    // thousands of individual Windows VAD entries over long sessions.
+    if base.is_null()
+        && requirements.Alignment == 2 * MIB
+        && !on_demand
+        && !placeholder
+        && size != 0
+        && size <= slots::MOST
+        && flags & ADDRESS_32BIT == 0
+        && slots::on()
+    {
+        match slots::alloc(size, kind, (asked_kind, flags, asked_protect), protect) {
+            Ok(Some(at)) => return at,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    size,
+                    kind = format_args!("{kind:#x}"),
+                    flags = format_args!("{flags:#x}"),
+                    error,
+                    "XMemVirtualAlloc: failed (small-arena commit failed)"
+                );
+                // SAFETY: restore the allocation error for the title after logging.
+                unsafe { SetLastError(error) };
+                return std::ptr::null_mut();
+            }
+        }
+    } else if base.is_null() && requirements.Alignment == 2 * MIB && size != 0 && size <= 256 * 1024 {
+        static MISSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if MISSED.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::info!(
+                size,
+                asked_kind = format_args!("{asked_kind:#x}"),
+                flags = format_args!("{flags:#x}"),
+                asked_protect = format_args!("{asked_protect:#x}"),
+                on_demand,
+                placeholder,
+                "xmem small blocks: 2 MiB-aligned small request bypassed arena"
+            );
+        }
     }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
@@ -532,6 +583,284 @@ pub extern "system" fn XMemVirtualAlloc(
         physical().reservations.insert(at as usize, size);
     }
     at
+}
+
+/// Whether `XMemVirtualAlloc` packs small (`<= 64 KiB`) 2 MiB-page blocks into
+/// shared 32 GiB arenas (`LARP_XMEM_SMALL_ARENA=0` disables).
+pub(crate) fn small_arena_enabled() -> bool {
+    slots::on()
+}
+
+/// Pooled 32 GiB arenas for the title's small (`<= 64 KiB`) 2 MiB-aligned
+/// `XMemVirtualAlloc` allocations (e.g. `tex_create_d3d_resource`). Prevents
+/// Windows VAD tree bloat and `VirtualAlloc2` search slowdowns in long sessions
+/// by reserving once per 16,384 slots and recycling slots on `VirtualFree`.
+mod slots {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_ADDRESS, GetLastError, SetLastError};
+    use windows_sys::Win32::System::Memory::{
+        MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_RELEASE,
+        MEM_RESERVE, MemExtendedParameterAddressRequirements, VirtualAlloc, VirtualAlloc2,
+        VirtualFree,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::core::BOOL;
+
+    use super::{MEM_WRITE_WATCH, MIB, address_range, record_reservation, tracking};
+
+    /// Largest request served from a small-block arena.
+    pub(super) const MOST: usize = 64 << 10;
+    /// Slot stride matching the title's 2 MiB alignment requirement.
+    const STRIDE: usize = 2 * MIB;
+    /// One arena: 32 GiB = 16,384 2 MiB slots.
+    const CHUNK: usize = 32 << 30;
+    const PLACES: usize = CHUNK / STRIDE;
+    const HOST_PAGE: usize = 4096;
+
+    struct Arenas {
+        asked: (u32, u64, u32),
+        chunks: Vec<(usize, usize)>,
+        free: Vec<usize>,
+    }
+
+    struct State {
+        arenas: Vec<Arenas>,
+        live: HashMap<usize, usize>,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+    /// Lock-free `[min_base, max_end)` envelope so unrelated `VirtualFree` calls
+    /// skip `STATE` completely.
+    static BOUNDS: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
+    static FULL: AtomicBool = AtomicBool::new(false);
+
+    static HANDED: AtomicU64 = AtomicU64::new(0);
+    static RETURNED: AtomicU64 = AtomicU64::new(0);
+    static REUSED: AtomicU64 = AtomicU64::new(0);
+    static CHUNKS: AtomicU64 = AtomicU64::new(0);
+    static NOT_LIVE: AtomicU64 = AtomicU64::new(0);
+    static SAID_AT: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = on_for(std::env::var("LARP_XMEM_SMALL_ARENA").ok().as_deref());
+            if !on {
+                tracing::info!("xmem small blocks: arenas off (LARP_XMEM_SMALL_ARENA=0)");
+            }
+            on
+        })
+    }
+
+    pub(super) fn on_for(val: Option<&str>) -> bool {
+        !val.is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    }
+
+    fn reserve_arena(flags: u64, protect: u32) -> Result<usize, u32> {
+        let (lowest, highest) = address_range(flags);
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: lowest as *mut c_void,
+            HighestEndingAddress: highest as *mut c_void,
+            Alignment: STRIDE,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: reserves an aligned write-watched 32 GiB virtual address span.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                CHUNK,
+                MEM_RESERVE | MEM_WRITE_WATCH,
+                protect,
+                &mut parameter,
+                1,
+            )
+        };
+        if at.is_null() {
+            // SAFETY: immediately read Win32 error on failure.
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(at as usize)
+        }
+    }
+
+    pub(super) fn alloc(
+        size: usize,
+        kind: u32,
+        asked: (u32, u64, u32),
+        protect: u32,
+    ) -> Result<Option<*mut c_void>, u32> {
+        let len = size.next_multiple_of(HOST_PAGE);
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(|| State { arenas: Vec::new(), live: HashMap::new() });
+        let index = match state.arenas.iter().position(|a| a.asked == asked) {
+            Some(index) => index,
+            None => {
+                state.arenas.push(Arenas { asked, chunks: Vec::new(), free: Vec::new() });
+                state.arenas.len() - 1
+            }
+        };
+        let arenas = &mut state.arenas[index];
+        let (place, reused) = match arenas.free.pop() {
+            Some(place) => (place, true),
+            None => {
+                if arenas.chunks.last().is_none_or(|&(_, handed)| handed == PLACES) {
+                    let base = match reserve_arena(asked.1, protect) {
+                        Ok(at) => at,
+                        Err(error) => {
+                            if !FULL.swap(true, Relaxed) {
+                                tracing::warn!(
+                                    error,
+                                    arenas = CHUNKS.load(Relaxed),
+                                    "xmem small blocks: no further arena could be reserved, falling back to per-block reservations"
+                                );
+                            }
+                            return Ok(None);
+                        }
+                    };
+                    larp_gpu::regions::reserved(base, CHUNK, asked.0, asked.1, asked.2, false);
+                    if tracking() {
+                        record_reservation(base, CHUNK);
+                    }
+                    BOUNDS[0].fetch_min(base, Relaxed);
+                    BOUNDS[1].fetch_max(base + CHUNK, Relaxed);
+                    let n = CHUNKS.fetch_add(1, Relaxed) + 1;
+                    tracing::info!(
+                        base = format_args!("{base:#x}"),
+                        gib = CHUNK >> 30,
+                        places = PLACES,
+                        arenas = n,
+                        "xmem small blocks: arena reserved"
+                    );
+                    arenas.chunks.push((base, 0));
+                }
+                let chunk = arenas.chunks.last_mut().expect("arena with a place left");
+                let place = chunk.0 + chunk.1 * STRIDE;
+                chunk.1 += 1;
+                (place, false)
+            }
+        };
+        if kind & MEM_COMMIT != 0 {
+            // SAFETY: committing pages inside our reserved slot before publishing it.
+            let done = unsafe { VirtualAlloc(place as *const c_void, len, MEM_COMMIT, protect) };
+            if done.is_null() {
+                // SAFETY: immediately read Win32 error on failure.
+                let error = unsafe { GetLastError() };
+                arenas.free.push(place);
+                return Err(error);
+            }
+        }
+        state.live.insert(place, index);
+        drop(guard);
+        HANDED.fetch_add(1, Relaxed);
+        if reused {
+            REUSED.fetch_add(1, Relaxed);
+        }
+        say();
+        Ok(Some(place as *mut c_void))
+    }
+
+    pub(super) fn free(address: usize, size: usize, free_type: u32) -> Option<BOOL> {
+        if address < BOUNDS[0].load(Relaxed) || address >= BOUNDS[1].load(Relaxed) {
+            return None;
+        }
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.as_mut()?;
+        let inside = state
+            .arenas
+            .iter()
+            .any(|a| a.chunks.iter().any(|&(base, _)| base <= address && address < base + CHUNK));
+        if !inside {
+            return None;
+        }
+        let place = address & !(STRIDE - 1);
+        if free_type & MEM_RELEASE == 0 {
+            let len = if size == 0 { STRIDE - (address - place) } else { size };
+            // SAFETY: decommit/non-release VirtualFree on pages owned by this slot.
+            return Some(unsafe { VirtualFree(address as *mut c_void, len, free_type) });
+        }
+        let Some(index) = (address == place).then(|| state.live.remove(&place)).flatten() else {
+            if NOT_LIVE.fetch_add(1, Relaxed) < 8 {
+                tracing::warn!(
+                    address = format_args!("{address:#x}"),
+                    size,
+                    "xmem small blocks: title released non-live arena address"
+                );
+            }
+            // SAFETY: match host VirtualFree error semantics.
+            unsafe { SetLastError(ERROR_INVALID_ADDRESS) };
+            return Some(0);
+        };
+        // SAFETY: decommit the 2 MiB slot and recycle it to the free list.
+        unsafe { VirtualFree(place as *mut c_void, STRIDE, MEM_DECOMMIT) };
+        state.arenas[index].free.push(place);
+        drop(guard);
+        RETURNED.fetch_add(1, Relaxed);
+        Some(1)
+    }
+
+    fn say() {
+        static BEGAN: OnceLock<Instant> = OnceLock::new();
+        let now = BEGAN.get_or_init(Instant::now).elapsed().as_secs();
+        let last = SAID_AT.load(Relaxed);
+        if now < last + 30 || SAID_AT.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        tracing::info!(
+            handed = HANDED.load(Relaxed),
+            returned = RETURNED.load(Relaxed),
+            reused = REUSED.load(Relaxed),
+            arenas = CHUNKS.load(Relaxed),
+            "xmem small blocks: arena stats"
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+
+        #[test]
+        fn small_arena_switch_defaults_on_and_honors_disable() {
+            assert!(on_for(None));
+            assert!(on_for(Some("1")));
+            assert!(on_for(Some("true")));
+            assert!(!on_for(Some("0")));
+            assert!(!on_for(Some("OFF")));
+            assert!(!on_for(Some(" false ")));
+        }
+
+        #[test]
+        fn small_arena_alloc_free_and_reuse_slot() {
+            let asked = (MEM_RESERVE | MEM_COMMIT | super::super::PAGES_2M, 0, PAGE_READWRITE);
+            let a = alloc(4096, MEM_RESERVE | MEM_COMMIT, asked, PAGE_READWRITE)
+                .expect("commit")
+                .expect("arena slot") as usize;
+            assert_eq!(a % STRIDE, 0);
+            // SAFETY: 4 KiB was committed as PAGE_READWRITE.
+            unsafe { (a as *mut u64).write(0xCAFE_BABE_1234_5678) };
+            assert_eq!(unsafe { (a as *const u64).read() }, 0xCAFE_BABE_1234_5678);
+
+            // Releasing returns 1 and recycles the exact slot on the next alloc.
+            assert_eq!(free(a, 0, MEM_RELEASE), Some(1));
+            let b = alloc(4096, MEM_RESERVE | MEM_COMMIT, asked, PAGE_READWRITE)
+                .expect("recommit")
+                .expect("reused slot") as usize;
+            assert_eq!(b, a);
+            // Decommit + recommit must yield zero-initialized pages.
+            assert_eq!(unsafe { (b as *const u64).read() }, 0);
+            assert_eq!(free(b, 0, MEM_RELEASE), Some(1));
+        }
+    }
 }
 
 /// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB

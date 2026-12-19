@@ -1,6 +1,7 @@
-Liveleek 1.3.32.wallaby runtime source snapshot
+Liveleek 1.3.43.bunny runtime source snapshot
 
-Base source commit: e3d40b6c62331eb0a9aa369bc7fc25ea24b107f0
-The release includes the 1.3.32 heap-upload coalescing change (Vodka #669) described in RELEASE-NOTES-1.3.32.wallaby.md, on top of the 1.3.29 and 1.3.31 VRAM-management work.
-Runtime SHA-256: 925b0ac0b7e05cd30bd74858ab6dda72397a465bc4c992ac3cba774421ae3acc
-Launcher SHA-256: 3602e0fefec921cea9b0563c2153052702fb5ca421a37c79595522fd18a4d0c3
+Runtime source commit: dc78f7bfcf816f8801227519a8b3a636aeb45585
+Includes all runtime, shader compiler, replacement shader, overlay, launcher, and Setup 2.1 Hardware Optimization Wizard changes from 1.3.33 through 1.3.43.bunny (see RELEASE-NOTES-1.3.43.bunny.md).
+Runtime SHA-256: 1e077d3729086a23d3eea88ead6f50e9b86effaf6f4ebfa034deac8f85cf51fa
+Launcher SHA-256: 5c1a11d3c1133a16a1d74c98f5e719c9f9446d0d70c8611bbe6f6487c6b55f43
+Setup 2.1 SHA-256: 5212f3b32166dafab250b7d461bce8f1f58a6cabb61f013df336ce17a55e80fc

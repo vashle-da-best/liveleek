@@ -43,8 +43,9 @@
     0x1f1fbd86759b3da2, // CS_ProjDecalReduceClassification_Scalarized (without skips, scalars followed; 24 branches left out)
     0xb96880482a17f632, // CS_ProjDecalReduceClassification_Vectorized (without early-outs; 2 branches left out)
     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning (without early-outs; 3 branches left out)
-    0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha (without skips, scalars followed; 20 branches left out)
-    0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (without skips; 54 branches left out)
+    // CS_RayPrePass_Alpha (d2b169b82f67ec5b) and CS_RayPrePass_Opaque_SSR (7168dd781ca7efb9)
+    // moved to `Rule::WaveWide` in `WHOLE` (stripped forms drew 4x4 block artifacts in car paint
+    // and glass reflections on 32-lane NVIDIA hosts; funk-larp@f20572e4).
     // The tiled shadow programs that took lane pairs (`Rule::LanePairs`) before: there each
     // host thread ran two console lanes, and the wave-wide values these programs steer their
     // filtering by ("every lane's three weights are 1.0", "every lane holds the first lane's

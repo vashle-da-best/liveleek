@@ -179,9 +179,17 @@ fn encode_library(
     encoded.into_inner()
 }
 
+/// Above this size, always stream `ID3D12PipelineLibrary::Serialize` straight
+/// into a file-backed `MapViewOfFile` instead of allocating a duplicate multi-GB
+/// RAM buffer in Windows commit charge (e.g. a 5+ GB `graphics.plib`).
+const MAX_RAM_SERIALIZE: usize = 512 * 1024 * 1024;
+
 /// Keep commit available for the runtime and the driver's own serialization work.
 fn reserve_serialization(size: usize, headroom: Option<u64>) -> std::io::Result<Vec<u8>> {
     const RESERVE: u64 = 256 * 1024 * 1024;
+    if size > MAX_RAM_SERIALIZE {
+        return Err(std::io::Error::other("blob exceeds in-memory serialization cap"));
+    }
     if size != 0 && headroom.is_some_and(|free| (size as u64).saturating_add(RESERVE) > free) {
         return Err(std::io::Error::other("insufficient system commit"));
     }

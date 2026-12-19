@@ -152,10 +152,15 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
         );
     }
+    let expected_cbv = if super::root_static_cbv_enabled() {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    } else {
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+    };
     for slot in [0u8, 1, 7, 15] {
         assert_eq!(
             super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
-            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+            expected_cbv
         );
     }
     for slot in [

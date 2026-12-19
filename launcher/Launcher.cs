@@ -509,7 +509,7 @@ namespace Liveleek {
             Row(rows,"Pipeline warmup",Choice(profile.Warmup,
                 new[]{"Selective","Report only","Full warmup"},v=>profile.Warmup=v));
             Row(rows,"Texture eviction",Choice(profile.MipEviction,
-                new[]{"Report only","Title-guided","Least recently used"},v=>profile.MipEviction=v));
+                new[]{"Report only","Title-guided","Title-guided + report","Least recently used"},v=>profile.MipEviction=v));
             var description=Label("Selective warmup learns from past draws. Report-only eviction compares policies in the session log.",10,false,Theme.Muted);
             description.MaximumSize=new Size(510,0); description.AutoSize=true;
             Row(rows,"How it works",description);

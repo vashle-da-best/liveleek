@@ -132,6 +132,37 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Empty state-only thin command lists short-circuited without waking workers or opening a D3D12 list.
+static EMPTY_SHORT_CIRCUITED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `false` for pure state-setting ops that emit no GPU work if a list
+/// closes without any draw, dispatch, copy, clear, barrier, query, or sync.
+#[inline]
+const fn op_has_work(op: u64) -> bool {
+    !(op == Plain::TOPOLOGY as u64
+        || op == Plain::STENCIL_REF as u64
+        || op == Plain::DEPTH_BOUNDS as u64
+        || op == Plain::QUAD_MASK as u64
+        || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || op == Plain::COMPUTE_VIEW as u64
+        || op == Plain::GRAPHICS_VIEW as u64
+        || op == Plain::SET_PIPELINE as u64
+        || op == RESET
+        || op == CLOSE
+        || op == VIEWPORTS
+        || op == SCISSORS
+        || op == BLEND_FACTOR
+        || op == HEAPS
+        || op == COMPUTE_CONSTANTS
+        || op == GRAPHICS_CONSTANTS
+        || op == INDEX_BUFFER
+        || op == VERTEX_BUFFERS
+        || op == TARGETS
+        || op == TABLE
+        || op == ROOT_VIEW)
+}
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
@@ -140,6 +171,8 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// True once any op with GPU work/side-effects (or external recording) was recorded.
+    has_work: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -171,6 +204,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.has_work = false;
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -178,6 +212,9 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if op_has_work(op) {
+            self.has_work = true;
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -190,6 +227,9 @@ impl Front {
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if op_has_work(op) {
+            self.has_work = true;
         }
         let at = self.words.len();
         self.words.push(0);
@@ -240,6 +280,15 @@ impl Front {
 
     fn close(&mut self) {
         if self.closed {
+            return;
+        }
+        // Short-circuit empty state-only command lists that never spilled a chunk
+        // to workers: skip worker wakeup, back_list allocation, and D3D12 Reset/Close.
+        if !self.has_work && self.recording.as_ref().is_some_and(|r| r.handed.load(Acquire) == 0) {
+            self.words.clear();
+            self.recording = None;
+            self.closed = true;
+            EMPTY_SHORT_CIRCUITED.fetch_add(1, Relaxed);
             return;
         }
         self.put(CLOSE, &[]);
@@ -579,6 +628,7 @@ pub(crate) fn for_external(this: This) -> This {
         return this;
     }
     let front = front(this);
+    front.has_work = true;
     front.hand_over();
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
@@ -1227,6 +1277,7 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
+    let mut pending_barriers = crate::barriers::Batch::default();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
@@ -1249,6 +1300,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        if op != BARRIER_GROUPS && !pending_barriers.is_empty() {
+            super::flush_barriers(list, &mut pending_barriers);
+        }
         if run_plain(op, list, w) {
             continue;
         }
@@ -1269,6 +1323,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             BARRIER_GROUPS => {
                 let carried = w.get(1) == Some(&1);
                 if !carried {
+                    super::flush_barriers(list, &mut pending_barriers);
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
@@ -1281,7 +1336,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     groups.push(Group { kind, count, records: at(w, from, bytes) });
                     from += bytes.div_ceil(8);
                 }
-                super::barrier_groups(list, n as u32, groups.as_ptr().cast());
+                super::barrier_groups_batched(list, n as u32, groups.as_ptr().cast(), &mut pending_barriers);
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
@@ -1348,6 +1403,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             }
             _ => {}
         }
+    }
+    if !pending_barriers.is_empty() {
+        super::flush_barriers(list, &mut pending_barriers);
     }
     (calls, closed)
 }
@@ -1595,5 +1653,34 @@ mod upload_tests {
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
         assert_eq!(list.thin.unrecorded.len(), 1);
         assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+    }
+
+    #[test]
+    fn empty_state_only_list_short_circuits_without_worker_handoff() {
+        let mut front = thin::Front::default();
+        front.begin(0, std::ptr::null());
+        front.put(thin::Plain::SET_PIPELINE as u64, &[0x1234]);
+        front.put(thin::Plain::TOPOLOGY as u64, &[4]);
+        front.put(thin::Plain::STENCIL_REF as u64, &[1]);
+        assert!(!front.has_work);
+        front.close();
+        assert!(front.closed);
+        assert!(front.recording.is_none(), "state-only list should discard recording on close");
+        assert!(front.words.is_empty());
+
+        // A list with a draw (or barrier/copy/etc.) keeps its recording.
+        let mut work = thin::Front::default();
+        work.begin(0, std::ptr::null());
+        work.put(thin::Plain::SET_PIPELINE as u64, &[0x1234]);
+        work.put(thin::Plain::DRAW as u64, &[3, 1, 0, 0]);
+        assert!(work.has_work);
+        assert!(work.recording.is_some());
+        assert!(thin::op_has_work(thin::BARRIER));
+        assert!(thin::op_has_work(thin::CLEAR_RTV));
+        assert!(thin::op_has_work(thin::Plain::DISPATCH as u64));
+        assert!(!thin::op_has_work(thin::VIEWPORTS));
+        assert!(!thin::op_has_work(thin::TARGETS));
+        // Clean up without hitting real host lists.
+        work.leave();
     }
 }

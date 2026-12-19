@@ -411,7 +411,7 @@ pub(in crate::pipeline) fn defers(p: &Arc<Pending>) -> bool {
         }
         if super::HOLD.load(Relaxed)
             && p.queue_state.load(Relaxed) == super::NOT_QUEUED
-            && p.made.get().is_none()
+            && !p.made_is_some()
         {
             (if compute {
                 &FIRST_COMPUTE
@@ -443,7 +443,7 @@ pub(in crate::pipeline) fn ask_began(p: &Pending) -> Option<Instant> {
         // Drawn now: its siblings move up the queue at their classing.
         note_drawn(p);
     }
-    (p.deferred.load(Relaxed) && p.made.get().is_none()).then(Instant::now)
+    (p.deferred.load(Relaxed) && !p.made_is_some()).then(Instant::now)
 }
 
 /// The ask that [`ask_began`] timed is over.
@@ -474,7 +474,7 @@ fn hand(n: u64, ph: Phase) -> u64 {
     later.class_new();
     while handed < n {
         let Some(p) = later.pop() else { break };
-        if p.made.get().is_some()
+        if p.made_is_some()
             || p.warmed.load(Relaxed)
             || p.queue_state.load(Relaxed) != super::NOT_QUEUED
             || super::super::skipped_shader(&p.shaders).is_some()

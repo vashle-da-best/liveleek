@@ -387,6 +387,33 @@ namespace Liveleek {
         }
 
         Control Setup() {
+            var layout=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=2 };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute,53));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            var choices=new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false, Padding=new Padding(0,1,0,7) };
+            var content=new Panel { Dock=DockStyle.Fill, BackColor=Theme.Base };
+            var actions=new Dictionary<string,Func<Control>> {
+                {"Hardware Wizard",HardwareWizardView},{"Manual & Tools",ManualSetupView}
+            };
+            Action<string> select=name=>{
+                while(content.Controls.Count>0) content.Controls[0].Dispose();
+                var tab=actions[name](); tab.Dock=DockStyle.Fill; content.Controls.Add(tab);
+                foreach(PillButton button in choices.Controls) { button.Selected=button.Text==name; button.Invalidate(); }
+            };
+            foreach(string name in actions.Keys) {
+                string selected=name;
+                var button=Action(name,()=>select(selected)); button.Navigation=true; button.TabNavigation=true; button.AutoSize=false; button.MinimumSize=Size.Empty;
+                button.Font=Theme.Font(8.25f,true); button.Width=name=="Hardware Wizard"?148:132;
+                button.Height=36; button.Margin=new Padding(0,0,7,0);
+                choices.Controls.Add(button);
+            }
+            choices.Paint+=(s,e)=> { using(var p=new Pen(Theme.Line)) e.Graphics.DrawLine(p,0,choices.Height-1,choices.Width,choices.Height-1); };
+            layout.Controls.Add(choices,0,0); layout.Controls.Add(content,0,1);
+            select("Hardware Wizard");
+            return Page("Setup","Guided hardware optimization wizard, plus manual VRAM, ReBAR, cache, and NVIDIA driver tools.",layout);
+        }
+
+        Control ManualSetupView() {
             var t=Rows(); Columns(t);
             bool busy=false;
             // Automatic setup: every step below at once, confirmed before anything is saved.
@@ -562,7 +589,7 @@ namespace Liveleek {
                 shortcutState.Text=ShortcutState();
                 message.Text="Liveleek shortcut added to your desktop.";
             })));
-            return Page("Setup","Auto setup does everything below in one step; or detect, preview and apply each part yourself.",Scrolling(t));
+            return Scrolling(t);
         }
     }
 }

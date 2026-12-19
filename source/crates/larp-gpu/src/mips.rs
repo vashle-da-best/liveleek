@@ -2641,7 +2641,11 @@ impl Store {
             self.sync_flags();
             return false;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = kept_limit_for_headroom(
+            f.target(),
+            f.used,
+            kept_cap(),
+        );
         self.trim_to_limit(inputs.frame, inputs.started, evicted);
         if should_drain_kept_on_overbudget(crate::cardmem::overbudget_reclaim_enabled(), f) {
             self.drain_all_kept(inputs.frame, inputs.started, evicted);
@@ -2681,6 +2685,7 @@ impl Store {
         while let Some(bytes) = self.drop_oldest(frame, started, evicted) {
             dropped += bytes;
         }
+        keptorder::drained();
         self.sync_flags();
         dropped
     }
@@ -2784,6 +2789,35 @@ pub(crate) fn trim_floor_now(f: &crate::cardmem::Figures) -> u64 {
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
+/// Adaptive headroom-aware kept-mip ceiling: expands smoothly up to 768 MiB
+/// when local VRAM sits comfortably below `target` (eliminating texture churn
+/// and 250+ texture recreations/s while VRAM has headroom), and shrinks back to
+/// the base target ceiling (`target / 24`, 128–512 MiB) near `target`.
+///
+/// Kept mip textures are placed inside already-allocated GPU VRAM `texheap`
+/// blocks, so Windows commit pressure must NOT halve this ceiling (doing so
+/// saves zero commit charge while causing 50k+/min texture re-decompression
+/// churn). Always honors explicit `LARP_KEPT_MIPS_MB`.
+fn kept_limit_for_headroom(
+    target: u64,
+    used: u64,
+    cap: Option<u64>,
+) -> u64 {
+    if let Some(cap) = cap {
+        return cap;
+    }
+    let base = kept_limit(Some(target), None);
+    let headroom = target.saturating_sub(used);
+    const EXPAND_ABOVE: u64 = 512 << 20;
+    const ADAPTIVE_MAX: u64 = 768 << 20;
+    if headroom > EXPAND_ABOVE {
+        let bonus = (headroom - EXPAND_ABOVE) / 2;
+        base.saturating_add(bonus).min(ADAPTIVE_MAX)
+    } else {
+        base
+    }
+}
+
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
@@ -2912,7 +2946,7 @@ mod ahead_tests {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, kept_limit_for_headroom, parse_kept_cap};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -2921,6 +2955,23 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn adaptive_kept_limit_expands_with_headroom_and_shrinks_near_target() {
+        let target = 9020 << 20;
+        let base = kept_limit(Some(target), None); // 375 MiB
+        // Plenty of headroom (8060 / 9020 -> 960 MiB free -> +224 MiB bonus = ~599 MiB)
+        let expanded = kept_limit_for_headroom(target, 8060 << 20, None);
+        assert!(expanded > base + (200 << 20) && expanded <= (768 << 20));
+        // Huge headroom clamps at 768 MiB
+        assert_eq!(kept_limit_for_headroom(target, 5000 << 20, None), 768 << 20);
+        // Near target (<= 512 MiB headroom) returns exact base ceiling
+        assert_eq!(kept_limit_for_headroom(target, 8600 << 20, None), base);
+        // Over target returns base ceiling (over-budget drain handles full shed)
+        assert_eq!(kept_limit_for_headroom(target, 9500 << 20, None), base);
+        // Explicit LARP_KEPT_MIPS_MB always wins
+        assert_eq!(kept_limit_for_headroom(target, 7000 << 20, Some(256 << 20)), 256 << 20);
     }
 
     #[test]

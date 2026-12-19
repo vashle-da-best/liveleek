@@ -251,8 +251,9 @@ fn give_up(pages: &[(usize, usize)]) {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
+    let remaining = crate::pager::decommit_texture_pages(pages);
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
-    for &(a, b) in pages {
+    for &(a, b) in remaining.iter() {
         let len = b - a;
         // SAFETY: committed pages of a chunk the title just placed that
         // hold only loaded textures' bytes, which are on the card now and

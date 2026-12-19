@@ -48,7 +48,7 @@ const PACK_FILE: &str = "shaders-pack-v1.bin";
 const MAGIC: &[u8; 8] = b"VSHPACK1";
 const HEADER_LEN: usize = 64;
 const ENTRY_LEN: usize = 64;
-const ENCODING_VERSION: u32 = 2;
+const ENCODING_VERSION: u32 = 3;
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -731,7 +731,11 @@ fn encode_translated(t: &Translated) -> Vec<u8> {
         out.push(u.slot);
     }
 
-    let flags = u8::from(t.stores) | (u8::from(t.stores_by_address) << 1) | (u8::from(t.stores_images) << 2);
+    let flags = u8::from(t.stores)
+        | (u8::from(t.stores_by_address) << 1)
+        | (u8::from(t.stores_images) << 2)
+        | (u8::from(t.kills) << 3)
+        | (u8::from(t.resource_heap) << 4);
     out.push(flags);
 
     match t.threads {
@@ -900,12 +904,14 @@ fn decode_translated(bytes: &[u8]) -> Option<Translated> {
     }
 
     let flags = r.byte()?;
-    if flags & !0b111 != 0 {
+    if flags & !0b1_1111 != 0 {
         return None;
     }
     let stores = flags & 1 != 0;
     let stores_by_address = flags & 2 != 0;
     let stores_images = flags & 4 != 0;
+    let kills = flags & 8 != 0;
+    let resource_heap = flags & 16 != 0;
 
     let threads = match r.byte()? {
         0 => None,
@@ -937,6 +943,9 @@ fn decode_translated(bytes: &[u8]) -> Option<Translated> {
         stores_images,
         threads,
         replaced: false,
+        kills,
+        resource_heap,
+        omm_meta: OnceLock::new(),
         plan: OnceLock::new(),
     })
 }
@@ -1038,6 +1047,9 @@ mod tests {
             stores_images: true,
             threads: Some([8, 8, 1]),
             replaced: false,
+            kills: true,
+            resource_heap: true,
+            omm_meta: OnceLock::new(),
             plan: OnceLock::new(),
         }
     }
@@ -1048,6 +1060,8 @@ mod tests {
         assert_eq!(a.stores, b.stores);
         assert_eq!(a.stores_by_address, b.stores_by_address);
         assert_eq!(a.stores_images, b.stores_images);
+        assert_eq!(a.kills, b.kills);
+        assert_eq!(a.resource_heap, b.resource_heap);
         assert_eq!(a.threads, b.threads);
         assert_eq!(a.replaced, b.replaced);
     }

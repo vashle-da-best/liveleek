@@ -110,14 +110,14 @@ fn used(p: &Pending, elapsed: Duration) {
 // The same lock orders a first draw's start(REQUESTED) against this claim.
 // Do not touch WAITING or FINISHED: speculative work never enters that queue.
 fn claim(p: &Pending, waiting: impl FnOnce() -> u64) -> bool {
-    if !p.warmed.load(Relaxed) || p.computes() || p.made.get().is_some() {
+    if !p.warmed.load(Relaxed) || p.computes() || p.made_is_some() {
         return false;
     }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if waiting() != 0
         || p.queue_state.load(Relaxed) != NOT_QUEUED
         || p.asked.load(Relaxed) != u64::MAX
-        || p.made.get().is_some()
+        || p.made_is_some()
     {
         return false;
     }
@@ -240,7 +240,7 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
             continue;
         };
         if may_prefetch(
-            p.made.get().map(Option::is_some),
+            p.made_state(),
             &mut already_ready,
             || {
                 super::refresh_drawn_commit_guard();
@@ -250,7 +250,7 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
             && claim(&p, super::waiting)
         {
             p.make_inner(true);
-            prefetched += u64::from(p.made.get().is_some_and(Option::is_some));
+            prefetched += u64::from(p.made_state() == Some(true));
         }
     }
 }
@@ -377,7 +377,7 @@ mod tests {
         assert!(claim(&p, || 0));
         assert!(!claim(&p, || 0));
         assert!(release_failed(&p));
-        assert!(p.made.get().is_none());
+        assert!(!p.made_is_some());
         assert!(claim(&p, || 0));
         p.asked.store(8, Relaxed);
         assert!(!release_failed(&p));

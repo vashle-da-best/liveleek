@@ -1030,6 +1030,10 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        if !blocked {
+            let a_held = pads.iter().flatten().any(|p| p.buttons & A != 0);
+            larp_gpu::overlay::warmup::notify_continue_pressed(a_held);
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

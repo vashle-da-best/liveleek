@@ -367,6 +367,7 @@ Runtime	LARP_XMA_STREAMS		Runtime override. Consult the included LARP source for
 Video memory	LARP_ALIAS_SHARE_12GB	0, 1	0 turns off sharing the alias pool's render-target copies (LARP_ALIAS_SHARE_BY_NEED decides it otherwise). The existing LARP_ALIAS_SHARE override takes precedence.
 Video memory	LARP_ALIAS_SHARE_BY_NEED	0, 1	Shares the alias pool's copies on discrete NVIDIA when the card's budget is under 16 GB and the copies would take over a quarter of it. Default on; 0 turns it off.
 Video memory	LARP_ALIAS_TILES	0, 1	Maps the shared alias pool tile by tile as the game maps its pages, so the heap holds the game's pages rather than whole copies side by side. NVIDIA with tiled resources tier 2. Default on; 0 keeps the placed layout.
+Video memory	LARP_KEPT_ORDER	0, 1, report, 1+report	Kept-mip eviction that prefers mip the title kept recent, with a replay report. 1 uses title-aware eviction; report replays both orders while keeping least-recently-kept live; 1+report replays both while keeping title-aware live. Off in the runtime.
 Video memory	LARP_GEOMETRY_MOVES	0, 1	Moves streamed geometry's 1 MiB chunks out of the emptiest chunk heaps into fuller ones so emptied heaps go back to the card. Default on; 0 leaves them.
 Video memory	LARP_VRAM_MARGIN_MB	MB (0-8192)	The least margin kept under the card's budget for the layer's target. Default 1536 on cards under 14 GB, otherwise a sixteenth of the budget (at least 256 MB).
 Video memory	LARP_COPY_NATIVE_LIFETIME	0, 1	Hold copy-slab accounting until the host D3D12 buffer is destroyed. Default on.
@@ -375,3 +376,9 @@ Video memory	LARP_MIRRORED_SLABS	0, 1	Place small mirrored buffers (PC memory) i
 Video memory	LARP_IDLE_COPY_RECLAIM	0, 1	Under memory pressure, let go of buffer copies unused for 10 seconds; they are rebuilt at their next use. Default on.
 Video memory	LARP_BACKGROUND_VRAM_RECLAIM	0, 1	Reclaim idle GPU backing off the submitting thread near the DXGI target. Preview default on.
 Video memory	LARP_RT_SCRATCH_HEAPS	0, 1	Reuse isolated ray-tracing scratch backing when budget allows. Preview default on.
+Ray tracing & Shaders	LARP_SHADER_D2	0, 1, all, or barrier,ldsrange,wavesplit,deschoist,memfence	D2 DXIL shader compiler passes: barrier pruning, LDS bounds-check elimination, wave-uniform simplification, loop-invariant & dominating G-buffer descriptor/CBV CSE, and memory fence coalescing. Default all on.
+Ray tracing & Shaders	LARP_EARLY_DEPTH_RECOVER	0, 1	Recovers ForceEarlyDepthStencil (hardware Early-Z / ZCULL) on provably clean late-tested pixel shaders. Default on.
+Ray tracing & Shaders	LARP_RT_OWN_COMPACTION	0, 1	Layer-owned static prebuilt BLAS compaction on native discrete NVIDIA GPUs (~40-50% smaller static BVH footprint and faster L2/RT traversal). Default on on NVIDIA.
+Ray tracing & Shaders	LARP_RT_REORDER_BUILDS	0, 1	Experimental RT BLAS build reordering by size (default off; preserves title submission order for driver stability).
+Ray tracing & Shaders	LARP_RT_SCRATCH_RELOCATE	0, 1	Experimental RT scratch buffer relocation (default off for Blackwell + Hardware OMM stability).
+Performance & Diagnostics	LARP_D3D12_BACKGROUND	0, 1	Set 1 to allow D3D12 driver background shader work; default 0 disables background driver work when Windows Developer Mode is enabled.

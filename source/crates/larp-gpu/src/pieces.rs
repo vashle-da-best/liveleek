@@ -110,7 +110,7 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
@@ -251,13 +251,159 @@ impl Piece {
     }
 }
 
+/// Segregated size-class free-run index paired with an address-ordered map for
+/// O(log N) neighbor coalescing. Preserves exact lowest-address first-fit while
+/// skipping all runs smaller than `n` via a 21-bit power-of-two occupancy mask
+/// instead of walking thousands of small fragmented gaps.
+const FREE_BINS: usize = 21; // UNITS = 1_044_480 < 2^20 -> bin index 0..=20
+
+#[derive(Default)]
+struct FreeRuns {
+    by_addr: BTreeMap<u32, u32>,
+    bins: [BTreeSet<u32>; FREE_BINS],
+    non_empty: u32,
+}
+
+impl FreeRuns {
+    fn from_single(first: u32, len: u32) -> Self {
+        let mut s = Self::default();
+        s.insert_run(first, len);
+        s
+    }
+
+    #[inline]
+    fn bin_of(len: u32) -> usize {
+        (31 - len.leading_zeros()) as usize
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.by_addr.is_empty()
+    }
+
+    #[inline]
+    fn insert_run(&mut self, first: u32, len: u32) {
+        debug_assert!(len > 0);
+        self.by_addr.insert(first, len);
+        let b = Self::bin_of(len);
+        self.bins[b].insert(first);
+        self.non_empty |= 1u32 << b;
+    }
+
+    #[inline]
+    fn remove_run(&mut self, first: u32) -> Option<u32> {
+        let len = self.by_addr.remove(&first)?;
+        let b = Self::bin_of(len);
+        self.bins[b].remove(&first);
+        if self.bins[b].is_empty() {
+            self.non_empty &= !(1u32 << b);
+        }
+        Some(len)
+    }
+
+    /// Exact lowest-address run with `len >= n`, or `None` plus the exact maximum
+    /// run length present in the structure (for tightening `max_free`).
+    fn first_fit(&self, n: u32) -> Result<(u32, u32), u32> {
+        if self.non_empty == 0 {
+            return Err(0);
+        }
+        let min_bin = Self::bin_of(n);
+        let eligible_mask = self.non_empty & (!0u32 << min_bin);
+        if eligible_mask == 0 {
+            let hi = (31 - self.non_empty.leading_zeros()) as usize;
+            let exact_max = self.bins[hi]
+                .iter()
+                .filter_map(|first| self.by_addr.get(first).copied())
+                .max()
+                .unwrap_or(0);
+            return Err(exact_max);
+        }
+        let mut best: Option<(u32, u32)> = None;
+        // Every bin strictly above `min_bin` guarantees `len >= 2^(min_bin+1) > n`,
+        // so its minimum-address entry (`first()`) is an immediate valid candidate.
+        let mut hi_mask = self.non_empty & (!0u32 << (min_bin + 1));
+        while hi_mask != 0 {
+            let b = hi_mask.trailing_zeros() as usize;
+            hi_mask &= hi_mask - 1;
+            if let Some(&first) = self.bins[b].first()
+                && best.is_none_or(|(bf, _)| first < bf)
+            {
+                let len = self.by_addr[&first];
+                best = Some((first, len));
+            }
+        }
+        // Only `min_bin` itself can contain runs with `len < n`. Stop scanning as
+        // soon as `first` exceeds `best` from higher bins.
+        if (self.non_empty & (1u32 << min_bin)) != 0 {
+            let bound = best.map_or(u32::MAX, |(bf, _)| bf);
+            let mut seen_max = 0u32;
+            for &first in self.bins[min_bin].iter() {
+                if first >= bound {
+                    break;
+                }
+                let len = self.by_addr[&first];
+                if len >= n {
+                    return Ok((first, len));
+                }
+                seen_max = seen_max.max(len);
+            }
+            if let Some(found) = best {
+                return Ok(found);
+            }
+            return Err(seen_max);
+        }
+        match best {
+            Some(found) => Ok(found),
+            None => Err(0),
+        }
+    }
+
+    /// Up to `most` lowest-address runs with `len >= n`, returned in ascending
+    /// address order as `(run_start, run_len)`.
+    fn first_n_fits(&self, n: u32, most: usize) -> Vec<(u32, u32)> {
+        if most == 0 || self.non_empty == 0 {
+            return Vec::new();
+        }
+        let min_bin = Self::bin_of(n);
+        let mut mask = self.non_empty & (!0u32 << min_bin);
+        if mask == 0 {
+            return Vec::new();
+        }
+        let mut cands: Vec<(u32, u32)> = Vec::with_capacity(most * 2);
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if b == min_bin {
+                for &first in self.bins[b].iter() {
+                    let len = self.by_addr[&first];
+                    if len >= n {
+                        cands.push((first, len));
+                        if cands.len() >= most && b == min_bin {
+                            // Might still have lower-addr runs in higher bins; `most` from this bin suffices.
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for &first in self.bins[b].iter().take(most) {
+                    cands.push((first, self.by_addr[&first]));
+                }
+            }
+        }
+        cands.sort_unstable_by_key(|&(first, _)| first);
+        cands.truncate(most);
+        cands
+    }
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// A large buffer's free units: first unit → units, apart, with segregated
+    /// power-of-two size-class bins for O(log N) first-fit lookup.
+    free: Option<FreeRuns>,
     /// Upper bound on the largest contiguous free run in `free` (0 for own
     /// buffers): lets [`State::room`] skip full or overly fragmented large
     /// buffers in O(1) without scanning their `BTreeMap`, while preserving
@@ -643,7 +789,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| FreeRuns::from_single(0, UNITS));
         let max_free = if large { UNITS } else { 0 };
         self.buffers.insert(slot, Buffer { resource, slots, free, max_free, sparse });
         if large {
@@ -802,23 +948,17 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 
 /// `n` units from the first free run that has them, tightening `max_free` to
 /// the exact maximum run length when no run fits `n`.
-fn take_units(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, n: u32) -> Option<u32> {
-    let mut seen_max = 0u32;
-    let mut found = None;
-    for (&first, &len) in free.iter() {
-        if len >= n {
-            found = Some((first, len));
-            break;
+fn take_units(free: &mut FreeRuns, max_free: &mut u32, n: u32) -> Option<u32> {
+    let (first, len) = match free.first_fit(n) {
+        Ok(found) => found,
+        Err(exact_max) => {
+            *max_free = exact_max;
+            return None;
         }
-        seen_max = seen_max.max(len);
-    }
-    let Some((first, len)) = found else {
-        *max_free = seen_max;
-        return None;
     };
-    free.remove(&first);
+    free.remove_run(first);
     if len > n {
-        free.insert(first + n, len - n);
+        free.insert_run(first + n, len - n);
     }
     if free.is_empty() {
         *max_free = 0;
@@ -829,9 +969,10 @@ fn take_units(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, n: u32) -> Opti
 /// Where `n` units may go, from the first `most` free runs that hold them:
 /// (the run's first unit, the first unit taken), at the run's start and,
 /// where it is longer, at its end.
-fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> {
-    let mut tries = Vec::new();
-    for (&run, &len) in free.iter().filter(|&(_, &len)| len >= n).take(most) {
+fn fit_tries(free: &FreeRuns, n: u32, most: usize) -> Vec<(u32, u32)> {
+    let fits = free.first_n_fits(n, most);
+    let mut tries = Vec::with_capacity(fits.len() * 2);
+    for (run, len) in fits {
         tries.push((run, run));
         if len > n {
             tries.push((run, run + len - n));
@@ -843,14 +984,14 @@ fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> 
 /// Units `[at, at + n)` taken from the free run that starts at `run` (and
 /// holds them): what is left of the run before and after them stays free.
 /// (`max_free` stays an upper bound: [`take_units`] tightens it.)
-fn take_at(free: &mut BTreeMap<u32, u32>, run: u32, at: u32, n: u32) {
-    let Some(len) = free.remove(&run) else { return };
+fn take_at(free: &mut FreeRuns, run: u32, at: u32, n: u32) {
+    let Some(len) = free.remove_run(run) else { return };
     debug_assert!(run <= at && at + n <= run + len);
     if at > run {
-        free.insert(run, at - run);
+        free.insert_run(run, at - run);
     }
     if run + len > at + n {
-        free.insert(at + n, run + len - at - n);
+        free.insert_run(at + n, run + len - at - n);
     }
 }
 
@@ -879,19 +1020,19 @@ pub(crate) fn held() -> [u64; 3] {
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
+fn give(free: &mut FreeRuns, max_free: &mut u32, mut first: u32, mut n: u32) {
+    if let Some((&a, &len)) = free.by_addr.range(..first).next_back()
         && a + len == first
     {
-        free.remove(&a);
+        free.remove_run(a);
         first = a;
         n += len;
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
+    if let Some(&len) = free.by_addr.get(&(first + n)) {
+        free.remove_run(first + n);
         n += len;
     }
-    free.insert(first, n);
+    free.insert_run(first, n);
     *max_free = (*max_free).max(n);
 }
 
@@ -1051,7 +1192,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some((buffer, offset, data, arena)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -1064,7 +1205,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
         s.staging.taken(arena, 0);
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -1100,10 +1241,14 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+/// Gives back `len` bytes counted by [`wait_for_room`] for a copy given up
+/// (no upload memory, or its piece gone), and wakes makings waiting for room
+/// so they do not sleep out [`wait_for_room`]'s full second (LarpCity #6855).
+fn release_room(mut g: std::sync::MutexGuard<'static, Option<State>>, len: u64) {
+    let Some(s) = g.as_mut() else { return };
+    s.bytes = s.bytes.saturating_sub(len);
+    drop(g);
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -1118,12 +1263,14 @@ pub(crate) fn take(number: u64) -> Vec<crate::host::CopyUp> {
     let Some(s) = g.as_mut() else { return Vec::new() };
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
+    // Only the taken copies' bytes go: copies still being read into upload
+    // memory outside the lock stay counted (LarpCity #6855).
+    let had: u64 = copies.iter().map(|c| c.len).sum();
     for c in &copies {
         s.staging.taken(c.arena, number);
     }
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    s.bytes = s.bytes.saturating_sub(had);
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
@@ -1840,19 +1987,22 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     #[test]
     fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
-        use super::{fit_tries, take_at};
+        use super::{FreeRuns, fit_tries, take_at};
         use std::collections::BTreeMap;
         // Runs: 0..4, 10..30, 40..42 (too short for 3).
-        let mut free = BTreeMap::from([(0, 4), (10, 20), (40, 2)]);
+        let mut free = FreeRuns::default();
+        for (start, len) in [(0, 4), (10, 20), (40, 2)] {
+            free.insert_run(start, len);
+        }
         assert_eq!(fit_tries(&free, 3, 8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
         assert_eq!(fit_tries(&free, 3, 1), vec![(0, 0), (0, 1)]);
         // Taken at a run's end: the start stays free; in its middle: both sides.
         take_at(&mut free, 10, 27, 3);
-        assert_eq!(free, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
+        assert_eq!(free.by_addr, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
         take_at(&mut free, 10, 12, 3);
-        assert_eq!(free, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
+        assert_eq!(free.by_addr, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
         take_at(&mut free, 0, 0, 4);
-        assert_eq!(free, BTreeMap::from([(10, 2), (15, 12), (40, 2)]));
+        assert_eq!(free.by_addr, BTreeMap::from([(10, 2), (15, 12), (40, 2)]));
     }
 
     use super::*;
@@ -2050,8 +2200,8 @@ mod tests {
 
     #[test]
     fn take_units_and_give_preserve_first_fit_and_max_free_bound() {
-        let mut free: BTreeMap<u32, u32> = BTreeMap::from([(0, 1024)]);
-        let mut ref_free: BTreeMap<u32, u32> = free.clone();
+        let mut free = FreeRuns::from_single(0, 1024);
+        let mut ref_free: BTreeMap<u32, u32> = free.by_addr.clone();
         let mut max_free = 1024u32;
         let mut live: Vec<(u32, u32)> = Vec::new();
 
@@ -2105,12 +2255,12 @@ mod tests {
                     live.push((first, n));
                 } else {
                     // On failure, `max_free` must have been tightened to exact max run (or already < n).
-                    let true_max = free.values().copied().max().unwrap_or(0);
+                    let true_max = free.by_addr.values().copied().max().unwrap_or(0);
                     assert!(max_free >= true_max && max_free < n);
                 }
             }
-            assert_eq!(free, ref_free);
-            let true_max = free.values().copied().max().unwrap_or(0);
+            assert_eq!(free.by_addr, ref_free);
+            let true_max = free.by_addr.values().copied().max().unwrap_or(0);
             assert!(max_free >= true_max, "max_free {max_free} fell below true_max {true_max}");
         }
 
@@ -2118,7 +2268,7 @@ mod tests {
         for (first, n) in live.drain(..) {
             give(&mut free, &mut max_free, first, n);
         }
-        assert_eq!(free, BTreeMap::from([(0, 1024)]));
+        assert_eq!(free.by_addr, BTreeMap::from([(0, 1024)]));
         assert_eq!(take_units(&mut free, &mut max_free, 1024), Some(0));
         assert!(free.is_empty());
         assert_eq!(max_free, 0);

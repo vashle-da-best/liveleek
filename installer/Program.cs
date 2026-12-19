@@ -178,8 +178,29 @@ namespace LiveleekSetup {
                 TestReleases(root);
                 Check(catalog.Where(c => !c.Microsoft).All(c => c.BlobSha1 != null || c.Sha256 != null), "every non-Microsoft download is pinned");
 
+                // Hardware Wizard classification, GTX 10-series warning, Extras pre-selection, and profile generation.
+                var rtx5070 = LiveleekHardware.HardwareAdvisor.Classify("NVIDIA GeForce RTX 5070", 12288, true, 12288, "AMD Ryzen 7 5800X3D", 16, 64, 3440, 1440, 170, true);
+                var rec5070 = LiveleekHardware.HardwareAdvisor.Recommend(rtx5070);
+                Check(rec5070.Presets.Any(p => p.TargetBaseFps == 60) && rec5070.Presets.Any(p => p.TargetBaseFps == 30), "RTX 5070 wizard offers 60 and 30 base FPS options");
+                var sel5070 = new LiveleekHardware.WizardSelection {
+                    Preset = rec5070.Presets[0],
+                    FrameGen = rec5070.FrameGenChoices.First(f => f.FrameGen == "4x"),
+                    EnableRayReconstruction = true, RefreshHz = "170", MaxFpsLimit = "Off"
+                };
+                var wizCatalog = Engine.Catalog(payload, Path.Combine(root, "fresh-extras"), sel5070);
+                Check(wizCatalog.Single(c => c.Id == "dlss").Selected && wizCatalog.Single(c => c.Id == "dlssg").Selected && wizCatalog.Single(c => c.Id == "dlssd").Selected, "wizard selects matching DLSS/DLSS-G/DLSS-D extras");
+                Engine.WriteWizardProfile(target, game, sel5070, rtx5070);
+                string writtenJson = File.ReadAllText(Path.Combine(target, "liveleek.json"));
+                Check(writtenJson.Contains("\"LARP_RT_OMM_REPLACE\": \"1\"") && writtenJson.Contains("\"LARP_SHADER_D2\": \"1\""), "wizard writes 1.3.43 advanced switches");
+                Check(Engine.Same(Engine.GameOfInstall(target), game), "wizard preserves game folder");
+                Check(File.Exists(Path.Combine(target, "liveleek.json.bak")), "wizard backs up previous liveleek.json");
+                var gtx1060 = LiveleekHardware.HardwareAdvisor.Classify("NVIDIA GeForce GTX 1060 6GB", 6144, false, 256, "Intel Core i5-6600K", 4, 16, 1920, 1080, 60, false);
+                var rec1060 = LiveleekHardware.HardwareAdvisor.Recommend(gtx1060);
+                Check(gtx1060.IsLegacyWarningGpu && gtx1060.WarningMessage.Contains("GTX 10-series"), "GTX 1060 shows legacy warning");
+                Check(!rec1060.Presets[0].RayTracing && rec1060.Presets[0].Upscaler == "fsr" && rec1060.Presets[0].Advanced["LARP_ALLOW_NO_RT"] == "1", "GTX 1060 disables RT and enables low-end fallback");
+
                 File.WriteAllText(report, "PASS: installer hashes, versions, settings reader, folder rules, fresh install and in-place update, " +
-                    "required runtimes and their terms, GitHub release parsing, signed release files (tampering, untrusted and forged keys refused), " +
+                    "hardware optimization wizard, required runtimes and their terms, GitHub release parsing, signed release files (tampering, untrusted and forged keys refused), " +
                     "ZIP checks and unpacking.\r\n" + ReleaseKey.Trusted.Count + " trusted release-file signing key(s)" +
                     (ReleaseKey.Trusted.Count == 0 ? ": this Setup cannot use release files until one is added to release-keys.txt." : ": " + string.Join(", ", ReleaseKey.Trusted.Select(k => k.Name + " (" + k.Id + ")")) + "."));
             } finally {

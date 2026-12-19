@@ -347,7 +347,7 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    kept: std::sync::Arc<Vec<Mutex<Option<ID3D12Resource>>>>,
     /// Live count of dynamic slots (`index >= dynamic_base`) currently holding
     /// `Some(_)` in `kept`. Updated under each slot's mutex (or when `give_back`
     /// drains taken slots), so `HostHeap::release()` can skip the per-slot mutex
@@ -812,7 +812,7 @@ impl HostHeap {
             view_null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept: std::sync::Arc::new((0..slots_end).map(|_| Mutex::new(None)).collect()),
             dynamic_kept: std::sync::atomic::AtomicUsize::new(0),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -900,7 +900,7 @@ impl HostHeap {
             view_null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept: std::sync::Arc::new((0..slots_end).map(|_| Mutex::new(None)).collect()),
             next: Mutex::new((0, vec![0u64; (dynamic as usize).div_ceil(64)])),
             free: std::sync::atomic::AtomicU32::new(dynamic),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -1753,6 +1753,18 @@ impl HostHeap {
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    /// Returns a cloned handle to the host resource kept at title/host slot `index`.
+    pub(crate) fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept
+            .get(index as usize)
+            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Weak reference to the backing `kept` slot table for stale-slot validation.
+    pub(crate) fn kept_table(&self) -> std::sync::Weak<Vec<Mutex<Option<ID3D12Resource>>>> {
+        std::sync::Arc::downgrade(&self.kept)
     }
 
     /// Unmakes shader-visible descriptor slots whose view table entry has ended
@@ -3310,10 +3322,11 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let start = u64::from(buffer.FirstElement)
+        .checked_mul(element)
+        .and_then(|offset| base.checked_add(offset))?;
+    let size = u64::from(buffer.NumElements).checked_mul(element)?;
+    Some((start, size))
 }
 
 /// The title memory the host slot of buffer view `view` is made on

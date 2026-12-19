@@ -329,10 +329,10 @@ fn unspill(
             _ => None,
         };
         match (inst.name()?, v.dst?, v.src.as_slice()) {
-            ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k]) if *code < 105 => {
+            ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k]) if *code <= 105 => {
                 Some((true, reg, *code, lane(k)?))
             }
-            ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k]) if code < 105 => {
+            ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k]) if code <= 105 => {
                 Some((false, *reg, code, lane(k)?))
             }
             _ => None,
@@ -481,13 +481,13 @@ fn unspill(
     // scalars and leaves about 20 machine codes unused.
     let past = usize::from(PARKED);
     let mut free = [false; 256];
-    for c in (0..105).chain(108..=123) {
+    for c in (0..106).chain(108..=123) {
         free[c] = !used[c];
     }
     free[past..255].fill(true);
     let take_pair = |free: &mut [bool; 256]| {
         let c = (108..123)
-            .chain((0..104).rev())
+            .chain((0..105).rev())
             .chain(past..254)
             .find(|&c| free[c] && free[c + 1])?;
         (free[c], free[c + 1]) = (false, false);
@@ -523,7 +523,7 @@ fn unspill(
         let mut out = Vec::new();
         for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
             let c = (108..=123)
-                .chain((0..105).rev())
+                .chain((0..106).rev())
                 .chain(past..255)
                 .find(|&c| left[c])?;
             left[c] = false;

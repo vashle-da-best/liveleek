@@ -57,9 +57,9 @@
 //! - every real drop with the tier the new order gave it at the drop, and
 //!   every later ask of a dropped name (an eviction regretted), by tier.
 //!
-//! **`1`**: the store's drops (the budget's trim and `LARP_KEPT_CAP_MB`'s
-//! cap) in the title's order; the replay runs as in `report` (its "today's
-//! order" model is then the counterfactual).
+//! **`1`**: use the title's order. **`1+report`** keeps the same
+//! live eviction policy and also runs the report. Replay hit curves are
+//! estimates: the model reads the title's slot signals when it replays.
 //!
 //! Must be zero (both modes, in the line): a kept texture handed back with
 //! another description (the store's existing check, `super::KEPT_OTHER_DESC`)
@@ -113,6 +113,17 @@ const ANCHOR_MAKE_NS: u64 = 540_000 / 21;
 pub(super) enum Mode {
     Report,
     Use,
+    UseReport,
+}
+
+impl Mode {
+    fn uses_title_order(self) -> bool {
+        matches!(self, Self::Use | Self::UseReport)
+    }
+
+    fn replays(self) -> bool {
+        matches!(self, Self::Report | Self::UseReport)
+    }
 }
 
 static START: OnceLock<Instant> = OnceLock::new();
@@ -126,18 +137,19 @@ pub(super) fn mode() -> Option<Mode> {
             "" | "0" | "off" => return None,
             "report" => Mode::Report,
             "1" | "on" => Mode::Use,
+            "1+report" => Mode::UseReport,
             other => {
-                tracing::warn!("LARP_KEPT_ORDER: {other:?} is neither report nor 1; off");
+                tracing::warn!("LARP_KEPT_ORDER: {other:?} is not report, 1, or 1+report; off");
                 return None;
             }
         };
         let _ = START.set(Instant::now());
         match m {
-            Mode::Report => {
+            Mode::Report | Mode::UseReport => {
+                let order = if m.uses_title_order() { "title order" } else { "least recently kept first" };
                 tracing::info!(
-                    "LARP_KEPT_ORDER={v}: report only, the store's order is today's (least recently kept first); \
-                     the store's events replayed into model stores (today's order and the title's, at the store's \
-                     own size and at {CAPS_MB:?} MB); a line every 5 s"
+                    "LARP_KEPT_ORDER={v}: live eviction order {order}; replay of both orders at the store's own size \
+                     and at {CAPS_MB:?} MiB; a line every 5 s"
                 );
                 let spawned = std::thread::Builder::new().name("larp-kept-order".into()).spawn(|| {
                     let mut said = Instant::now();
@@ -173,7 +185,7 @@ fn on() -> bool {
 
 #[inline]
 fn replay_on() -> bool {
-    mode() == Some(Mode::Report)
+    mode().is_some_and(Mode::replays)
 }
 
 // ------------------------------------------------------------ the title
@@ -251,7 +263,7 @@ fn slot_base() -> usize {
 /// The slot base for a decision in the title's order: with `1` and the
 /// title's addresses taken, and its array made.
 pub(super) fn use_base() -> Option<usize> {
-    (mode() == Some(Mode::Use))
+    mode().is_some_and(Mode::uses_title_order)
         .then(slot_base)
         .filter(|&b| b != 0)
 }
@@ -542,6 +554,8 @@ enum Ev {
     Dropped { name: Name, bytes: u64, tier: u8 },
     /// The store's kept bytes after a decision that dropped.
     Size { bytes: u64 },
+    /// The live budget required a full drain, independent of cache size.
+    Drain,
 }
 
 static EVENTS: Mutex<Vec<Ev>> = Mutex::new(Vec::new());
@@ -596,6 +610,16 @@ pub(super) fn dropped(name: Name, bytes: u64, slot: Option<TitleSlot>, tier_give
         bytes,
         tier: t,
     });
+}
+
+/// Reflect a mandatory live drain in all the models, including capped ones.
+pub(super) fn drained() {
+    if on() {
+        REAL_KEPT.store(0, Relaxed);
+        if replay_on() {
+            note(Ev::Drain);
+        }
+    }
 }
 
 // ------------------------------------------------------------ the replay
@@ -808,6 +832,11 @@ fn replay() {
                     m.shrink_to(bytes, base);
                 }
             }
+            Ev::Drain => {
+                for m in r.same.iter_mut().chain(r.caps.iter_mut()) {
+                    m.shrink_to(0, base);
+                }
+            }
         }
     }
     for (i, m) in r.same.iter().enumerate() {
@@ -909,9 +938,11 @@ fn line(exit: bool) {
             let (a, b) = (&r.caps[2 * i], &r.caps[2 * i + 1]);
             let all = (a.hits + a.misses).max(1) as f64;
             format!(
-                "{mb} MB {:.1} / {:.1}",
+                "{mb} MiB {:.1}% / {:.1}%, hit MiB {} / {}",
                 100.0 * a.hits as f64 / all,
-                100.0 * b.hits as f64 / all
+                100.0 * b.hits as f64 / all,
+                a.hit_bytes >> 20,
+                b.hit_bytes >> 20
             )
         })
         .collect();
@@ -928,10 +959,11 @@ fn line(exit: bool) {
         (None, Some(why)) => format!("REFUSED ({why})"),
         (None, None) => "not yet given (no install)".to_owned(),
     };
+    let live_model = if mode.uses_title_order() { title } else { today };
     tracing::info!(
         "kept order (LARP_KEPT_ORDER={}){}: signals: {signals}; {}: kept-store asks {asks} (real: from a kept texture \
          {real} = {:.1} %, {real_mb:.1} MB; missed {:.1} %); replay at the store's own size: today's order {today} hits \
-         ({:.1} %, replay check against the real {real}), the title's order {title} ({:.1} %): {gained:+} hits, \
+         ({:.1} %), the title's order {title} ({:.1} %), active-order model {live_model} vs real {real}: {gained:+} hits, \
          {gained_mb:+.1} MB of makes and uploads saved ({:+.1} MB a minute), {make_ms:+.1} ms of make time ({:+.2} ms a \
          minute; {:.1} us a make, {make_from}); real drops {} ({:.1} MB) by the title's tier at the drop: {}; later asked \
          again (regretted) {} ({:.1} MB): {}; the title-order model's regrets {}, today's model's {}; decisions that \
@@ -943,6 +975,7 @@ fn line(exit: bool) {
         match mode {
             Mode::Report => "report",
             Mode::Use => "1",
+            Mode::UseReport => "1+report",
         },
         if exit { " at exit" } else { "" },
         if exit {
@@ -986,6 +1019,16 @@ pub(super) fn finish() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_order_can_be_measured_without_switching_eviction_policy() {
+        assert!(!Mode::Report.uses_title_order());
+        assert!(Mode::Report.replays());
+        assert!(Mode::Use.uses_title_order());
+        assert!(!Mode::Use.replays());
+        assert!(Mode::UseReport.uses_title_order());
+        assert!(Mode::UseReport.replays());
+    }
 
     #[test]
     fn requested_and_resident_mips_get_priority_over_far_mips() {

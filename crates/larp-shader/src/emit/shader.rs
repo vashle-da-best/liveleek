@@ -372,8 +372,17 @@ pub(crate) struct Shader {
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
+    /// FNV-1a hash of the console program's machine code (`by_hash::code_key`),
+    /// used for per-shader opt policies such as `LARP_CSE_LOCAL`.
+    pub code_key: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Pixel stage of a quad-mask variant (`lower.rs` `QUAD_MASK`): kills via mask,
+    /// so it must never recover early depth.
+    pub quad_mask: bool,
+    /// Console declares this pixel program may kill or export depth/stencil/mask
+    /// (`DB_SHADER_CONTROL` bits 0..=2, 6, 8): must never recover early depth.
+    pub console_late_only: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -473,7 +482,10 @@ impl Shader {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
+            code_key: 0,
             ordered_views: false,
+            quad_mask: false,
+            console_late_only: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -604,7 +616,11 @@ impl Shader {
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     // (Byte offsets only: an element index wraps by other steps.)
-                    let v = if matches!(opcode, 139 | 140) && super::lower::host_waves_of_64() {
+                    // Hoist the `UMin` clamp onto the base (`Shader::bound`) on all hosts
+                    // including Wave32/NVIDIA so consecutive loads share one `UMin`, fold
+                    // `+k` into immediate offsets, and vectorize (`LDG.E.64`/`.128`) while
+                    // keeping every wrapped offset strictly `< most`.
+                    let v = if matches!(opcode, 139 | 140) {
                         self.bound(block, args[at], most)
                     } else {
                         let last = self.m.i32(most);
@@ -959,18 +975,30 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
-    /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
-        let ud_size = (self.user_data * 4).next_multiple_of(16);
-        self.fix_user_data_size(ud_size);
-        #[cfg(test)]
-        LAST_CALLS.with(|c| *c.borrow_mut() = self.m.calls());
-        // The clean-up, before anything is declared about the code: a
-        // feature whose last use it removed must not be declared (the
-        // validator compares the flags with what the code uses).
+    /// Runs clean-up optimization passes and updates declared DXIL shader flags.
+    /// When `recover_early_depth` (`LARP_EARLY_DEPTH_RECOVER`) is enabled, provably
+    /// clean pixel shaders recover `ForceEarlyDepthStencil` for hardware Early-Z/ZCULL.
+    fn clean_up(&mut self, recover_early_depth: bool) {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            if self.pixel && passes & super::bitcode::opt::DEAD != 0 {
+                self.m.dedup_discards();
+            }
+            let ctx = super::bitcode::opt::OptContext {
+                is_compute: self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none(),
+                is_mesh: self.mesh.is_some(),
+                threads: self.threads,
+                wave_size: self.wave_size,
+                host_wave: if super::lower::host_uses_wave32() { 32 } else { 64 },
+                title_lds_dwords: self.lds_dwords,
+                total_lds_dwords: self.lds_dwords,
+            };
+            self.m.optimise_with_key_and_ctx(passes | super::shader_d2(), self.code_key, &ctx);
+            if self.pixel && passes & super::bitcode::opt::DEAD != 0 {
+                // Re-run after constant folding so newly folded `discard(false)` calls vanish
+                // before `usage()` checks whether Early-Z recovery is safe.
+                self.m.dedup_discards();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -988,7 +1016,42 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
+            if recover_early_depth && self.can_recover_early_depth(&used) {
+                self.flags |= flags::EARLY_DEPTH;
+            }
         }
+    }
+
+    /// Whether a pixel program tested late by the console can safely declare
+    /// `ForceEarlyDepthStencil` (`LARP_EARLY_DEPTH_RECOVER`, NVIDIA Early-Z / ZCULL):
+    /// no discard/quad-mask, no UAV writes or ROVs, no depth/stencil/coverage exports,
+    /// no input coverage reads, no wave/quad ops, and no console kill/export flag.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && self.mesh.is_none()
+            && self.geometry.is_none()
+            && !self.quad_mask
+            && !self.console_late_only
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !used.coverage_in
+            && !used.wave_ops
+            && !self.ordered_views
+            && self.flags & (flags::ROVS | flags::STENCIL_REF) == 0
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
+    /// The finished container.
+    pub fn finish(mut self) -> Vec<u8> {
+        let ud_size = (self.user_data * 4).next_multiple_of(16);
+        self.fix_user_data_size(ud_size);
+        #[cfg(test)]
+        LAST_CALLS.with(|c| *c.borrow_mut() = self.m.calls());
+        // The clean-up, before anything is declared about the code: a
+        // feature whose last use it removed must not be declared (the
+        // validator compares the flags with what the code uses).
+        self.clean_up(super::early_depth_recover());
         if single_return() {
             self.m.single_return();
         }
@@ -1631,6 +1694,68 @@ mod tests {
             SLOT_STRIDE_CBV > 2048,
             "CBV sentinel must exceed every valid D3D12 structured buffer stride"
         );
+    }
+
+    #[test]
+    fn early_depth_recovery_accepts_clean_ps_and_rejects_hazards_and_dedups_false_discard() {
+        let make_ps = |setup: &dyn Fn(&mut Shader)| {
+            let mut s = Shader::new(true);
+            s.outputs.push(SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 4,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 1,
+                usage: 1,
+                half: false,
+            });
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let col = s.m.i8(0);
+            let voidt = s.t.void;
+            setup(&mut s);
+            s.op(b, "storeOutput.i32", Attr::NoUnwind, voidt, 5, &[zero, zero, col, zero]);
+            s.m.terminate(b, Term::Ret);
+            s.clean_up(true);
+            s.flags & flags::EARLY_DEPTH != 0
+        };
+        // Clean pixel shader recovers Early-Z.
+        assert!(make_ps(&|_| {}));
+        // Constant `discard(false)` is stripped by `dedup_discards` and still recovers Early-Z!
+        assert!(make_ps(&|s| {
+            let b = s.entry;
+            let f = s.m.bool(false);
+            let v = s.t.void;
+            s.op(b, "discard", Attr::NoUnwind, v, 82, &[f]);
+        }));
+        // Real `discard(true)` blocks Early-Z.
+        assert!(!make_ps(&|s| {
+            let b = s.entry;
+            let t = s.m.bool(true);
+            let v = s.t.void;
+            s.op(b, "discard", Attr::NoUnwind, v, 82, &[t]);
+        }));
+        // Quad-mask and console-late-only flags block Early-Z.
+        assert!(!make_ps(&|s| s.quad_mask = true));
+        assert!(!make_ps(&|s| s.console_late_only = true));
+        // Depth export output blocks Early-Z.
+        assert!(!make_ps(&|s| {
+            s.outputs.push(SigElement {
+                name: "SV_Depth".into(),
+                index: 0,
+                kind: 17,
+                comp: 1,
+                interp: 0,
+                row: None,
+                col: 0,
+                cols: 1,
+                usage: 1,
+                half: false,
+            });
+        }));
     }
 }
 

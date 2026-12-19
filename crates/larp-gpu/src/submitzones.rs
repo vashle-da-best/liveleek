@@ -178,17 +178,28 @@ static TIMES_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 /// the frame line's "preparing" does not.
 static SETTLED_US: AtomicU64 = AtomicU64::new(0);
 
-/// Whether places are timed (`LARP_PREP_ZONES`).
+/// Whether places are timed (`LARP_PREP_ZONES`; default off unless `LARP_HITCH_LOG` is enabled).
 fn timing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("LARP_PREP_ZONES").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-            Ok("0" | "off")
-        );
-        tracing::info!(on, "submission stages: timed for the hitch lines (LARP_PREP_ZONES)");
-        on
-    })
+    #[cfg(test)]
+    {
+        return true;
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = match std::env::var("LARP_PREP_ZONES")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Ok("1" | "on" | "true" | "yes") => true,
+                Ok("0" | "off" | "false" | "no") => false,
+                _ => larp_core::switch::on("LARP_HITCH_LOG"),
+            };
+            tracing::info!(on, "submission stages: timed for the hitch lines (LARP_PREP_ZONES)");
+            on
+        })
+    }
 }
 
 thread_local! {

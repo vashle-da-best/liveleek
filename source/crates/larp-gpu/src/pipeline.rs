@@ -156,6 +156,12 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Pixel shader uses `discard` (`db_shader_control` kill bit).
+    pub(crate) kills: bool,
+    /// Whether any native program declares `RootType::ResourceHeap`.
+    pub(crate) resource_heap: bool,
+    /// Lazily analyzed IR/stream-header metadata for OMM capture.
+    pub(crate) omm_meta: OnceLock<omm_meta::OmmStageMeta>,
     /// Binding plan derived from this translated shader, initialized lazily
     /// after any `shader_replace::apply` mutation and shared across pipelines.
     plan: OnceLock<Arc<host::Plan>>,
@@ -170,6 +176,17 @@ impl Translated {
 }
 
 impl Shader {
+    /// Container bytes passed by the title.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
+    /// Static IR-based OMM capture metadata, computed on demand when an
+    /// alpha-tested pipeline builds its [`host::OmmHookBinding`].
+    pub(crate) fn omm_meta(&self) -> Option<&omm_meta::OmmStageMeta> {
+        self.translated()
+            .map(|t| t.omm_meta.get_or_init(|| omm_meta::analyze_container(&self.container)))
+    }
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     #[inline(always)]
@@ -449,6 +466,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        kills: false,
+        resource_heap: false,
+        omm_meta: OnceLock::new(),
         plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
@@ -514,6 +534,14 @@ fn translate_shader(shader: &Shader, quad_masked: bool, lists: bool) -> Result<T
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
     let (stores, stores_by_address, stores_images) = classify_stores(&programs);
+    let kills = programs.iter().any(|p| {
+        matches!(p.io, larp_shader::native::StageIo::Ps { db_shader_control, .. } if db_shader_control & (1 << 6) != 0)
+    });
+    let resource_heap = programs.iter().any(|p| {
+        p.layout
+            .iter()
+            .any(|rp| rp.root == larp_shader::RootType::ResourceHeap)
+    });
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -536,6 +564,9 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         stores_images,
         threads,
         replaced: false,
+        kills,
+        resource_heap,
+        omm_meta: OnceLock::new(),
         plan: OnceLock::new(),
     }
 }
@@ -692,7 +723,7 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -700,7 +731,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 }
 
 /// A completed host pipeline for observational callers.
-pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn peek_host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -712,7 +743,7 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -723,6 +754,11 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Evicts cold drawn graphics PSOs back to their warm disk `.pso` blobs.
+pub(crate) fn evict_cold_graphics(now_ms: u64, pressured: bool) -> usize {
+    make::evict_cold_graphics(now_ms, pressured)
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
@@ -1065,8 +1101,53 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
     object::answer(PIPELINE, iid, found, out)
 }
+struct DeferredPipeline(#[allow(dead_code)] Box<Pipeline>);
+// SAFETY: `Pipeline` is only dropped after its COM refcount reached 0, after
+// at least two frames have elapsed (all async thin-list recordings finished),
+// and after all in-flight GPU submissions have retired.
+unsafe impl Send for DeferredPipeline {}
+
+/// Title pipelines released by the title (`ID3D12PipelineState::Release`) are
+/// held for at least two frames before handing their `HostPipeline` to
+/// `host::retire`, preventing async `list::thin` recording workers from
+/// dereferencing a freed `Pipeline` or racing `SetPipelineState` against
+/// `~NvPipelineState()` (`nvwgf2umx.dll` `_purecall` / `0xc0000409`).
+static DEFERRED_RELEASES: std::sync::Mutex<Vec<(u64, DeferredPipeline)>> = std::sync::Mutex::new(Vec::new());
+static DEFERRED_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Retires released title pipelines whose 2-frame grace period has elapsed.
+/// Called once per frame on `Host::present`; lock-free no-op when empty.
+pub(crate) fn drain_deferred_releases(current_frame: u64) {
+    if DEFERRED_PENDING.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut ready = Vec::new();
+    {
+        let mut q = DEFERRED_RELEASES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < q.len() {
+            if q[i].0 <= current_frame {
+                ready.push(q.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        DEFERRED_PENDING.store(q.len(), std::sync::atomic::Ordering::Release);
+    }
+    if !ready.is_empty() {
+        crate::host::retire(ready);
+    }
+}
+
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Pipeline>(this)
+    let (refs, boxed) = object::take_boxed_on_release::<Pipeline>(this);
+    if let Some(p) = boxed {
+        let retire_at = crate::frame::current().saturating_add(2);
+        let mut q = DEFERRED_RELEASES.lock().unwrap_or_else(|e| e.into_inner());
+        q.push((retire_at, DeferredPipeline(p)));
+        DEFERRED_PENDING.store(q.len(), std::sync::atomic::Ordering::Release);
+    }
+    refs
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.
@@ -1083,6 +1164,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
 mod created;
 pub(crate) mod host;
+pub(crate) mod omm_meta;
 mod library;
 mod make;
 
@@ -1483,6 +1565,9 @@ mod stream_tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            kills: false,
+            resource_heap: false,
+            omm_meta: OnceLock::new(),
             plan: OnceLock::new(),
         };
 
@@ -1587,6 +1672,9 @@ mod stream_tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            kills: false,
+            resource_heap: false,
+            omm_meta: OnceLock::new(),
             plan: OnceLock::new(),
         };
         let n_plans = 20_000usize;
@@ -1779,5 +1867,29 @@ mod store_flags_tests {
             classify_program_stores(&unaligned.code),
             (ref_stores(&unaligned), ref_stores_by_address(&unaligned), ref_stores_images(&unaligned))
         );
+    }
+
+    #[test]
+    fn deferred_pipeline_release_waits_two_frames_before_draining() {
+        let now = crate::frame::current();
+        super::drain_deferred_releases(u64::MAX);
+        assert_eq!(super::DEFERRED_PENDING.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        let dummy: [u8; 8] = [0; 8];
+        let desc = super::StreamDesc { size: 0, stream: dummy.as_ptr() };
+        let mut out: crate::object::This = std::ptr::null();
+        let hr = super::create_stream(std::ptr::null(), &desc, &super::PIPELINE_IIDS[0], &mut out);
+        assert_eq!(hr, 0);
+        assert!(!out.is_null());
+        assert_eq!(super::release(out), 0);
+        assert!(super::DEFERRED_PENDING.load(std::sync::atomic::Ordering::Acquire) >= 1);
+
+        // Must stay alive across current frame and next frame while thin workers drain.
+        super::drain_deferred_releases(now.saturating_add(1));
+        assert!(super::DEFERRED_PENDING.load(std::sync::atomic::Ordering::Acquire) >= 1);
+
+        // Retires cleanly once 2 frames have elapsed.
+        super::drain_deferred_releases(now.saturating_add(2));
+        assert_eq!(super::DEFERRED_PENDING.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 }

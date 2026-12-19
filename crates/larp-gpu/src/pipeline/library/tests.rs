@@ -1251,5 +1251,9 @@ fn serialization_respects_commit_headroom_and_capacity() {
         reserve_serialization(size, Some(512 * 1024 * 1024)).unwrap(),
         vec![0; size]
     );
+    assert!(
+        reserve_serialization(MAX_RAM_SERIALIZE + 1, Some(64 * 1024 * 1024 * 1024)).is_err(),
+        "multi-GB libraries must use the file-backed view instead of double-committing RAM"
+    );
     assert!(reserve_serialization(usize::MAX, None).is_err());
 }

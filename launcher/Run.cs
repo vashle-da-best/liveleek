@@ -248,7 +248,7 @@ namespace Liveleek {
                 start.EnvironmentVariables["LARP_NO_RT"]!="1" || start.EnvironmentVariables["LARP_UPSCALER_SCALE"]!="0.5" || start.EnvironmentVariables["LARP_HOST_FRAME_RATE"]!="180" ||
                 start.EnvironmentVariables["LARP_PIPELINE_CACHE_DIR"]!=Path.Combine(root,"cache","pipelines") ||
                 start.EnvironmentVariables["TEMP"]!=Path.Combine(root,"temp") ||
-                start.EnvironmentVariables["LARP_WARM"]!="used" || start.EnvironmentVariables["LARP_KEPT_ORDER"]!="report" ||
+                start.EnvironmentVariables["LARP_WARM"]!="used" || start.EnvironmentVariables["LARP_KEPT_ORDER"]!="0" ||
                 start.EnvironmentVariables["LARP_TEXTURE_PRESSURE"]!="off" || start.EnvironmentVariables["LARP_DLSS_PRESET"]!="M") throw new Exception("Launch arguments or child environment do not match the profile.");
             if(start.EnvironmentVariables["LARP_RAY_RECONSTRUCTION"]!="0") throw new Exception("Ray Reconstruction is not off by default.");
             p.TexturePressure=true; p.DlssPreset="K"; p.RayReconstruction=true;
@@ -262,6 +262,15 @@ namespace Liveleek {
                 throw new Exception("Performance controls did not reach the runtime.");
             if(start.EnvironmentVariables["LARP_NO_RT"]!="0" || !start.Arguments.Contains("--card-budget 10640"))
                 throw new Exception("RT on or manual card budget did not reach the runtime command.");
+            p.MipEviction="Title-guided + report";
+            if(install.StartInfo(p).EnvironmentVariables["LARP_KEPT_ORDER"]!="1+report")
+                throw new Exception("Combined title-guided eviction and reporting did not reach the runtime.");
+            p.MipEviction="Least recently used";
+            if(install.StartInfo(p).EnvironmentVariables["LARP_KEPT_ORDER"]!="0")
+                throw new Exception("Least-recently-kept eviction did not reach the runtime.");
+            p.MipEviction="Report only";
+            if(install.StartInfo(p).EnvironmentVariables["LARP_KEPT_ORDER"]!="report")
+                throw new Exception("Least-recently-kept eviction plus reporting did not reach the runtime.");
             install.Save(p);
             if(!install.Read().RayTracing || install.Read().Refresh!="180") throw new Exception("Profile did not round-trip.");
             p.Refresh="240"; install.Save(p);

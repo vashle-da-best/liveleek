@@ -832,14 +832,21 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
+        // Lazy spare_list acquisition (adapted from vodka@2898e85 W3-1): leave
+        // the shell hostless until its next reset, and only acquire a closed
+        // placeholder on repeated submission of an already-taken list.
+        let host = match list.host.take() {
+            Some(host) => host,
+            None if list.taken.load(std::sync::atomic::Ordering::Relaxed) => {
+                let Some(fresh) = spare_list() else {
+                    continue;
+                };
+                fresh
+            }
+            None => continue,
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
@@ -927,14 +934,21 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
+        // Lazy spare_list acquisition (adapted from vodka@2898e85 W3-1): leave
+        // the shell hostless until its next reset, and only acquire a closed
+        // placeholder on repeated submission of an already-taken list.
+        let host = match list.host.take() {
+            Some(host) => host,
+            None if list.taken.load(std::sync::atomic::Ordering::Relaxed) => {
+                let Some(fresh) = spare_list() else {
+                    continue;
+                };
+                fresh
+            }
+            None => continue,
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
@@ -1080,8 +1094,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
                     None
                 }
             }),
-            Made::Front => None,
-            Made::Back => spare_list(),
+            Made::Front | Made::Back => None,
         },
         state: {
             let mut state = crate::draw::State::default();
@@ -1148,6 +1161,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.host.is_none() {
+            list.host = spare_list();
+        }
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1926,7 +1942,10 @@ fn read_back(
     let host = crate::host::host().ok_or("no host")?;
     let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
     // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
+    let bytes = pitch
+        .checked_mul(rows.saturating_sub(1))
+        .and_then(|offset| offset.checked_add(row))
+        .ok_or("a footprint whose rows overflow")?;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     // A buffer object of `crate::bufobj`'s class there leaves it: the texels
     // go to title memory.
@@ -2361,7 +2380,14 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        let Some(end) = at
+            .len()
+            .checked_mul(8)
+            .and_then(|bytes| offset.checked_add(bytes as u64))
+        else {
+            return;
+        };
+        if end > size {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -2381,7 +2407,13 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    let Some(end) = u64::from(count)
+        .checked_mul(bytes)
+        .and_then(|bytes| offset.checked_add(bytes))
+    else {
+        return;
+    };
+    if end > size {
         return;
     }
     for i in 0..u64::from(count) {
@@ -3009,6 +3041,38 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);
+        }
+    }
+}
+
+pub(super) fn barrier_groups_batched(
+    this: This,
+    count: u32,
+    groups: *const u8,
+    pending: &mut crate::barriers::Batch,
+) {
+    let _zone = larp_tracy::zone_fine!("list: barrier groups");
+    #[cfg(feature = "diagnostics")]
+    if count > 0 {
+        crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+    }
+    if count > 0
+        && let Some(list) = host_list(this)
+    {
+        let _orders = crate::barriers::title_groups_batched(list, count, groups, pending);
+        #[cfg(feature = "diagnostics")]
+        if _orders {
+            crate::barriers::title_ordered_indirect(list);
+        }
+    }
+}
+
+pub(super) fn flush_barriers(this: This, pending: &mut crate::barriers::Batch) {
+    if !pending.is_empty() {
+        if let Some(list) = host_list(this) {
+            pending.flush(list);
+        } else {
+            pending.clear();
         }
     }
 }

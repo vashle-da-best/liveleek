@@ -5,8 +5,9 @@
 //!   `rawBufferLoad`, as the console does, not one per dword (`lower.rs`
 //!   `raw_dwords`);
 //! - a pixel program's `v_readfirstlane_b32` gives a helper lane its own
-//!   value only inside a loop (`lower.rs` `helper_reads_own`, `in_loop`);
-//! - both only on a host with waves of 64 (`lower.rs` `host_waves_of_64`).
+//!   value only inside a loop (`lower.rs` `helper_reads_own`, `in_loop`) on
+//!   both Wave64 and Wave32 hosts (preserving NVIDIA uniform datapath outside
+//!   loops).
 
 use super::bitcode::CallArg;
 use super::lower;
@@ -270,8 +271,7 @@ fn helper_lanes_take_their_own_value_only_inside_a_loop() {
 }
 
 #[test]
-fn on_waves_of_32_the_translation_is_the_one_before() {
-    // (`lower.rs` `host_waves_of_64`: measured on waves of 64 only.)
+fn on_waves_of_32_vector_loads_and_uniform_readfirstlane_apply() {
     let prev = super::lower::TEST_HOST_WAVE32.replace(Some(true));
     let mut body = smem(0x0A, 16, 12, 0).to_vec();
     body.push(vop1(V_MOV, 0, 16));
@@ -280,9 +280,9 @@ fn on_waves_of_32_the_translation_is_the_one_before() {
     }
     let masks = heap_load_masks(&lower_program(HwStage::Cs, &body));
     let outside = helper_asks(&lower_program(HwStage::Ps, &first_lane_body(false)));
+    let inside = helper_asks(&lower_program(HwStage::Ps, &first_lane_body(true)));
     super::lower::TEST_HOST_WAVE32.set(prev);
-    // #5460 `coalesce_raw_loads_guarded` coalesces 4 contiguous heap_view_slot
-    // scalar loads into a single 16B vector load on Wave32 hosts too.
     assert_eq!(masks, vec![0xF], "coalesced 4-dword vector load on Wave32");
-    assert!(outside > 0, "a helper lane takes its own value outside a loop too");
+    assert_eq!(outside, 0, "outside loops Wave32 keeps readfirstlane uniform");
+    assert!(inside > 0, "inside loops Wave32 still guards helper lanes");
 }

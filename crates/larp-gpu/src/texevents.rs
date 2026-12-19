@@ -2328,7 +2328,7 @@ pub(crate) fn left(view: &View) {
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::texture_changed(address, address + 1);
 }
 
 /// Why [`lookup`] found no host texture for a record.
@@ -2425,6 +2425,20 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
     let View::Placed(false, resource, desc) = view else { return None };
     let key = crate::resource::placed_desc_key(resource);
     with_registry(|r| r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| e.hosted.ready()))
+}
+
+/// Whether the registry's entry for `view` has drained at least once AND
+/// has host level 0 resident (`held <= base`); `None`: no matching entry.
+/// Counts nothing, unlike [`lookup`].
+pub(crate) fn peek_ready_mip0(view: &View) -> Option<bool> {
+    let View::Placed(false, resource, desc) = view else { return None };
+    let key = crate::resource::placed_desc_key(resource);
+    with_registry(|r| {
+        r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| {
+            let (base, held) = e.shape.levels();
+            e.hosted.ready() && held <= base
+        })
+    })
 }
 
 /// The host texture and view description for a record of the registry's

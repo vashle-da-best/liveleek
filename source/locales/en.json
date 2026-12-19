@@ -67,6 +67,7 @@
         "look.menu_style.new": "new",
         "look.options": "Options",
         "look.pending_restart": "Some changes apply when the game restarts.",
+        "look.perf.full": "Full (Dev)",
         "look.perf.medium": "Medium",
         "look.perf.small": "Small",
         "look.preset.performance.applied": "Performance preset applied. Select Restore previous to undo it.",

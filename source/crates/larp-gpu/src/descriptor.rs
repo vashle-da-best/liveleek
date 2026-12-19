@@ -1890,7 +1890,7 @@ pub(crate) const EVENT_WRITES_WAITED: usize = 2;
 #[cfg(feature = "diagnostics")]
 pub(crate) const LINGER_REFUSED: usize = 3;
 #[cfg(feature = "diagnostics")]
-pub(crate) const RECORDS_REMADE: usize = 4;
+pub(crate) const REMADE: usize = 4;
 #[cfg(feature = "diagnostics")]
 pub(crate) const REMADE_KEPT: usize = 5;
 
@@ -2134,6 +2134,17 @@ pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
 /// Resolves the [`View`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
 pub(crate) fn view_of_record(r: &Record) -> Option<View> {
     view_at(r.i, r.generation)
+}
+
+/// Decodes a [`View`] directly from 4 pre-read `u64` slot words without re-reading
+/// title descriptor-heap memory a second time.
+pub(crate) fn view_from_words(words: [u64; 4]) -> Option<View> {
+    // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
+    let [tag, i, generation, ..]: [u32; 8] = unsafe { std::mem::transmute(words) };
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
 }
 
 /// A description of `N` words, if the title passes one.

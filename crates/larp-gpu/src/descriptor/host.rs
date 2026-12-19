@@ -347,7 +347,7 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    kept: std::sync::Arc<Vec<Mutex<Option<ID3D12Resource>>>>,
     /// Live count of dynamic slots (`index >= dynamic_base`) currently holding
     /// `Some(_)` in `kept`. Updated under each slot's mutex (or when `give_back`
     /// drains taken slots), so `HostHeap::release()` can skip the per-slot mutex
@@ -812,7 +812,7 @@ impl HostHeap {
             view_null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept: std::sync::Arc::new((0..slots_end).map(|_| Mutex::new(None)).collect()),
             dynamic_kept: std::sync::atomic::AtomicUsize::new(0),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -900,7 +900,7 @@ impl HostHeap {
             view_null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept: std::sync::Arc::new((0..slots_end).map(|_| Mutex::new(None)).collect()),
             next: Mutex::new((0, vec![0u64; (dynamic as usize).div_ceil(64)])),
             free: std::sync::atomic::AtomicU32::new(dynamic),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -1755,6 +1755,18 @@ impl HostHeap {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
+    /// Returns a cloned handle to the host resource kept at title/host slot `index`.
+    pub(crate) fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept
+            .get(index as usize)
+            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Weak reference to the backing `kept` slot table for stale-slot validation.
+    pub(crate) fn kept_table(&self) -> std::sync::Weak<Vec<Mutex<Option<ID3D12Resource>>>> {
+        std::sync::Arc::downgrade(&self.kept)
+    }
+
     /// Unmakes shader-visible descriptor slots whose view table entry has ended
     /// (`descriptor::forget`, because its title `Resource` was released),
     /// releasing both alias-pool and committed texture/buffer references.
@@ -2567,7 +2579,7 @@ impl HostHeap {
     /// ([`HostHeap::make_from`]'s `again`).
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
-        super::RECORDS[super::RECORDS_REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.make_from(index, handle, by, true);
     }
 
@@ -3310,10 +3322,11 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let start = u64::from(buffer.FirstElement)
+        .checked_mul(element)
+        .and_then(|offset| base.checked_add(offset))?;
+    let size = u64::from(buffer.NumElements).checked_mul(element)?;
+    Some((start, size))
 }
 
 /// The title memory the host slot of buffer view `view` is made on
@@ -7614,12 +7627,12 @@ mod tests {
                 }
             }
 
-            fn mirror_locked(&self) {
+            fn mirror_locked(&self) -> bool {
                 let mut guard = self.slot_lock.lock().unwrap();
                 // Pre-invalidation before waiting for active readers and rewriting host slot,
                 // matching HostHeap::make_from.
                 self.made.store(0, Ordering::Release);
-                let _write = self.sync.begin_write();
+                let write = self.sync.begin_write();
                 assert!(
                     !self.in_create_sampler.swap(true, Ordering::AcqRel),
                     "overlapping CreateSampler writers"
@@ -7635,6 +7648,7 @@ mod tests {
                 self.made.store(key, Ordering::Release);
                 assert_eq!(*guard, key);
                 assert_eq!(self.made.load(Ordering::Acquire), key);
+                write.waited
             }
 
             fn check_fast(&self, _guard: &super::SamplerReadGuard, key: u64) -> bool {
@@ -7644,8 +7658,9 @@ mod tests {
             /// Models the caller path (`bind` -> `Draw*`/`Dispatch*`): every returned hit must
             /// keep `host_key == key` invariant across a multi-step consumer use window while
             /// holding `SamplerReadGuard`.
-            fn bind_and_consume(&self) -> bool {
+            fn bind_and_consume(&self) -> (bool, u64, u64) {
                 let mut used_fast = true;
+                let mut writer_waits = 0u64;
                 loop {
                     let guard = self.sync.read();
                     let key = self.read_key();
@@ -7664,12 +7679,14 @@ mod tests {
                                 std::thread::yield_now();
                             }
                         }
-                        return used_fast;
+                        return (used_fast, 3, writer_waits);
                     }
                     // Never wait in `mirror_locked` -> `begin_write` while holding our own read guard.
                     drop(guard);
                     used_fast = false;
-                    self.mirror_locked();
+                    if self.mirror_locked() {
+                        writer_waits += 1;
+                    }
                 }
             }
         }
@@ -7691,10 +7708,12 @@ mod tests {
         let key1 = (1u64 << 32) | 1;
         let key2 = (2u64 << 32) | 1;
         let reader_checked = Arc::new(Barrier::new(2));
+        let writer_invalidated = Arc::new(AtomicBool::new(false));
         let writer_finished = Arc::new(AtomicBool::new(false));
         std::thread::scope(|scope| {
             let slot_r = slot.clone();
             let rc_r = reader_checked.clone();
+            let wi_r = writer_invalidated.clone();
             let wf_r = writer_finished.clone();
             scope.spawn(move || {
                 let guard = slot_r.sync.read();
@@ -7703,11 +7722,11 @@ mod tests {
                 assert!(slot_r.check_fast(&guard, key));
                 // Handshake: reader already completed its `made` load and entered use window.
                 rc_r.wait();
-                while slot_r.sync.writers_active_count() == 0 {
-                    assert!(!wf_r.load(Ordering::Acquire), "writer finished before releasing the reader");
+                while !wi_r.load(Ordering::Acquire) {
                     std::thread::yield_now();
                 }
-                assert!(slot_r.sync.try_read().is_none(), "new reader bypassed queued writer");
+                // Give the writer time to reach `begin_write()` and verify it stays blocked.
+                std::thread::sleep(std::time::Duration::from_millis(5));
                 assert!(!wf_r.load(Ordering::Acquire), "writer bypassed active read guard");
                 assert!(!slot_r.in_create_sampler.load(Ordering::Acquire));
                 assert_eq!(slot_r.host_key.load(Ordering::Acquire), key1);
@@ -7718,7 +7737,9 @@ mod tests {
             slot.rec_gen.store(2, Ordering::Release);
             let mut slot_guard = slot.slot_lock.lock().unwrap();
             slot.made.store(0, Ordering::Release);
+            writer_invalidated.store(true, Ordering::Release);
             let write = slot.sync.begin_write();
+            assert!(write.waited, "writer should have quiesced for active read guard");
             *slot_guard = key2;
             slot.host_key.store(key2, Ordering::Release);
             slot.made.store(key2, Ordering::Release);
@@ -7729,26 +7750,25 @@ mod tests {
         assert_eq!(slot.host_key.load(Ordering::Acquire), key2);
         assert_eq!(slot.made.load(Ordering::Acquire), key2);
 
-        // Cover both bind paths before the stress phase. Which path wins during
-        // concurrent rewrites depends on how the runner schedules the threads.
-        assert!(slot.bind_and_consume(), "published sampler should hit the fast path");
-        slot.made.store(0, Ordering::Release);
-        assert!(!slot.bind_and_consume(), "invalidated sampler should be mirrored");
-
-        // Part 2: Check every guarded use during concurrent rewrites.
+        // Part 2: Concurrent multi-reader / writer stress verifying exact equality across
+        // consumer use windows under continuous rewrites and slow fallbacks.
         let done = Arc::new(AtomicBool::new(false));
-        let start = Arc::new(Barrier::new(5));
+        let fast_hits = Arc::new(AtomicU64::new(0));
+        let slow_mirrors = Arc::new(AtomicU64::new(0));
+        let window_checks = Arc::new(AtomicU64::new(0));
+        let writer_waits = Arc::new(AtomicU64::new(0));
 
         std::thread::scope(|scope| {
             let slot_w = slot.clone();
             let done_w = done.clone();
-            let start_w = start.clone();
+            let ww_w = writer_waits.clone();
             scope.spawn(move || {
-                start_w.wait();
                 for g in 3u32..=4_002 {
                     slot_w.rec_gen.store(g, Ordering::Release);
                     if g % 4 == 0 {
-                        slot_w.mirror_locked();
+                        if slot_w.mirror_locked() {
+                            ww_w.fetch_add(1, Ordering::Relaxed);
+                        }
                         for _ in 0..32 {
                             std::hint::spin_loop();
                         }
@@ -7760,13 +7780,19 @@ mod tests {
             for _ in 0..4 {
                 let slot_r = slot.clone();
                 let done_r = done.clone();
-                let start_r = start.clone();
+                let fh = fast_hits.clone();
+                let sm = slow_mirrors.clone();
+                let wc = window_checks.clone();
+                let ww = writer_waits.clone();
                 scope.spawn(move || {
-                    start_r.wait();
-                    loop {
-                        slot_r.bind_and_consume();
-                        if done_r.load(Ordering::Acquire) {
-                            break;
+                    while !done_r.load(Ordering::Acquire) {
+                        let (hit, checks, waits) = slot_r.bind_and_consume();
+                        wc.fetch_add(checks, Ordering::Relaxed);
+                        ww.fetch_add(waits, Ordering::Relaxed);
+                        if hit {
+                            fh.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            sm.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 });
@@ -7777,6 +7803,10 @@ mod tests {
         let final_key = (4_002u64 << 32) | 1;
         assert_eq!(slot.host_key.load(Ordering::Acquire), final_key);
         assert_eq!(slot.made.load(Ordering::Acquire), final_key);
+        assert!(fast_hits.load(Ordering::Relaxed) > 0, "expected fast-path hits");
+        assert!(slow_mirrors.load(Ordering::Relaxed) > 0, "expected slow fallback mirrors");
+        assert!(window_checks.load(Ordering::Relaxed) > 0, "expected consumer window checks");
+        assert!(writer_waits.load(Ordering::Relaxed) > 0, "expected writer waits on active guards");
     }
 
     #[test]

@@ -1315,6 +1315,8 @@ mod gpu {
 
         #[test]
         fn wave32_non_nvidia_keeps_host_float_disabled_while_nvidia_enables_it() {
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1111, false), 0);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1111, true), 0b1111);
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false), 0);
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, true), 0b111);
             assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
@@ -1323,17 +1325,70 @@ mod gpu {
             let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
             let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
             let non_nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, false),
+                crate::emit::lower::resolve_host_float_bits(0b1111, false),
                 || build_valu_cs(&max_body).dxil,
             );
             let nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, true),
+                crate::emit::lower::resolve_host_float_bits(0b1111, true),
                 || build_valu_cs(&max_body).dxil,
             );
             crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
 
             assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
             assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
+        }
+
+        #[test]
+        fn native_bit_ops_match_baseline_on_gpu() {
+            const fn vop3(op: u16, vdst: u8, s0: u16, s1: u16, s2: u16) -> [u32; 2] {
+                [
+                    0xD400_0000 | (op as u32) << 16 | vdst as u32,
+                    (s0 as u32) | (s1 as u32) << 9 | (s2 as u32) << 18,
+                ]
+            }
+            // Test v_bfe_u32 (vop3 0x148), v_bfe_i32 (vop3 0x149), v_min_i32 (vop2 0x11),
+            // v_max_u32 (vop2 0x14), v_med3_i32 (vop3 0x159) against fallback on live GPU.
+            let bfe_u = vop3(0x148, 2, vgpr(1), vgpr(2), 135);
+            let bfe_i = vop3(0x149, 2, vgpr(1), vgpr(2), 139);
+            let med3 = vop3(0x159, 0, vgpr(1), vgpr(2), 128);
+            let body = [
+                bfe_u[0],
+                bfe_u[1],
+                bfe_i[0],
+                bfe_i[1],
+                vop2(0x11, 2, 2, vgpr(1)),
+                vop2(0x14, 2, 2, vgpr(1)),
+                med3[0],
+                med3[1],
+            ];
+            let cases: &[[u32; 4]] = &[
+                [0x0000_0000, 0, 0, 0],
+                [0xFFFF_FFFF, 3, 0, 0],
+                [0x8000_0001, 5, 0, 0],
+                [0xDEAD_BEEF, 12, 0, 0],
+                [0x7FFF_FFFF, 20, 0, 0],
+                [0x1234_5678, 31, 0, 0],
+                [0x8765_4321, 0x1F, 0, 0],
+            ];
+
+            let prev = crate::emit::lower::bit_native::TEST_NATIVE_BIT_OPS.replace(Some(false));
+            let base_dxil = build_valu_cs(&body).dxil;
+            let base = eval_shader(0, &body, cases);
+            crate::emit::lower::bit_native::TEST_NATIVE_BIT_OPS.set(Some(true));
+            let native_dxil = build_valu_cs(&body).dxil;
+            let native = eval_shader(0, &body, cases);
+            crate::emit::lower::bit_native::TEST_NATIVE_BIT_OPS.set(prev);
+
+            assert_ne!(base_dxil, native_dxil, "LARP_NATIVE_BIT_OPS must emit native DXIL");
+
+            for ((_, b_res), (backend, n_res)) in base.iter().zip(native.iter()) {
+                for (&[a, b, ..], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(n_res.iter())) {
+                    assert_eq!(
+                        g1, g0,
+                        "{backend} native_bit_ops ({a:#010x}, {b:#010x}): native={g1:#010x}, base={g0:#010x}"
+                    );
+                }
+            }
         }
     }
 

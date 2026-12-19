@@ -256,9 +256,12 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// it, at least [`MARGIN_LEAST`], and at least [`margin_asked`] (1.3.29:
+    /// 1,536 MB on cards under 14 GB unless `LARP_VRAM_MARGIN_MB` says).
+    /// Every gate that goes by the target moves with it: growth, trims,
+    /// reclaims, the texture pressure's stages, the RT scratch reserve.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        self.budget.saturating_sub(margin_for(self.budget, margin_asked()))
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -323,6 +326,58 @@ const RESERVE_LEAST_SMALL: u64 = 128 << 20;
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
+
+/// The margin under the budget for a budget of `budget` with `asked` the
+/// least margin asked ([`margin_asked`]).
+fn margin_for(budget: u64, asked: u64) -> u64 {
+    (budget / 16).max(MARGIN_LEAST).max(asked).min(budget / 2)
+}
+
+/// 1.3.29: the least margin under the budget, read once: `LARP_VRAM_MARGIN_MB` (0 for the
+/// sixteenth alone, as before), else [`MARGIN_SMALL_CARD`] on a card of under 14 GB of its own
+/// memory, else 0. The 1.3.28 runs went over a budget of 10,549 to 10,579 MB in 10 of 294
+/// samples of a mission with a margin of 660 MB, and every 100 ms hitch over the budget came
+/// at those moments (the system's budget also dips by about 300 MB within a minute).
+pub(crate) fn margin_asked() -> u64 {
+    static ASKED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let physical = crate::host::host_cell().get().and_then(Option::as_ref).map_or(0, |h| h.adapter_memory());
+        let set = std::env::var("LARP_VRAM_MARGIN_MB").ok();
+        let margin = margin_default(set.as_deref(), physical);
+        tracing::info!(margin_mb = margin >> 20, physical_mb = physical >> 20, asked = ?set, "card memory: the least margin under the budget (LARP_VRAM_MARGIN_MB)");
+        margin
+    })
+}
+
+/// [`margin_asked`] from the variable's value and the card's own memory.
+fn margin_default(set: Option<&str>, physical: u64) -> u64 {
+    match set.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(mb) => mb.min(8192) << 20,
+        None if physical > 0 && physical < (14 << 30) => MARGIN_SMALL_CARD,
+        None => 0,
+    }
+}
+
+/// [`margin_asked`]'s default on cards under 14 GB.
+const MARGIN_SMALL_CARD: u64 = 1536 << 20;
+
+#[test]
+fn the_margin_is_at_least_what_is_asked_and_never_half_the_budget() {
+    let mb = |n: u64| n << 20;
+    // This RTX 5070: 12,227 MB of its own, budget 10,579 MB.
+    assert_eq!(margin_default(None, mb(12227)), mb(1536));
+    assert_eq!(margin_for(mb(10579), mb(1536)), mb(1536));
+    // Unasked on a larger card: the sixteenth, as before.
+    assert_eq!(margin_default(None, mb(16376)), 0);
+    assert_eq!(margin_for(mb(15000), 0), mb(15000) / 16);
+    // Asked: what is asked (0: the sixteenth); junk is unasked.
+    assert_eq!(margin_default(Some("0"), mb(12227)), 0);
+    assert_eq!(margin_default(Some(" 2048 "), mb(12227)), mb(2048));
+    assert_eq!(margin_default(Some("junk"), mb(12227)), mb(1536));
+    // Never past half the budget; never under the old floor.
+    assert_eq!(margin_for(mb(4000), mb(8192)), mb(2000));
+    assert_eq!(margin_for(mb(2000), 0), MARGIN_LEAST);
+}
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -1173,40 +1228,107 @@ pub(crate) fn reserve_rt_scratch(bytes: u64) -> Reserve {
     reserve_under(bytes, |f| f.target())
 }
 
-/// The alias-only policy must not change the buffer and window limits that
-/// use share_pool(). LARP_ALIAS_SHARE remains the explicit override for both.
+/// Whether the host copies of the title's alias pool share memory
+/// (`crate::poolheap`), as far as is known now: by the card ([`share_pool`])
+/// or from the first placement of the pool whose members need it
+/// ([`share_pool_of`]). The buffer and window limits keep going by
+/// [`share_pool`] alone. `LARP_ALIAS_SHARE` overrides both.
 pub(crate) fn share_pool_backing() -> bool {
-    static EXPAND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*EXPAND.get_or_init(|| {
-        std::env::var_os("LARP_ALIAS_SHARE").is_none()
-            && recovery_switch("LARP_ALIAS_SHARE_12GB")
-    }) {
-        return share_pool();
-    }
-    static SHARING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let Some(f) = figures().filter(|f| f.budget > 0) else { return share_pool() };
-    *SHARING.get_or_init(|| {
-        let physical = crate::host::host_cell().get().and_then(Option::as_ref)
-            .filter(|host| host.is_discrete_nvidia() && !crate::host::on_wine())
-            .map_or(0, |host| host.adapter_memory());
-        let enabled = alias_backing_policy(f.budget, physical);
-        tracing::info!(enabled, budget_mib = f.budget >> 20, "alias pool: 12 GB backing policy");
-        enabled
-    })
+    share_pool() || BY_NEED.get().is_some()
 }
 
-fn alias_backing_policy(budget: u64, native_nvidia_bytes: u64) -> bool {
-    budget < SHARE_UNDER
-        || ((11 << 30)..(13 << 30)).contains(&native_nvidia_bytes) && budget < (12 << 30)
+/// Whether [`share_pool_backing`] may still become true by what a placement
+/// of the pool needs ([`share_pool_of`]): a discrete NVIDIA card on Windows'
+/// own driver (LarpCity #6272: no other was measured sharing above 10 GB),
+/// with no `LARP_ALIAS_SHARE`, and `LARP_ALIAS_SHARE_BY_NEED` not `0` (on by
+/// default since 1.3.29; 1.3.25 to 1.3.28 shared on any 12 GB NVIDIA card
+/// under `LARP_ALIAS_SHARE_12GB`, which `0` still turns off). Not before
+/// there are figures to go by.
+pub(crate) fn may_share_by_need() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_ALIAS_SHARE").is_none()
+            && std::env::var_os("LARP_ALIAS_SHARE_BY_NEED").is_none_or(|_| larp_core::switch::on("LARP_ALIAS_SHARE_BY_NEED"))
+            && std::env::var_os("LARP_ALIAS_SHARE_12GB").is_none_or(|_| larp_core::switch::on("LARP_ALIAS_SHARE_12GB"))
+    }) && figures().is_some()
+        && !crate::host::on_wine()
+        && crate::host::host_cell().get().and_then(Option::as_ref).is_some_and(|h| h.is_discrete_nvidia())
+}
+
+/// Check eligibility before the layout is built. The pool measures the
+/// savings before allocating and calls `shared_pool_by_need` on success.
+pub(crate) fn share_pool_of(own: u64, figures: Option<Figures>) -> Option<AliasSharing> {
+    if share_pool() {
+        return Some(AliasSharing::ByCard);
+    }
+    let figures = figures?;
+    if BY_NEED.get().is_some() || shares_by_need(may_share_by_need(), figures.budget, figures.target(), own) {
+        return Some(AliasSharing::ByNeed);
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AliasSharing {
+    ByCard,
+    ByNeed,
+}
+
+impl AliasSharing {
+    /// Explicit overrides and the legacy small-card path keep their
+    /// behavior. For automatic sharing, require meaningful savings over
+    /// the independent allocations after heap alignment and placed members.
+    pub(crate) fn accepts(self, own: u64, planned: u64) -> bool {
+        match self {
+            Self::ByCard => true,
+            Self::ByNeed => own.saturating_sub(planned) >= (own / 16).max(64 << 20),
+        }
+    }
+
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::ByCard => "by the card (budget under 10 GB, or LARP_ALIAS_SHARE=1)",
+            Self::ByNeed => "by need (working target and layout savings)",
+        }
+    }
+}
+
+/// Keep considering subsequent generations once shared backing has been
+/// created. A failed or declined layout does not latch this decision.
+static BY_NEED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+pub(crate) fn shared_pool_by_need(sharing: AliasSharing) {
+    if matches!(sharing, AliasSharing::ByNeed) {
+        BY_NEED.get_or_init(|| ());
+    }
+}
+
+/// LarpCity #6272 used a quarter of the budget. Use the existing working
+/// target so the headroom reserved for streaming is excluded from this
+/// decision. Retain the native NVIDIA gate and the 16 GiB budget boundary.
+fn shares_by_need(by_need: bool, budget: u64, target: u64, own: u64) -> bool {
+    by_need && budget < 16 << 30 && target > 0 && own > target / 4
 }
 
 #[test]
-fn alias_expansion_is_limited_to_twelve_gib_native_nvidia_adapters() {
-    let budget = 10_579 << 20;
-    assert!(alias_backing_policy(budget, 12 << 30));
-    assert!(!alias_backing_policy(budget, 16 << 30));
-    assert!(!alias_backing_policy(budget, 0));
-    assert!(alias_backing_policy(7 << 30, 8 << 30));
+fn alias_sharing_admits_the_observed_ultrawide_pool_with_headroom() {
+    let mib = |n: u64| n << 20;
+    assert!(!shares_by_need(true, mib(10579), mib(10579), mib(2366)));
+    assert!(shares_by_need(true, mib(10579), mib(9043), mib(2366)));
+    assert!(shares_by_need(true, mib(11323), mib(9787), mib(3400)));
+    assert!(!shares_by_need(true, mib(10579), mib(9043), mib(1800)));
+    assert!(!shares_by_need(true, mib(16384), mib(14848), mib(5855)));
+    assert!(!shares_by_need(false, mib(10579), mib(9043), mib(2366)));
+    assert!(!shares_by_need(true, mib(10579), 0, mib(2366)));
+}
+
+#[test]
+fn automatic_alias_sharing_requires_savings_after_all_heap_costs() {
+    let mib = |n: u64| n << 20;
+    assert!(AliasSharing::ByNeed.accepts(mib(2366), mib(1534)));
+    assert!(!AliasSharing::ByNeed.accepts(mib(2366), mib(2300)));
+    assert!(!AliasSharing::ByNeed.accepts(mib(2366), mib(2400)));
+    assert!(AliasSharing::ByCard.accepts(mib(2366), mib(2400)));
 }
 
 /// The bytes [`may_place`] allowed, and reservations committed, since the

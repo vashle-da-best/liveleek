@@ -754,7 +754,10 @@ impl PlacedFootprint {
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        Some((
+            host,
+            [pitch.checked_mul(lines)?, row, lines, u64::from(self.row_pitch)],
+        ))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -3055,6 +3058,14 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
         && hosted(resource, true).is_some()
 }
 
+/// The host copy of title texture `this` if it is made, without making it.
+pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, false).map(|(host, _)| host)
+}
+
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
 #[cfg(feature = "diagnostics")]
@@ -3329,6 +3340,11 @@ impl HostTexture {
         own
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
+        Self::own(texture, 0)
+    }
+
     /// The host copy of a resource object at a loaded handle
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
@@ -3358,6 +3374,24 @@ impl HostTexture {
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
+    }
+
+    /// The layout of subresource `index` after the lists submitted so far,
+    /// or `None` if `index` is out of bounds for this texture's shape.
+    pub(crate) fn layout_of(&self, index: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = (mips as usize)
+            .checked_mul(slices as usize)?
+            .checked_mul(planes as usize)?;
+        if (index as usize) >= total {
+            return None;
+        }
+        let guard = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.each.is_empty() {
+            Some(guard.all)
+        } else {
+            guard.each.get(index as usize).copied()
+        }
     }
 
     /// A barrier of the title's in a list now submitted leaves the
@@ -4618,7 +4652,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
 /// none): a staged view of a placed texture there
 /// (`crate::descriptor::stage`) is made again at its next use.
 fn object_changed(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::texture_changed(address, address + 1);
 }
 
 /// The kind of texture object [`object_at`] found.

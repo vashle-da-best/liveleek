@@ -132,6 +132,29 @@ pub(crate) fn hand_out<T>(
     answer(kind, iid, Some(Box::into_raw(object).cast()), out)
 }
 
+/// Decrements the reference count of a boxed COM object and, when the last
+/// reference drops (`1 -> 0`), cleans up its private data / title name and
+/// returns the owned `Box<T>` so the caller can defer dropping it safely.
+pub(crate) fn take_boxed_on_release<T>(this: This) -> (u32, Option<Box<T>>) {
+    // SAFETY: `this` is the header of a boxed `T`.
+    let refs = &unsafe { &*this }.refs;
+    match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
+        Ok(1) => {
+            let addr = this as usize;
+            if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
+                remove_private_data(addr);
+            }
+            if NAMED_LEN.load(Ordering::Acquire) != 0 {
+                remove_title_name(addr);
+            }
+            // SAFETY: that was the last reference to a `Box<T>`.
+            (0, Some(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) }))
+        }
+        Ok(n) => (n - 1, None),
+        Err(_) => (0, None),
+    }
+}
+
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
     release_boxed_held::<T, ()>(this, || ())

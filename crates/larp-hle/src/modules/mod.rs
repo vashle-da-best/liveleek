@@ -42,7 +42,7 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
-    all_with(xmem::report_title_memory())
+    all_with(xmem::report_title_memory() || xmem::small_arena_enabled())
 }
 
 /// The modules; the title's `VirtualFree` is hooked only when it is told its

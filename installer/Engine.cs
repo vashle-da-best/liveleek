@@ -12,6 +12,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
+using LiveleekHardware;
 
 namespace LiveleekSetup {
     /// One thing the installer can fetch for Liveleek. Every download is checked before it is
@@ -42,6 +43,9 @@ namespace LiveleekSetup {
     internal sealed class InstallPlan {
         public string Game, Target;
         public bool Desktop, StartMenu;
+        public bool ApplyWizardSettings;
+        public HardwareSnapshot Hardware;
+        public WizardSelection Wizard;
         public List<Component> Downloads = new List<Component>();
     }
 
@@ -198,10 +202,13 @@ namespace LiveleekSetup {
 
         // ---------------------------------------------------------------- components
 
-        internal static List<Component> Catalog(Payload payload, string target) {
+        internal static List<Component> Catalog(Payload payload, string target, WizardSelection wizard = null) {
             var gpus = Gpus();
             bool rtx = gpus.Any(g => g.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 && g.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0);
             bool rtx4050 = gpus.Any(g => Regex.IsMatch(g, @"RTX\s*(PRO\s*)?[45]0\d\d", RegexOptions.IgnoreCase));
+            bool wantDlss = wizard?.Preset != null ? string.Equals(wizard.Preset.Upscaler, "dlss", StringComparison.OrdinalIgnoreCase) : rtx;
+            bool wantDlssG = wizard?.FrameGen != null ? wizard.FrameGen.NeedsDlssG : rtx4050;
+            bool wantDlssD = wizard != null && wizard.EnableRayReconstruction && (wizard.Preset?.RayTracing ?? false);
             string dlss = IsInstall(target) ? DlssFolder(target) : Path.Combine(target ?? "", "bin", "dlss");
             var list = new List<Component> {
                 new Component {
@@ -214,21 +221,21 @@ namespace LiveleekSetup {
                 new Component {
                     Id = "dlss", Title = "NVIDIA DLSS Super Resolution",
                     Detail = "nvngx_dlss.dll 310.9.16 · AI upscaling on GeForce RTX cards.",
-                    Source = "NVIDIA DLSS SDK (GitHub)", Size = 58956912, Default = rtx,
+                    Source = "NVIDIA DLSS SDK (GitHub)", Size = 58956912, Default = wantDlss,
                     Url = DlssRaw + "lib/Windows_x86_64/rel/nvngx_dlss.dll", BlobSha1 = "23c4672e4a31ef303e8f98ff4f0d146bd1718ccf",
                     Destination = Path.Combine(dlss, "nvngx_dlss.dll"),
                 },
                 new Component {
                     Id = "dlssg", Title = "NVIDIA DLSS Frame Generation",
                     Detail = "nvngx_dlssg.dll 310.9.16 · generated frames on RTX 40 and 50 series.",
-                    Source = "NVIDIA DLSS SDK (GitHub)", Size = 7506544, Default = rtx4050,
+                    Source = "NVIDIA DLSS SDK (GitHub)", Size = 7506544, Default = wantDlssG,
                     Url = DlssRaw + "lib/Windows_x86_64/rel/nvngx_dlssg.dll", BlobSha1 = "71b8070cdced79e8df3414060337c84d91e38422",
                     Destination = Path.Combine(dlss, "nvngx_dlssg.dll"),
                 },
                 new Component {
                     Id = "dlssd", Title = "NVIDIA DLSS Ray Reconstruction",
                     Detail = "nvngx_dlssd.dll 310.9.16 · experimental; needs ray tracing and DLSS on.",
-                    Source = "NVIDIA DLSS SDK (GitHub)", Size = 48343664, Default = false,
+                    Source = "NVIDIA DLSS SDK (GitHub)", Size = 48343664, Default = wantDlssD,
                     Url = DlssRaw + "lib/Windows_x86_64/rel/nvngx_dlssd.dll", BlobSha1 = "36efb7890a7f5754935647c6b3510e21a096512f",
                     Destination = Path.Combine(dlss, "nvngx_dlssd.dll"),
                 },
@@ -373,6 +380,11 @@ namespace LiveleekSetup {
                 }
             } finally { try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch (Exception) { } }
 
+            if (plan.ApplyWizardSettings && plan.Wizard?.Preset != null && plan.Hardware != null) {
+                progress(0.975, "Saving hardware-optimized profile…");
+                WriteWizardProfile(target, plan.Game, plan.Wizard, plan.Hardware);
+            }
+
             progress(0.98, "Adding shortcuts…");
             string exe = Path.Combine(target, "Liveleek.exe");
             try {
@@ -388,6 +400,108 @@ namespace LiveleekSetup {
             } catch (Exception) { }
             progress(1, report.Updated ? "Liveleek is updated." : "Liveleek is installed.");
             return report;
+        }
+
+        internal static HardwareSnapshot DetectHardware(Payload payload) {
+            string runtime = payload != null && !string.IsNullOrEmpty(payload.Folder)
+                ? Path.Combine(payload.Folder, "bin", "larp.exe") : null;
+            if (!string.IsNullOrEmpty(runtime) && File.Exists(runtime)) {
+                try {
+                    var psi = new ProcessStartInfo(runtime, "gpu-caps") {
+                        UseShellExecute = false, CreateNoWindow = true,
+                        RedirectStandardOutput = true, RedirectStandardError = true,
+                        WorkingDirectory = Path.GetDirectoryName(runtime)
+                    };
+                    psi.EnvironmentVariables["LARP_LOG"] = "warn";
+                    using (var p = Process.Start(psi)) {
+                        if (p != null) {
+                            var outTask = p.StandardOutput.ReadToEndAsync();
+                            var errTask = p.StandardError.ReadToEndAsync();
+                            if (p.WaitForExit(15000)) {
+                                string text = outTask.Result ?? "";
+                                string line = text.Split('\n').Select(l => l.Trim())
+                                    .LastOrDefault(l => l.StartsWith("{") && l.EndsWith("}"));
+                                if (!string.IsNullOrEmpty(line)) {
+                                    string adapter = JsonString(line, "adapter");
+                                    int vram = JsonInt(line, "vram_mb");
+                                    int bar1 = JsonInt(line, "bar1_mb");
+                                    bool gpuUpload = Regex.IsMatch(line, "\"gpu_upload\"\\s*:\\s*true", RegexOptions.IgnoreCase);
+                                    if (!string.IsNullOrWhiteSpace(adapter))
+                                        return HardwareAdvisor.DetectLocal(adapter, vram, gpuUpload, bar1);
+                                }
+                            } else { try { p.Kill(); } catch { } }
+                        }
+                    }
+                } catch { }
+            }
+            return HardwareAdvisor.DetectLocal();
+        }
+
+        static int JsonInt(string json, string name) {
+            var m = Regex.Match(json ?? "", "\"" + Regex.Escape(name) + "\"\\s*:\\s*(-?\\d+)", RegexOptions.IgnoreCase);
+            return m.Success && int.TryParse(m.Groups[1].Value, out int v) ? v : 0;
+        }
+
+        internal static void WriteWizardProfile(string target, string gameDir, WizardSelection sel, HardwareSnapshot hw) {
+            string path = Path.Combine(target, "liveleek.json");
+            string existing = File.Exists(path) ? File.ReadAllText(path) : null;
+            string ReadOr(string key, string fallback) {
+                string v = existing != null ? JsonString(existing, key) : null;
+                return !string.IsNullOrWhiteSpace(v) ? v : fallback;
+            }
+            string game = !string.IsNullOrWhiteSpace(gameDir) ? Path.GetFullPath(gameDir) : ReadOr("Game", "");
+            string cache = ReadOr("Cache", "cache");
+            string pipelines = existing != null ? (JsonString(existing, "Pipelines") ?? "") : "";
+            string data = ReadOr("Data", "data");
+            string logs = ReadOr("Logs", "logs");
+            string temp = ReadOr("Temp", "temp");
+            string dlssRel = ReadOr("Dlss", "bin/dlss");
+            string fsrRel = ReadOr("Fsr", "bin/fsr");
+            string controls = ReadOr("Controls", "controls.ini");
+
+            string dlssFull = Path.GetFullPath(Path.IsPathRooted(dlssRel) ? dlssRel : Path.Combine(target, dlssRel));
+            string fsrFull = Path.GetFullPath(Path.IsPathRooted(fsrRel) ? fsrRel : Path.Combine(target, fsrRel));
+            bool hasDlss = File.Exists(Path.Combine(dlssFull, "nvngx_dlss.dll"));
+            bool hasDlssG = File.Exists(Path.Combine(dlssFull, "nvngx_dlssg.dll"));
+            bool hasDlssD = File.Exists(Path.Combine(dlssFull, "nvngx_dlssd.dll"));
+            bool hasFsr = File.Exists(Path.Combine(fsrFull, "amd_fidelityfx_loader_dx12.dll"));
+
+            var presetCopy = new TargetPreset {
+                Id = sel.Preset.Id, Title = sel.Preset.Title, Badge = sel.Preset.Badge, Description = sel.Preset.Description,
+                EstMinFps = sel.Preset.EstMinFps, EstMaxFps = sel.Preset.EstMaxFps, TargetBaseFps = sel.Preset.TargetBaseFps,
+                Console = sel.Preset.Console, RayTracing = sel.Preset.RayTracing, Resolution = sel.Preset.Resolution,
+                TitleCap = sel.Preset.TitleCap,
+                Upscaler = sel.Preset.Upscaler == "dlss" && !hasDlss ? (hasFsr ? "fsr" : "off") : sel.Preset.Upscaler,
+                Quality = sel.Preset.Quality, DlssPreset = sel.Preset.DlssPreset,
+                TexturePressure = sel.Preset.TexturePressure, MipEviction = sel.Preset.MipEviction, Warmup = sel.Preset.Warmup,
+                StreamBudget = sel.Preset.StreamBudget, CardBudget = sel.Preset.CardBudget,
+                Advanced = new Dictionary<string, string>(sel.Preset.Advanced, StringComparer.OrdinalIgnoreCase)
+            };
+            var fgCopy = new FrameGenChoice {
+                Id = sel.FrameGen.Id, Label = sel.FrameGen.Label,
+                FrameGen = sel.FrameGen.Multiplier > 1 && sel.FrameGen.Generator == "dlss" && !hasDlssG ? "off" : sel.FrameGen.FrameGen,
+                Generator = sel.FrameGen.Generator,
+                Multiplier = sel.FrameGen.Multiplier > 1 && sel.FrameGen.Generator == "dlss" && !hasDlssG ? 1 : sel.FrameGen.Multiplier,
+                NeedsDlssG = sel.FrameGen.NeedsDlssG, Note = sel.FrameGen.Note
+            };
+            var effective = new WizardSelection {
+                Preset = presetCopy,
+                FrameGen = fgCopy,
+                EnableRayReconstruction = sel.EnableRayReconstruction && hasDlssD,
+                EnableDeveloperMode = sel.EnableDeveloperMode,
+                RefreshHz = sel.RefreshHz,
+                MaxFpsLimit = sel.MaxFpsLimit
+            };
+
+            string json = HardwareAdvisor.SerializeProfileJson(
+                effective, hw, game, cache, pipelines, data, logs, temp, dlssRel, fsrRel, controls);
+            if (File.Exists(path)) {
+                try { File.Copy(path, path + ".bak", true); } catch { }
+            }
+            string part = path + ".liveleek-part";
+            File.WriteAllText(part, json, new UTF8Encoding(false));
+            if (File.Exists(path)) File.Delete(path);
+            File.Move(part, path);
         }
 
         static void CloseCheck(string target) {

@@ -365,7 +365,7 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 pub(crate) struct State {
     hud_radar_group: u8,
     pipeline: usize,
-    cached_pipeline: Option<(usize, &'static crate::pipeline::host::HostPipeline)>,
+    cached_pipeline: Option<(usize, std::sync::Arc<crate::pipeline::host::HostPipeline>)>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -421,6 +421,11 @@ pub(crate) struct State {
     /// The pixels of the quad the draw being bound enables, for its pixel
     /// stage's dword (`larp_shader::emit::USER_QUAD_MASK`).
     quad_bits: u32,
+    /// The host list's scissors are temporarily empty for the current draw: its
+    /// quad mask enables at most one pixel and its mask variant is still being
+    /// compiled (`State::quad_pipeline_hiding`). Restored on the next draw,
+    /// scissor change, or state replay so fading NPCs never flash opaque into DLSS FG.
+    quad_hidden: bool,
     /// Diagnostics: a quad sample mask not all enabled was set and no draw has
     /// used it yet.
     #[cfg(feature = "diagnostics")]
@@ -446,8 +451,8 @@ pub(crate) struct State {
     dynamic: Vec<(usize, u32, u32)>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
-    /// held until the list has run.
-    held: Vec<HeldResource>,
+    /// deduplicated by COM pointer and held until the list has run.
+    held: HeldResources,
     /// The state's place in the order of lists
     /// (`crate::descriptor::stage::Live`): live from its first bind of
     /// tables through lists until the list has run or is reset, so the
@@ -609,6 +614,87 @@ struct HeldResource(#[allow(dead_code)] ID3D12Resource);
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HeldResource {}
 
+/// Deduplicates `ID3D12Resource` retentions per open command list using an
+/// inline 16-slot open-addressed pointer table (overflowing to `FastSet`),
+/// avoiding redundant COM `AddRef`/`Release` retention and `Vec` growth when
+/// multiple dynamic view slices reference the same backing buffer.
+#[derive(Default)]
+struct HeldResources {
+    items: Vec<HeldResource>,
+    seen: [usize; 16],
+    overflow: Option<crate::host::FastSet<usize>>,
+    overflow_active: bool,
+}
+
+impl HeldResources {
+    #[inline]
+    fn push(&mut self, resource: ID3D12Resource) {
+        let addr = resource.as_raw() as usize;
+        if addr == 0 {
+            return;
+        }
+        if self.insert_addr(addr) {
+            self.items.push(HeldResource(resource));
+        }
+    }
+
+    #[inline]
+    fn insert_addr(&mut self, addr: usize) -> bool {
+        if self.overflow_active {
+            return self.overflow.as_mut().expect("active overflow set").insert(addr);
+        }
+        let start = addr >> 5;
+        for i in 0..16 {
+            let slot = &mut self.seen[(start + i) & 15];
+            if *slot == addr {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = addr;
+                return true;
+            }
+        }
+        let set = self.overflow.get_or_insert_with(|| {
+            let mut s = crate::host::FastSet::default();
+            s.reserve(32);
+            s
+        });
+        set.clear();
+        for s in self.seen {
+            if s != 0 {
+                set.insert(s);
+            }
+        }
+        set.insert(addr);
+        self.overflow_active = true;
+        true
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.items.clear();
+        self.seen = [0; 16];
+        self.overflow_active = false;
+        if let Some(set) = self.overflow.as_mut() {
+            set.clear();
+            if set.capacity() > 512 {
+                self.overflow = None;
+            }
+        }
+    }
+
+    fn reuse(&mut self) {
+        crate::host::Reuse::reuse(&mut self.items);
+        self.seen = [0; 16];
+        self.overflow_active = false;
+        self.overflow = None;
+    }
+
+    fn payload_bytes(&self) -> usize {
+        retained_vec_payload_bytes(&self.items)
+    }
+}
+
 /// The repeat check found a skipped push of `what` (at `at`, under the
 /// note `note`) missing: counted, the first 16 said.
 #[cfg(feature = "diagnostics")]
@@ -706,7 +792,7 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
+                let stamp = crate::descriptor::stage::buffer_seq();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
@@ -722,7 +808,7 @@ impl Memo {
             return Some(fed);
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -733,11 +819,21 @@ impl Memo {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 56) as usize & (MEMO_SLOTS - 1);
-        if let Some((a, l, shadow)) = &self.slots[i]
-            && *a == address
-            && *l == len
-        {
+        // 2-way set-associative lookup across paired slots `(way0, way1)`:
+        // eliminates ping-pong conflict misses between hot VB/IB/CBV pairs
+        // without increasing the 256-slot L1 footprint.
+        let way0 = ((h >> 56) as usize & (MEMO_SLOTS - 1)) & !1;
+        let way1 = way0 | 1;
+        let hit_slot = if matches!(&self.slots[way0], Some((a, l, _)) if *a == address && *l == len) {
+            Some(way0)
+        } else if matches!(&self.slots[way1], Some((a, l, _)) if *a == address && *l == len) {
+            self.slots.swap(way0, way1);
+            Some(way0)
+        } else {
+            None
+        };
+        if let Some(i) = hit_slot {
+            let Some((_, _, shadow)) = &self.slots[i] else { unreachable!() };
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
@@ -765,11 +861,18 @@ impl Memo {
             1,
         );
         let found = crate::shadow::find(address, len)?;
-        if self.slots[i].is_none() {
+        if self.slots[way0].is_none() {
             self.filled += 1;
+            self.slots[way0] = Some((address, len, found));
+        } else {
+            if self.slots[way1].is_none() {
+                self.filled += 1;
+            }
+            // Demote previous MRU to way1 and place new entry at MRU way0.
+            let prev = self.slots[way0].replace((address, len, found));
+            self.slots[way1] = prev;
         }
-        self.slots[i] = Some((address, len, found));
-        self.slots[i].as_ref().map(|(_, _, s)| s)
+        self.slots[way0].as_ref().map(|(_, _, s)| s)
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
@@ -820,10 +923,9 @@ mod resolved_check {
         // kept answer may be one a change on another thread replaced
         // meanwhile. None: a change of the answer was not told (the
         // premise of the kept answers).
-        let now = crate::descriptor::stage::seq();
         let told = match range {
             Some(range) => crate::descriptor::stage::met_since(stamp, range),
-            None => now != stamp,
+            None => crate::descriptor::stage::buffer_seq() != stamp,
         };
         drawstat::add(if told { drawstat::CHECK_DIFFERENT_TOLD } else { drawstat::CHECK_DIFFERENT }, 1);
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -2728,17 +2830,41 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
-    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+/// Validates a root read GPU address (`Arg::Srv` or `Arg::Cbv`), falling back
+/// to the process-lifetime zero buffer when unset (`None`). Rejects null
+/// addresses and misaligned CBVs (D3D12 requires 256-byte CBV alignment) so a
+/// draw/dispatch never inherits a stale root argument from an earlier command.
+#[inline]
+fn read_address(kind: Arg, gpu: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    let gpu = gpu.or_else(zeros)?;
+    (gpu != 0 && (kind == Arg::Srv || (kind == Arg::Cbv && gpu % 256 == 0))).then_some(gpu)
+}
+
+/// Binds host address `gpu` as the root SRV or CBV at `param`, or with `None`
+/// the buffer of zeros (`crate::shadow::zeros`). Returns `false` if no valid
+/// address can be bound.
+fn root_read_at(
+    sent: &mut Sent,
+    list: &HostList,
+    kind: Arg,
+    gpu: Option<u64>,
+    param: u32,
+    compute: bool,
+) -> bool {
+    let Some(gpu) = read_address(kind, gpu, crate::shadow::zeros) else {
         return false;
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
+}
+
+/// Binds host address `gpu` as the root SRV at `param`, or with none the
+/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
+/// if there is nothing to bind.
+fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+    root_read_at(sent, list, Arg::Srv, gpu, param, compute)
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -2752,15 +2878,68 @@ enum Arg {
     Constants,
 }
 
+const HAD_INLINE_WORDS: usize = 32;
+
 /// One root parameter's argument as the host list has it.
-#[derive(Default)]
 struct Had {
     /// 0 while not known, else the [`Arg`].
     kind: u8,
+    /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
+    inline_len: u8,
     /// A view's address or a table's handle.
     value: u64,
-    /// A block of constants.
-    words: Vec<u32>,
+    /// Inline storage for blocks up to [`HAD_INLINE_WORDS`] dwords (zero heap traffic).
+    inline: [u32; HAD_INLINE_WORDS],
+    /// Fallback storage for larger constant blocks.
+    overflow: Vec<u32>,
+}
+
+impl Default for Had {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            inline_len: 0,
+            value: 0,
+            inline: [0; HAD_INLINE_WORDS],
+            overflow: Vec::new(),
+        }
+    }
+}
+
+impl Had {
+    #[inline]
+    fn words(&self) -> &[u32] {
+        if self.inline_len == u8::MAX {
+            self.overflow.as_slice()
+        } else {
+            &self.inline[..self.inline_len as usize]
+        }
+    }
+
+    #[inline]
+    fn set_words(&mut self, values: &[u32]) {
+        if values.len() <= HAD_INLINE_WORDS {
+            self.inline[..values.len()].copy_from_slice(values);
+            self.inline_len = values.len() as u8;
+            self.overflow.clear();
+        } else {
+            self.inline_len = u8::MAX;
+            self.overflow.clear();
+            self.overflow.extend_from_slice(values);
+        }
+    }
+
+    #[inline]
+    fn write_range(&mut self, range: std::ops::Range<usize>, values: &[u32]) {
+        let changed = &values[range.clone()];
+        if self.inline_len != u8::MAX && self.inline_len as usize == values.len() {
+            self.inline[range].copy_from_slice(changed);
+        } else if self.inline_len == u8::MAX && self.overflow.len() == values.len() {
+            self.overflow[range].copy_from_slice(changed);
+        } else {
+            self.set_words(values);
+        }
+    }
 }
 
 const USER_DATA_STACK_DWORDS: usize = 64;
@@ -2827,19 +3006,78 @@ impl UserDataValues {
 /// ([`Sent::forget`]).
 #[derive(Default)]
 struct Sent {
+    /// Bit `param` set when `had[bind][param]` holds a valid argument for the
+    /// current root signature (`param < 64`). Clearing on root-signature switch
+    /// (`begin`) is O(1) instead of touching every `Had` cache line.
+    valid: [u64; 2],
+    /// Bit `param` set when `had[bind][param]` is a root CBV or SRV (`param < 64`).
+    /// Cleared out of `valid` whenever `list.barrier_epoch()` advances so root
+    /// descriptors marked `DATA_STATIC_WHILE_SET_AT_EXECUTE` are re-set after a
+    /// GPU write + barrier to the same GPU VA (D3D12 Root Signature 1.1 spec).
+    read_views: [u64; 2],
+    /// Last `HostList::barrier_epoch()` observed by `set`.
+    barrier_epoch: u64,
     had: [Vec<Had>; 2],
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
+    #[inline]
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        let idx = usize::from(compute);
+        self.valid[idx] = 0;
+        self.read_views[idx] = 0;
+        let had = &mut self.had[idx];
+        if had.len() > 64 {
+            had[64..].iter_mut().for_each(|h| h.kind = 0);
+        }
     }
 
+    #[inline]
+    fn sync_barrier(&mut self, epoch: u64) {
+        if self.barrier_epoch != epoch {
+            self.barrier_epoch = epoch;
+            self.valid[0] &= !self.read_views[0];
+            self.valid[1] &= !self.read_views[1];
+            self.read_views = [0, 0];
+            for had in &mut self.had {
+                if had.len() > 64 {
+                    for h in &mut had[64..] {
+                        if h.kind == Arg::Cbv as u8 || h.kind == Arg::Srv as u8 {
+                            h.kind = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn forget(&mut self, compute: bool, param: u32) {
-        if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
+        let idx = usize::from(compute);
+        if param < 64 {
+            self.valid[idx] &= !(1u64 << param);
+            self.read_views[idx] &= !(1u64 << param);
+        } else if let Some(h) = self.had[idx].get_mut(param as usize) {
             h.kind = 0;
+        }
+    }
+
+    #[inline]
+    fn is_valid(&self, compute: bool, param: u32) -> bool {
+        let idx = usize::from(compute);
+        if param < 64 {
+            (self.valid[idx] & (1u64 << param)) != 0
+        } else {
+            self.had[idx].get(param as usize).is_some_and(|h| h.kind != 0)
+        }
+    }
+
+    #[inline]
+    fn mark_valid(&mut self, compute: bool, param: u32) {
+        if param < 64 {
+            self.valid[usize::from(compute)] |= 1u64 << param;
         }
     }
 
@@ -2862,13 +3100,25 @@ impl Sent {
     #[inline]
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
+        self.sync_barrier(list.barrier_epoch());
         let table = kind == Arg::Table;
+        let valid = self.is_valid(compute, param);
         let had = self.at(compute, param);
-        if (had.kind, had.value) == (kind as u8, value) {
+        if valid && (had.kind, had.value) == (kind as u8, value) {
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
         (had.kind, had.value) = (kind as u8, value);
+        self.mark_valid(compute, param);
+        if param < 64 {
+            let idx = usize::from(compute);
+            let bit = 1u64 << param;
+            if matches!(kind, Arg::Cbv | Arg::Srv) {
+                self.read_views[idx] |= bit;
+            } else {
+                self.read_views[idx] &= !bit;
+            }
+        }
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
@@ -2891,20 +3141,16 @@ impl Sent {
     /// the word range the caller must write at this bind point.
     #[inline]
     fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
+        let valid = self.is_valid(compute, param);
         let had = self.at(compute, param);
-        let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
+        let previous = (valid && had.kind == Arg::Constants as u8).then_some(had.words());
         let range = constant_span(previous, values);
         if range.is_empty() {
             return range;
         }
         had.kind = Arg::Constants as u8;
-        let changed = &values[range.clone()];
-        if had.words.len() == values.len() {
-            had.words[range.clone()].copy_from_slice(changed);
-        } else {
-            had.words.clear();
-            had.words.extend_from_slice(values);
-        }
+        had.write_range(range.clone(), values);
+        self.mark_valid(compute, param);
         range
     }
 
@@ -3405,6 +3651,7 @@ impl State {
             quad_mask,
             quad_classed,
             quad_bits,
+            quad_hidden,
             #[cfg(feature = "diagnostics")]
             quad_unused,
             #[cfg(feature = "diagnostics")]
@@ -3482,6 +3729,7 @@ impl State {
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
+        *quad_hidden = false;
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -3564,6 +3812,7 @@ impl State {
             quad_mask: _,
             quad_classed: _,
             quad_bits: _,
+            quad_hidden: _,
             #[cfg(feature = "diagnostics")]
             quad_unused: _,
             #[cfg(feature = "diagnostics")]
@@ -3623,7 +3872,7 @@ impl State {
             + retained_vec_payload_bytes(scissors)
             + retained_vec_payload_bytes(hud_scissors)
             + retained_vec_payload_bytes(dynamic)
-            + retained_vec_payload_bytes(held)
+            + held.payload_bytes()
             + retained_vec_payload_bytes(&sent.had[0])
             + retained_vec_payload_bytes(&sent.had[1])
             + retained_map_payload_bytes(root_uav_slots)
@@ -3802,6 +4051,21 @@ impl State {
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
     }
 
+    /// Resolves `self.pipeline` into `self.cached_pipeline` once and borrows it
+    /// with zero `RwLock` reads and zero `Arc` refcount traffic on repeat draws.
+    #[inline]
+    fn ensure_cached_pipeline(&mut self) -> Option<&HostPipeline> {
+        if self.pipeline == 0 {
+            return None;
+        }
+        let hit = matches!(&self.cached_pipeline, Some((id, _)) if *id == self.pipeline);
+        if !hit {
+            let made = crate::pipeline::host_pipeline(self.pipeline as This)?;
+            self.cached_pipeline = Some((self.pipeline, made));
+        }
+        self.cached_pipeline.as_ref().map(|(_, p)| p.as_ref())
+    }
+
     /// A draw with the bound pipeline whose quad sample mask enables no pixel
     /// and whose first stage stores nothing: it is not recorded (no pixel of
     /// it exists, and its vertices leave nothing behind).
@@ -3809,17 +4073,16 @@ impl State {
         if self.quad_mask.is_none() {
             return false;
         }
-        let p = match self.cached_pipeline {
-            Some((id, cached)) if id == self.pipeline && self.pipeline != 0 => cached,
-            _ => {
-                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-                    return false;
-                };
-                self.cached_pipeline = Some((self.pipeline, made));
-                made
-            }
+        let Some(p) = self.ensure_cached_pipeline().map(|p| {
+            // Copy small metadata fields or borrow via clone only when quad_mask is active.
+            let stores = p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
+            (p.samples, p.sample_mask, p.quad_stage, stores)
+        }) else {
+            return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+        let _ = p;
+        let p = self.cached_pipeline.as_ref().unwrap().1.clone();
+        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
         if out {
@@ -3834,12 +4097,12 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    fn quad_pipeline(&mut self, p: std::sync::Arc<HostPipeline>) -> std::sync::Arc<HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
             return p;
         };
         #[cfg(feature = "diagnostics")]
@@ -3863,6 +4126,18 @@ impl State {
                 p
             }
         }
+    }
+
+    /// [`State::quad_pipeline`], plus whether the draw should draw zero pixels via
+    /// an empty scissor rect because its quad mask enables at most one pixel of the
+    /// quad while falling back to the base pipeline (eliminating opaque bind-pose
+    /// flashes smeared by DLSS FG while vertex stores still execute; tequila@e39ba54c).
+    fn quad_pipeline_hiding(&mut self, p: std::sync::Arc<HostPipeline>) -> (std::sync::Arc<HostPipeline>, bool) {
+        let faint = matches!(self.quad_class(&p), Quad::Pixels(bits, _) if bits.count_ones() <= 1);
+        let base_ptr = std::sync::Arc::as_ptr(&p);
+        let chosen = self.quad_pipeline(p);
+        let hide = faint && std::sync::Arc::as_ptr(&chosen) == base_ptr;
+        (chosen, hide)
     }
 
     /// Diagnostics: a draw used the quad sample mask set last.
@@ -4128,7 +4403,8 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if self.cache_scissors(rects) {
+        let was_hidden = std::mem::take(&mut self.quad_hidden);
+        if self.cache_scissors(rects) || was_hidden {
             crate::draw::scissors(list, rects);
         }
     }
@@ -4184,6 +4460,14 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+    }
+
+    /// Like [`State::host_compute_lost`], and the host descriptor heaps were also replaced
+    /// (for instance by [`crate::rt_omm_bake::record_prepared_on_host`]).
+    pub(crate) fn host_heaps_and_compute_lost(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        self.host_heaps = [0, 0];
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -4252,6 +4536,7 @@ impl State {
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
         }
+        self.quad_hidden = false;
         if !self.scissors.is_empty() {
             crate::draw::scissors(list, &self.scissors);
         }
@@ -4499,13 +4784,13 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
         }
-        let p = match self.cached_pipeline {
-            Some((id, cached)) if id == self.pipeline && self.pipeline != 0 => cached,
+        let p = match &self.cached_pipeline {
+            Some((id, cached)) if *id == self.pipeline && self.pipeline != 0 => cached.clone(),
             _ => {
                 let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
                     return None;
                 };
-                self.cached_pipeline = Some((self.pipeline, made));
+                self.cached_pipeline = Some((self.pipeline, made.clone()));
                 made
             }
         };
@@ -4519,15 +4804,24 @@ impl State {
     /// [`State::prepare_for`] when the caller has already resolved `p` and
     /// validated its kind (avoids repeating `is_skipped` and `host_pipeline`
     /// lookups on the indirect path).
-    fn prepare_with(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> Option<SamplerGuards> {
+    fn prepare_with(&mut self, list: &HostList, p: std::sync::Arc<HostPipeline>, indexed: bool) -> Option<SamplerGuards> {
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
-        let sampler_guards = self.bind(list, p, false)?;
+        if std::mem::take(&mut self.quad_hidden) && !self.scissors.is_empty() {
+            crate::draw::scissors(list, &self.scissors);
+        }
+        let (p, hide) = self.quad_pipeline_hiding(p);
+        let sampler_guards = self.bind(list, &p, false)?;
         if !self.input_buffers(list, p.slots, indexed) {
             return None;
+        }
+        if hide {
+            let empty = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let rects = [empty; 16];
+            crate::draw::scissors(list, &rects[..self.scissors.len().clamp(1, 16)]);
+            self.quad_hidden = true;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -4550,7 +4844,7 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -4586,13 +4880,20 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                // Clip to the host copy's remaining room so GPU vertex reads
+                // can never overrun the end of the shadow buffer.
+                let room = shadow.room(v.address).min(u64::from(v.size));
+                if room == 0 {
+                    whole = false;
+                    continue;
+                }
+                shadow.refresh(list, v.address, room, Ask::sized(Who::Vertex, room));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: room as u32,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies.push((false, shadow, v.address, room));
             }
             let emit_vb = count > 0
                 && !vertex_views_match(
@@ -4619,10 +4920,16 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            // Clip to the host copy's remaining room so GPU index reads
+            // can never overrun the end of the shadow buffer.
+            let room = shadow.room(v.address).min(u64::from(v.size));
+            if room == 0 {
+                return false;
+            }
+            shadow.refresh(list, v.address, room, Ask::sized(Who::Index, room));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: room as u32,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             if !index_view_match(self.host_input.index, view) {
@@ -4630,7 +4937,7 @@ impl State {
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
                 self.host_input.index = Some(view);
             }
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies.push((true, shadow, v.address, room));
             self.input_index = Some(index_key);
         }
         true
@@ -4751,11 +5058,11 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
+        // Keep a live COM ref to `p.pso` and `p.root` on `list` BEFORE calling
+        // `SetPipelineState(&p.pso)` so a concurrent title `Release()` can never
+        // race with `nvwgf2umx.dll` reading the PSO's shader stages.
         let pso_raw = p.pso.as_raw() as usize;
         if self.host_pipeline != pso_raw {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = pso_raw;
             if should_note_pipeline(&mut self.noted_pipelines, list.id(), pso_raw) {
                 list.used_pipeline(&p.name);
                 // The title may release the pipeline before it submits the list.
@@ -4764,11 +5071,16 @@ impl State {
                     list.keep_pair(&p.pso, &p.root);
                 }
             }
+            // SAFETY: an open list and a live pipeline kept alive on `list`.
+            unsafe { l.SetPipelineState(&p.pso) };
+            self.host_pipeline = pso_raw;
         }
         let mut sampler_guards = SamplerGuards::new();
         let mut samplers_unbroken = true;
-        // Hoist per-draw invariant view-heap and live-serial setup once across
-        // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
+        // Hoist per-draw invariant view-heap, live-serial, and seen Counts
+        // setup once across all stages (VS/MS + PS) instead of repeating it
+        // 2–3× per draw.
+        let mut list_now = Counts::default();
         let list_ctx = if p.stages.iter().any(|s| s.plan.lists) {
             match self.heaps[0] {
                 0 => None,
@@ -4785,6 +5097,16 @@ impl State {
                         };
                         let live = self.live.begin();
                         self.seen.begin(list, live);
+                        let moved = crate::descriptor::stage::moved();
+                        self.seen.refreshes_now(list);
+                        self.seen.textures_now(list);
+                        self.seen.objects_now();
+                        list_now = Counts {
+                            moved,
+                            buffers: self.seen.buffers_emptied,
+                            textures: self.seen.textures_emptied,
+                            objects: self.seen.objects_emptied,
+                        };
                         (heap, host, heap_key, staged_here, list.id(), self.live.serial())
                     })
                 }
@@ -4832,6 +5154,7 @@ impl State {
                     plan,
                     compute,
                     list_ctx,
+                    &mut list_now,
                     &mut made,
                     &mut sampler_guards,
                     &mut samplers_unbroken,
@@ -4987,8 +5310,10 @@ impl State {
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        // A root view (SRV or CBV) left unset reads zeros
+                        // rather than leaking a prior draw/dispatch's root view.
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_read_at(&mut self.sent, list, kind, None, param, compute) {
                             return None;
                         }
                         continue;
@@ -5012,11 +5337,10 @@ impl State {
                         .flatten()
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    if !root_read_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
+                        return None;
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -5748,8 +6072,8 @@ impl State {
     /// may store.
     #[cfg(feature = "diagnostics")]
     fn view_keys(&self, compute: bool, keys: &mut Vec<ViewKey>) -> bool {
-        let p = match self.cached_pipeline {
-            Some((id, cached)) if id == self.pipeline && self.pipeline != 0 => cached,
+        let p = match &self.cached_pipeline {
+            Some((id, cached)) if *id == self.pipeline && self.pipeline != 0 => cached.clone(),
             _ => {
                 let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
                     return false;
@@ -5818,29 +6142,38 @@ impl State {
             );
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            once!(
-                pipeline = format_args!("{:#x}", self.pipeline),
-                "dispatch: dropped, no host pipeline"
-            );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots(Some([x, y, z]));
+        let p = match &self.cached_pipeline {
+            Some((id, cached)) if *id == self.pipeline && self.pipeline != 0 => cached.clone(),
+            _ => {
+                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                    once!(
+                        pipeline = format_args!("{:#x}", self.pipeline),
+                        "dispatch: dropped, no host pipeline"
+                    );
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::pipeline::note_drop(self.pipeline as This);
+                        self.list_dropped_roots(Some([x, y, z]));
+                    }
+                    return;
+                };
+                self.cached_pipeline = Some((self.pipeline, made.clone()));
+                made
             }
-            return;
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        let Some(_sampler_guards) = self.bind(list, p, true) else {
+        let Some(_sampler_guards) = self.bind(list, &p, true) else {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        self.observe_rt_materials(list, &p);
+        self.note_omm_compute_uavs(&p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -5852,21 +6185,33 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
-                // More than the host runs in one dimension: in parts.
+        match group_base(&p) {
+            Some((param, dword)) if [x, y, z].iter().any(|&d| d > crate::indirect::PART) => {
+                // More than the host runs in a dimension (65,535 groups): in parts
+                // of at most 65,535 in each dimension, x innermost, each told its
+                // first group in x (LarpRTX fc6d006a).
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
                 unsafe {
-                    let mut base = 0;
-                    while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+                    for (_, nz) in dispatch_parts(z) {
+                        for (_, ny) in dispatch_parts(y) {
+                            for (base, nx) in dispatch_parts(x) {
+                                list.list.SetComputeRoot32BitConstant(param, base, dword);
+                                list.list.Dispatch(nx, ny, nz);
+                            }
+                        }
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 self.sent.forget(true, param);
+            }
+            _ if [x, y, z].iter().any(|&d| d > crate::indirect::PART) => {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(x, y, z, "dispatch past 65,535 groups in a dimension of a program without a group base; sent as asked (said once)");
+                }
+                // SAFETY: an open list with everything set.
+                unsafe { list.list.Dispatch(x, y, z) }
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
@@ -5878,7 +6223,7 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
+            && self.ambient(list, &p, role)
         {
             self.set_again(list);
         }
@@ -6021,7 +6366,7 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -6828,6 +7173,9 @@ impl State {
         } else {
             false
         };
+        if ran {
+            self.capture_omm_for_draw(0);
+        }
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -7109,6 +7457,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_now: &mut Counts,
         made: &mut Vec<(u8, u32)>,
         sampler_guards: &mut SamplerGuards,
         samplers_unbroken: &mut bool,
@@ -7125,7 +7474,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
-        let handle = self.stage_lists(list, t, plan, compute, list_ctx, made, sampler_guards, samplers_unbroken, lists);
+        let handle = self.stage_lists(list, t, plan, compute, list_ctx, list_now, made, sampler_guards, samplers_unbroken, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -7162,6 +7511,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_now: &mut Counts,
         made: &mut Vec<(u8, u32)>,
         sampler_guards: &mut SamplerGuards,
         samplers_unbroken: &mut bool,
@@ -7181,21 +7531,7 @@ impl State {
             }
             return None;
         };
-        // The counts the lists stand under, before any record's slot is
-        // loaded: a count that moves after this is found moved at the next
-        // bind.
-        let now = {
-            let moved = crate::descriptor::stage::moved();
-            self.seen.refreshes_now(list);
-            self.seen.textures_now(list);
-            self.seen.objects_now();
-            Counts {
-                moved,
-                buffers: self.seen.buffers_emptied,
-                textures: self.seen.textures_emptied,
-                objects: self.seen.objects_emptied,
-            }
-        };
+        let now = *list_now;
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -7343,6 +7679,14 @@ impl State {
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
+            // Refresh hoisted counts after a slow-path `stand()` so any
+            // subsequent stage in the same draw observes newly emptied/moved counts.
+            *list_now = Counts {
+                moved: crate::descriptor::stage::moved(),
+                buffers: self.seen.buffers_emptied,
+                textures: self.seen.textures_emptied,
+                objects: self.seen.objects_emptied,
+            };
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             let twins = if table_plan.half_dwords.is_empty() {
@@ -8383,7 +8727,7 @@ impl State {
                     None => {
                         let index = self.single(heap_key, host)?;
                         if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource(resource));
+                            self.held.push(resource);
                         }
                         index
                     }
@@ -8437,12 +8781,16 @@ impl State {
         {
             return Some(cached);
         }
-        let Some(view) = crate::descriptor::view(handle) else {
+        let view = match cache_key {
+            Some((_, _, words, _)) => crate::descriptor::view_from_words(words),
+            None => crate::descriptor::view(handle),
+        };
+        let Some(view) = view else {
             return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
+            self.held.push(resource);
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
@@ -8469,7 +8817,7 @@ impl State {
     ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, twin) {
-            self.held.push(HeldResource(resource));
+            self.held.push(resource);
         }
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
@@ -8637,14 +8985,14 @@ impl State {
     /// `triangle`: one triangle, one instance (the composite's shape).
     /// Only copies and barriers are recorded; the target is moved back to
     /// a render target by the draw's own preparation.
-    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+    fn before_shown_target(&mut self, list: &HostList, triangle: bool) {
         if self.depth != 0 {
             return;
         }
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.ensure_cached_pipeline() else {
             return;
         };
         if p.compute || p.mesh {
@@ -8720,6 +9068,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            if !rects {
+                self.capture_omm_for_draw(from);
+            }
         }
         self.queried(list, ran);
         if !ran {
@@ -8750,8 +9101,8 @@ impl State {
 
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    fn completes_rects(&mut self) -> bool {
+        self.ensure_cached_pipeline().is_some_and(|p| p.rects)
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
@@ -8768,16 +9119,25 @@ impl State {
         let resource = crate::resource::host_copy_made(target as This)?;
         // SAFETY: the shared host copy remains live for this query.
         let desc = unsafe { resource.texture.GetDesc() };
-        let [viewport] = self.viewports.as_slice() else { return None };
+        let &[viewport] = self.viewports.as_slice() else { return None };
         if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
             || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
         {
             return None;
         }
-        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let (is_radar_bg, is_minimap_shader) = {
+            let Some(pipeline) = self.ensure_cached_pipeline() else {
+                return None;
+            };
+            (
+                pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f"),
+                pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
+                    && pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1"),
+            )
+        };
         // A stencil quad begins the radar background group. Identify its
         // geometry as well as its shader, since menus use the same shader.
-        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
+        if is_radar_bg {
             self.hud_radar_group = (|| {
                 let Root::Table(table) = self.roots_ref(false).first()? else { return None };
                 let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
@@ -8789,9 +9149,7 @@ impl State {
             })().is_some_and(|matched| matched) as u8;
         }
         let minimap = (|| {
-            if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
-                || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
-            {
+            if !is_minimap_shader {
                 return None;
             }
             let Root::Table(table) = self.roots_ref(false).first()? else { return None };
@@ -8808,24 +9166,26 @@ impl State {
             // radar texture, until the next stencil group starts.
             self.hud_radar_group = 2;
         }
-        crate::hud_layout::viewport(*viewport, minimap || radar_group)
+        crate::hud_layout::viewport(viewport, minimap || radar_group)
     }
 
-    fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
+    fn native_frontend_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
         let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
         if self.depth != 0 {
             return None;
         }
-        let [viewport] = self.viewports.as_slice() else {
+        let &[viewport] = self.viewports.as_slice() else {
             return None;
         };
         if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, width as f32, height as f32) {
             return None;
         }
-        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
-        if !pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
-            || !pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
-        {
+        let is_frontend = {
+            let pipeline = self.ensure_cached_pipeline()?;
+            pipeline.stages.iter().any(|stage| stage.shader.hash == "0602c2384acbb3b2")
+                && pipeline.stages.iter().any(|stage| stage.shader.hash == "a78d088fa55aa495")
+        };
+        if !is_frontend {
             return None;
         }
         let Root::Table(table) = self.roots_ref(false).first()? else {
@@ -8851,14 +9211,14 @@ impl State {
         }
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target"));
-        Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
+        Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..viewport })
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
     fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let p = match self.cached_pipeline {
-            Some((id, cached)) if id == self.pipeline && self.pipeline != 0 => cached,
+        let p = match &self.cached_pipeline {
+            Some((id, cached)) if *id == self.pipeline && self.pipeline != 0 => cached.clone(),
             _ => {
                 let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
                     return false;
@@ -9039,6 +9399,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.capture_omm_for_draw(base.max(0) as u32);
         }
         self.queried(list, ran);
         if !ran {
@@ -9087,13 +9448,20 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::pipeline::note_drop(self.pipeline as This);
-                if kind == DISPATCH { self.list_dropped_roots(None); }
+        let p = match &self.cached_pipeline {
+            Some((id, cached)) if *id == self.pipeline && self.pipeline != 0 => cached.clone(),
+            _ => {
+                let Some(made) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::pipeline::note_drop(self.pipeline as This);
+                        if kind == DISPATCH { self.list_dropped_roots(None); }
+                    }
+                    return false;
+                };
+                self.cached_pipeline = Some((self.pipeline, made.clone()));
+                made
             }
-            return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -9150,7 +9518,7 @@ impl State {
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
+            group_base(&p)
         } else {
             None
         };
@@ -9209,14 +9577,18 @@ impl State {
         };
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         let _sampler_guards = match kind {
-            DRAW | INDEXED => self.prepare_with(list, p, kind == INDEXED),
-            MESH => self.prepare_with(list, p, false),
-            DISPATCH => self.bind(list, p, true),
+            DRAW | INDEXED => self.prepare_with(list, p.clone(), kind == INDEXED),
+            MESH => self.prepare_with(list, p.clone(), false),
+            DISPATCH => self.bind(list, &p, true),
             _ => None,
         };
         if _sampler_guards.is_none() {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH {
+            self.observe_rt_materials(list, &p);
+            self.note_omm_compute_uavs(&p);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -9279,6 +9651,7 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.capture_omm_for_draw(0);
         }
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`).
@@ -9366,6 +9739,14 @@ fn split_report(frames: f64) {
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
     );
+}
+
+/// Splits a dispatch dimension into parts of at most 65,535 groups (`indirect::PART`),
+/// yielding `(first_group, group_count)` pairs.
+fn dispatch_parts(groups: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..groups)
+        .step_by(crate::indirect::PART as usize)
+        .map(move |first| (first, (groups - first).min(crate::indirect::PART)))
 }
 
 /// Where a compute pipeline's program takes the number of its first thread
@@ -9636,9 +10017,17 @@ impl Built {
     /// prior transient-table build, the slot lies inside the title heap
     /// (`has_title`), and its 32-byte record is unchanged (including unchanged
     /// all-zero empty slots).
-    #[inline]
+    #[inline(always)]
     fn carried_entry(&self, from_before: bool, has_title: bool, i: usize, record: [u64; 4]) -> Option<u32> {
-        (from_before && has_title && self.records[i] == record).then(|| self.before[i])
+        if !(from_before && has_title) {
+            return None;
+        }
+        let prev = &self.records[i];
+        let diff = (prev[0] ^ record[0])
+            | (prev[1] ^ record[1])
+            | (prev[2] ^ record[2])
+            | (prev[3] ^ record[3]);
+        (diff == 0).then(|| self.before[i])
     }
 }
 
@@ -10831,6 +11220,30 @@ mod tests {
     }
 
     #[test]
+    fn sent_valid_bitmask_begin_forget_and_overflow_slots() {
+        let mut sent = Sent::default();
+        assert_eq!(sent.update_constants(false, 0, &[1, 2, 3]), 0..3);
+        assert_eq!(sent.update_constants(false, 0, &[1, 2, 3]), 0..0);
+        assert_eq!(sent.update_constants(false, 63, &[9]), 0..1);
+        assert_eq!(sent.update_constants(false, 63, &[9]), 0..0);
+        assert_eq!(sent.update_constants(false, 65, &[4, 5]), 0..2);
+        assert_eq!(sent.update_constants(false, 65, &[4, 5]), 0..0);
+        assert_eq!(sent.update_constants(true, 0, &[7]), 0..1);
+
+        // Forget one param leaves others intact.
+        sent.forget(false, 0);
+        assert_eq!(sent.update_constants(false, 0, &[1, 2, 3]), 0..3);
+        assert_eq!(sent.update_constants(false, 63, &[9]), 0..0);
+
+        // Begin invalidates only that bind point (both <64 and >=64).
+        sent.begin(false);
+        assert_eq!(sent.update_constants(false, 0, &[1, 2, 3]), 0..3);
+        assert_eq!(sent.update_constants(false, 63, &[9]), 0..1);
+        assert_eq!(sent.update_constants(false, 65, &[4, 5]), 0..2);
+        assert_eq!(sent.update_constants(true, 0, &[7]), 0..0);
+    }
+
+    #[test]
     fn table_slab_bumps_4byte_aligned_and_invalidates_on_list_or_heap_change() {
         use std::ptr::NonNull;
         use super::TableSlab;
@@ -11095,6 +11508,26 @@ mod tests {
         assert!(state.tables_gone);
         state.reset(std::ptr::null());
         assert!(!state.tables_gone);
+    }
+
+    #[test]
+    fn held_resources_deduplicates_inline_and_overflow_and_resets_cleanly() {
+        let mut h = super::HeldResources::default();
+        for i in 1..=16usize {
+            assert!(h.insert_addr(i << 5));
+            assert!(!h.insert_addr(i << 5));
+        }
+        assert!(!h.overflow_active);
+        // 17th distinct pointer triggers overflow while preserving prior 16.
+        assert!(h.insert_addr(17 << 5));
+        assert!(h.overflow_active);
+        assert!(!h.insert_addr(1 << 5));
+        assert!(!h.insert_addr(17 << 5));
+        // Clear resets back to fast inline mode and accepts prior pointers again.
+        h.clear();
+        assert!(!h.overflow_active);
+        assert!(h.insert_addr(1 << 5));
+        assert!(!h.insert_addr(1 << 5));
     }
 
     #[test]
@@ -12399,5 +12832,2391 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+}
+
+const DEFAULT_OMM_ALPHA_CUTOFF: f32 = 0.1;
+
+fn omm_alpha_channel_for_fmt(dxgi_fmt: u32) -> u32 {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if matches!(
+        DXGI_FORMAT(dxgi_fmt as i32),
+        DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC4_UNORM
+            | DXGI_FORMAT_BC4_SNORM
+    ) {
+        0
+    } else {
+        3
+    }
+}
+
+struct OmmAlphaTex {
+    srv_heap: ID3D12DescriptorHeap,
+    alpha_srv: D3D12_GPU_DESCRIPTOR_HANDLE,
+    slot_check: Option<(std::sync::Weak<Vec<std::sync::Mutex<Option<ID3D12Resource>>>>, u32, usize)>,
+    alpha_host_tex: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    alpha_res: ID3D12Resource,
+    alpha_key: u64,
+    alpha_fmt: u32,
+    alpha_w: u64,
+    alpha_h: u32,
+}
+
+#[derive(Clone, Copy)]
+enum AlphaProbeFail {
+    NoHandle,
+    NoView,
+    NotTex,
+    Unresident,
+    Unready,
+    SrvDesc { fmt: u32, w: u64, h: u32, mips: u16 },
+    Small { fmt: u32, w: u64, h: u32, mips: u16 },
+    Classify { fmt: u32, w: u64, h: u32, mips: u16 },
+}
+
+fn bake_record_range(constants: &[u32]) -> Option<(u32, u32)> {
+    const RANGE_AT: usize = 0x78 / 4;
+    const MOST_RECORDS: u32 = 256;
+    match constants.get(RANGE_AT..RANGE_AT + 2) {
+        Some(&[first, end]) if end > first && end - first <= MOST_RECORDS => Some((first, end)),
+        _ => None,
+    }
+}
+
+struct OmmGeomBuf {
+    title_va: u64,
+    len_bytes: u64,
+    dxgi_fmt: u32,
+    stride: u32,
+    is_raw: bool,
+    host_va: u64,
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+}
+
+// Per-thread direct-mapped signature cache for repeat identical OMM draws,
+// plus flag indicating `probe_alpha_slot` hit an unresident/evicted PS texture.
+thread_local! {
+    static OMM_SEEN: std::cell::RefCell<Box<[(u64, u32)]>> =
+        std::cell::RefCell::new(vec![(0u64, 0u32); 1 << 14].into_boxed_slice());
+    static OMM_SAW_UNRESIDENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Counts an OMM draw try toward per-pipeline give-up only if no source was
+/// registered and no bound PS texture was unresident/evicted; when waiting on
+/// unresident textures, clears the `OMM_SEEN` entry so subsequent frames retry immediately.
+struct OmmTryGuard<'a> {
+    tries: &'a std::sync::atomic::AtomicU32,
+    regs: &'a std::sync::atomic::AtomicU32,
+    regs_before: u32,
+    sig: u64,
+}
+
+impl Drop for OmmTryGuard<'_> {
+    fn drop(&mut self) {
+        if self.regs.load(Ordering::Relaxed) == self.regs_before {
+            if OMM_SAW_UNRESIDENT.get() {
+                OMM_SEEN.with(|t| {
+                    let mut t = t.borrow_mut();
+                    let e = &mut t[(self.sig as usize) & ((1 << 14) - 1)];
+                    if e.0 == self.sig {
+                        *e = (0, 0);
+                    }
+                });
+            } else {
+                self.tries.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn plausible_uv_buf(dxgi_fmt: u32, stride: u32, len_bytes: u64, strict_two_comp: bool) -> bool {
+    let fmt_ok = if strict_two_comp {
+        crate::pipeline::host::is_two_comp_uv(dxgi_fmt)
+    } else {
+        crate::pipeline::host::omm_uv_format(dxgi_fmt).is_some()
+    };
+    fmt_ok
+        && (4..=32).contains(&stride)
+        && stride.is_multiple_of(4)
+        && len_bytes >= 3 * u64::from(stride)
+        && len_bytes != u64::from(stride)
+        && len_bytes <= crate::rt_omm_bake::MAX_SPAN_BYTES
+}
+
+fn plausible_pos_buf(
+    pos_va: u64,
+    pos_len: u64,
+    pos_stride: u32,
+    pos_is_raw: bool,
+    uv_va: u64,
+    uv_len: u64,
+    uv_stride: u32,
+) -> bool {
+    let pos_ok = if pos_is_raw {
+        pos_len >= 96 && uv_stride > 0 && uv_len / u64::from(uv_stride) >= pos_len / 64
+    } else {
+        pos_stride.is_multiple_of(4)
+            && (8..=64).contains(&pos_stride)
+            && pos_len >= 3 * u64::from(pos_stride)
+            && uv_stride > 0
+            && uv_len / u64::from(uv_stride) >= pos_len / u64::from(pos_stride)
+    };
+    pos_va != uv_va && pos_len <= crate::rt_omm_bake::MAX_SPAN_BYTES && pos_ok
+}
+
+impl State {
+    fn capture_omm_for_draw(&mut self, base_vertex: u32) {
+        if !crate::rt_omm_bake::active() {
+            return;
+        }
+        static HOOK_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *HOOK_ON.get_or_init(|| {
+            std::env::var_os("LARP_RT_OMM_HOOK")
+                .is_none_or(|v| v != "0")
+        });
+        if !enabled || self.pipeline == 0 {
+            return;
+        }
+        let Some(has_omm) = self.ensure_cached_pipeline().map(|p| p.omm_hook.is_some()) else {
+            return;
+        };
+        // Fast-exit with zero Arc clones / RwLock reads for the ~99% of draws
+        // whose pipeline has no alpha-test OMM hook (unless a quad mask variant
+        // could introduce one).
+        if !has_omm && self.quad_mask.is_none() {
+            return;
+        }
+        let p = self.cached_pipeline.as_ref().unwrap().1.clone();
+        let p = if self.quad_mask.is_some() { self.quad_pipeline(p) } else { p };
+        self.capture_omm_source(&p, base_vertex);
+    }
+
+    fn find_draw_shadow(&self, title_va: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.input_copies
+            .iter()
+            .find(|c| !c.0 && c.2 == title_va && c.3 == len)
+            .map(|c| c.1.clone())
+            .or_else(|| crate::shadow::find(title_va, len))
+    }
+
+    fn capture_omm_source(&self, p: &HostPipeline, base_vertex: u32) {
+        let Some(binding) = p.omm_hook.as_ref() else {
+            return;
+        };
+        // Per-pipeline give-up after futile capture attempts with 0 registrations.
+        fn omm_retry_frames() -> u32 {
+            static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *V.get_or_init(|| {
+                std::env::var("LARP_RT_OMM_RETRY_FRAMES")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(600)
+            })
+        }
+        fn omm_rescan_frames() -> u32 {
+            static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *V.get_or_init(|| {
+                std::env::var("LARP_RT_OMM_RESCAN")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(120)
+            })
+        }
+        fn omm_giveup_tries() -> u32 {
+            static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *V.get_or_init(|| {
+                std::env::var("LARP_RT_OMM_GIVEUP_TRIES")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(64)
+            })
+        }
+        let frame = crate::frame::current() as u32;
+        if p.omm_regs.load(Ordering::Relaxed) == 0 && p.omm_tries.load(Ordering::Relaxed) > omm_giveup_tries() {
+            let stamp = p.omm_giveup_frame.load(Ordering::Relaxed);
+            if stamp == 0 {
+                // Store `frame + 1` (never 0) so frame 0 does not wrap under `stamp == 1`.
+                p.omm_giveup_frame.store(frame.wrapping_add(1).max(1), Ordering::Relaxed);
+                return;
+            }
+            if frame.wrapping_sub(stamp.wrapping_sub(1)) < omm_retry_frames() {
+                return;
+            }
+            p.omm_tries.store(0, Ordering::Relaxed);
+            p.omm_giveup_frame.store(0, Ordering::Relaxed);
+        }
+        #[inline]
+        fn mix_u64(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x1000_0000_01B3);
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        mix_u64(&mut h, p.pso.as_raw() as usize as u64);
+        mix_u64(&mut h, u64::from(base_vertex));
+        for (s, v) in self.vertex.iter().enumerate() {
+            if p.slots & (1 << s) != 0 {
+                mix_u64(&mut h, v.address);
+            }
+        }
+        let roots = self.roots_ref(false);
+        for &s in &binding.geom_root_srvs {
+            if let Some(Root::View(va, _)) = roots.get(usize::from(s)) {
+                mix_u64(&mut h, *va);
+            }
+        }
+        for ts in binding.geom_tables.iter().chain(&binding.ps_tables) {
+            if let Some(Root::Table(t)) = roots.get(usize::from(ts.root_param)) {
+                mix_u64(&mut h, *t);
+            }
+        }
+        if binding.geom_bindless || binding.ps_bindless {
+            for r in roots {
+                if let Root::Constants(c) = r {
+                    for &w in c.iter().take(32) {
+                        mix_u64(&mut h, u64::from(w));
+                    }
+                }
+            }
+        }
+        let sig = h | 1;
+        let skip = OMM_SEEN.with(|t| {
+            let mut t = t.borrow_mut();
+            let e = &mut t[(sig as usize) & ((1 << 14) - 1)];
+            let hit = e.0 == sig && frame.wrapping_sub(e.1) < omm_rescan_frames();
+            if !hit {
+                *e = (sig, frame);
+            }
+            hit
+        });
+        if skip {
+            return;
+        }
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let n = SEEN.fetch_add(1, Ordering::Relaxed);
+        if n < 4 {
+            let iv: Vec<(u32, u32, u32)> = p.inputs.iter().map(|i| (i.slot, i.offset, i.format)).collect();
+            tracing::info!(
+                draw = n,
+                mesh = p.mesh,
+                ia_uv = ?binding.ia_uv,
+                ps_tables = ?binding.ps_tables,
+                ps_bindless = binding.ps_bindless,
+                geom_tables = ?binding.geom_tables,
+                geom_root_srvs = ?binding.geom_root_srvs,
+                geom_bindless = binding.geom_bindless,
+                inputs = ?iv,
+                "LARP_RT_OMM_HOOK: draw"
+            );
+        }
+        if p.mesh {
+            static MESH_PSO_COUNT: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if MESH_PSO_COUNT.load(Ordering::Relaxed) < 12 {
+                static MESH_PSO_SEEN: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
+                    std::sync::Mutex::new(None);
+                let pso_key = p.pso.as_raw() as usize;
+                let mut guard = MESH_PSO_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let seen = guard.get_or_insert_with(std::collections::HashSet::new);
+                if seen.len() < 12 && seen.insert(pso_key) {
+                    MESH_PSO_COUNT.store(seen.len(), Ordering::Relaxed);
+                    drop(guard);
+                    let ms_hash = p
+                        .stages
+                        .iter()
+                        .find(|s| s.translated().host.stage == larp_shader::HwStage::Ms)
+                        .map(|s| s.shader.hash.as_str())
+                        .unwrap_or("none");
+                    let ps_hash = p
+                        .stages
+                        .iter()
+                        .find(|s| s.translated().host.stage == larp_shader::HwStage::Ps)
+                        .map(|s| s.shader.hash.as_str())
+                        .unwrap_or("none");
+                    tracing::info!(
+                        ms_hash,
+                        ps_hash,
+                        geom_tables = ?binding.geom_tables,
+                        geom_root_srvs = ?binding.geom_root_srvs,
+                        geom_bindless = binding.geom_bindless,
+                        ps_tables_len = binding.ps_tables.len(),
+                        ps_bindless = binding.ps_bindless,
+                        stream_hdrs = binding.geom_meta.as_ref().map_or(0, |m| m.stream_headers.len()),
+                        skinned = binding.geom_meta.as_ref().map_or(0, |m| m.skinned_positions.len()),
+                        ps_kill_tables = binding.ps_meta.as_ref().map_or(0, |m| m.kill_table_textures.len()),
+                        ps_heap_srcs = binding.ps_meta.as_ref().map_or(0, |m| m.heap_slot_sources.len()),
+                        "LARP_RT_OMM_HOOK: mesh pipeline draw"
+                    );
+                }
+            }
+        }
+        let Some(heap) = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+        else {
+            return;
+        };
+        let Some(host) = heap.host() else { return };
+        OMM_SAW_UNRESIDENT.set(false);
+        let _omm_try = OmmTryGuard {
+            tries: &p.omm_tries,
+            regs: &p.omm_regs,
+            regs_before: p.omm_regs.load(Ordering::Relaxed),
+            sig,
+        };
+
+        if let Some(ia) = binding.ia_uv {
+            if ia.uv_format == larp_shader::emit::omm_bake::UvFormat::I16Snorm2 as u32 {
+                // IA vertex buffers do not carry a stream-header `vb[124]` quantization scale;
+                // skip OMM registration rather than baking with an unverified scale.
+                return;
+            }
+            if crate::rt_omm_bake::omm_diag() {
+                for v in &self.vertex {
+                    if v.address != 0 && v.size > 0 {
+                        crate::rt_omm_bake::note_observed_draw_buffer(
+                            v.address,
+                            u64::from(v.size),
+                            0,
+                            v.stride,
+                            false,
+                        );
+                    }
+                }
+            }
+            let uv_slot = ia.uv_slot as usize;
+            let Some(&vv) = self.vertex.get(uv_slot) else { return };
+            if vv.address == 0 || vv.stride == 0 || vv.size == 0 {
+                return;
+            }
+            let Some(uv_shadow) = self.find_draw_shadow(vv.address, u64::from(vv.size)) else {
+                return;
+            };
+            let uv_total_bytes = u64::from(vv.size).min(uv_shadow.left(vv.address));
+            let Some(base_uv_delta) = u64::from(base_vertex).checked_mul(u64::from(vv.stride)) else {
+                return;
+            };
+            let Some(shifted_uv_bytes) = uv_total_bytes.checked_sub(base_uv_delta) else {
+                return;
+            };
+            if shifted_uv_bytes < u64::from(vv.stride) {
+                return;
+            }
+            let uv_host_va = uv_shadow.gpu(vv.address);
+            let Some(shifted_uv_va) = uv_host_va.checked_add(base_uv_delta) else {
+                return;
+            };
+            let Some(alpha) = self.resolve_ps_alpha_texture(p, binding, heap, host) else {
+                return;
+            };
+            let pos_v = self.vertex.first().copied().unwrap_or_default();
+            let join_key = if pos_v.address != 0 { pos_v.address } else { vv.address };
+            let pos_stride = pos_v.stride.max(vv.stride);
+            let pos_span = u64::from(if pos_v.size != 0 { pos_v.size } else { vv.size });
+            let base_join_delta = u64::from(base_vertex) * u64::from(pos_stride);
+            let uv_quant_scale = 1.0f32;
+            let uv_xform = [1.0f32, 1.0, 0.0, 0.0];
+            let alpha_channel = omm_alpha_channel_for_fmt(alpha.alpha_fmt);
+            let flags = 0u32;
+            let cutoff = DEFAULT_OMM_ALPHA_CUTOFF;
+            let generation = (alpha.alpha_key
+                ^ shifted_uv_va
+                ^ (u64::from(vv.stride) << 32)
+                ^ u64::from(ia.uv_offset)
+                ^ (u64::from(ia.uv_format) << 48)
+                ^ (u64::from(alpha_channel) << 56)
+                ^ (u64::from(flags) << 60)
+                ^ u64::from(cutoff.to_bits()))
+                .max(1);
+            let shifted_key = join_key.saturating_add(base_join_delta);
+            if crate::rt_omm_bake::has_vertex_source(shifted_key, generation) {
+                p.omm_regs.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let shifted_uv_refresh = vv
+                .address
+                .checked_add(base_uv_delta)
+                .map(|va| (std::sync::Arc::downgrade(&uv_shadow), va));
+            let unshifted_uv_refresh = Some((std::sync::Arc::downgrade(&uv_shadow), vv.address));
+            let alpha_weak = alpha.alpha_host_tex.as_ref().map(std::sync::Arc::downgrade);
+            let alpha_keep = if alpha.alpha_host_tex.is_none() {
+                vec![alpha.alpha_res]
+            } else {
+                Vec::new()
+            };
+            let source = crate::rt_omm_bake::AlphaSource {
+                uv_gpu_va: shifted_uv_va,
+                uv_buf_bytes: shifted_uv_bytes,
+                uv_stride: vv.stride,
+                uv_offset: ia.uv_offset,
+                uv_format: ia.uv_format,
+                srv_heap: alpha.srv_heap,
+                alpha_srv: alpha.alpha_srv,
+                cutoff,
+                alpha_channel,
+                flags,
+                level: larp_shader::emit::omm_bake::configured_level(),
+                format: larp_shader::emit::omm_bake::configured_format(),
+                uv_quant_scale,
+                uv_xform,
+                generation,
+                source_kind: crate::rt_omm_bake::SourceKind::Ia,
+                slot_check: alpha.slot_check,
+                uv_refresh: shifted_uv_refresh,
+                alpha_host_tex: alpha_weak,
+                keep: alpha_keep,
+            };
+            static REG: AtomicU64 = AtomicU64::new(0);
+            if REG.fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::info!(
+                    kind = "ia",
+                    key = format_args!("{shifted_key:#x}"),
+                    uv_va = format_args!("{:#x}", source.uv_gpu_va),
+                    uv_bytes = source.uv_buf_bytes,
+                    stride = source.uv_stride,
+                    offset = source.uv_offset,
+                    uv_fmt = source.uv_format,
+                    base = base_vertex,
+                    "LARP_RT_OMM_HOOK: source registered"
+                );
+            }
+            if base_vertex > 0 {
+                let unshifted = crate::rt_omm_bake::AlphaSource {
+                    uv_gpu_va: uv_host_va,
+                    uv_buf_bytes: uv_total_bytes,
+                    uv_refresh: unshifted_uv_refresh,
+                    ..source.clone()
+                };
+                if crate::rt_omm_bake::register_vertex_span(join_key, pos_span, pos_stride, unshifted) {
+                    p.omm_regs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let shifted_span = pos_span.saturating_sub(base_join_delta);
+            if crate::rt_omm_bake::register_vertex_span(shifted_key, shifted_span, pos_stride, source.clone()) {
+                p.omm_regs.fetch_add(1, Ordering::Relaxed);
+            }
+            for extra in self.vertex.iter().skip(1) {
+                if extra.address != 0 && extra.address != join_key && extra.size > 0 {
+                    let extra_delta = u64::from(base_vertex) * u64::from(extra.stride);
+                    if crate::rt_omm_bake::register_vertex_span(
+                        extra.address.saturating_add(extra_delta),
+                        u64::from(extra.size).saturating_sub(extra_delta),
+                        extra.stride,
+                        source.clone(),
+                    ) {
+                        p.omm_regs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            return;
+        }
+
+        self.capture_mesh_omm_source(p, binding, heap, host);
+    }
+
+    /// Classifies an alpha texture candidate from resource flags and DXGI format:
+    /// `None` rejects render-target/UAV/depth-stencil surfaces and formats with no alpha channel
+    /// (except single-channel `R8`/`BC4`/`R16_UNORM` masks); `Some(false)` demotes HDR/packed-alpha
+    /// and single-channel masks to fallback; `Some(true)` is a preferred BC1/BC2/BC3/BC7/RGBA8/BGRA8 texture.
+    fn classify_omm_alpha_tex(
+        flags: D3D12_RESOURCE_FLAGS,
+        fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    ) -> Option<bool> {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        if (flags.0
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
+                | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+                | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0))
+            != 0
+        {
+            return None;
+        }
+        if matches!(
+            fmt,
+            DXGI_FORMAT_BC1_TYPELESS
+                | DXGI_FORMAT_BC1_UNORM
+                | DXGI_FORMAT_BC1_UNORM_SRGB
+                | DXGI_FORMAT_BC2_TYPELESS
+                | DXGI_FORMAT_BC2_UNORM
+                | DXGI_FORMAT_BC2_UNORM_SRGB
+                | DXGI_FORMAT_BC3_TYPELESS
+                | DXGI_FORMAT_BC3_UNORM
+                | DXGI_FORMAT_BC3_UNORM_SRGB
+                | DXGI_FORMAT_BC7_TYPELESS
+                | DXGI_FORMAT_BC7_UNORM
+                | DXGI_FORMAT_BC7_UNORM_SRGB
+                | DXGI_FORMAT_R8G8B8A8_TYPELESS
+                | DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                | DXGI_FORMAT_R8G8B8A8_SNORM
+                | DXGI_FORMAT_B8G8R8A8_TYPELESS
+                | DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        ) {
+            return Some(true);
+        }
+        if matches!(
+            fmt,
+            DXGI_FORMAT_A8_UNORM
+                | DXGI_FORMAT_R10G10B10A2_TYPELESS
+                | DXGI_FORMAT_R10G10B10A2_UNORM
+                | DXGI_FORMAT_B5G5R5A1_UNORM
+                | DXGI_FORMAT_B4G4R4A4_UNORM
+                | DXGI_FORMAT_R16G16B16A16_TYPELESS
+                | DXGI_FORMAT_R16G16B16A16_FLOAT
+                | DXGI_FORMAT_R16G16B16A16_UNORM
+                | DXGI_FORMAT_R16G16B16A16_SNORM
+                | DXGI_FORMAT_R32G32B32A32_TYPELESS
+                | DXGI_FORMAT_R32G32B32A32_FLOAT
+                | DXGI_FORMAT_R8_TYPELESS
+                | DXGI_FORMAT_R8_UNORM
+                | DXGI_FORMAT_R8_SNORM
+                | DXGI_FORMAT_R16_UNORM
+                | DXGI_FORMAT_R16_SNORM
+                | DXGI_FORMAT_BC4_TYPELESS
+                | DXGI_FORMAT_BC4_UNORM
+                | DXGI_FORMAT_BC4_SNORM
+        ) {
+            return Some(false);
+        }
+        None
+    }
+
+    fn classify_omm_alpha_desc(desc: &D3D12_RESOURCE_DESC) -> Option<bool> {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let mut preferred = Self::classify_omm_alpha_tex(desc.Flags, desc.Format)?;
+        // Reject large non-power-of-two textures (e.g. 5808x5808 = 44 * 132 VT physical page caches),
+        // which cannot be sampled with raw mesh UVs without page-table indirection.
+        let is_npot_large = (desc.Width >= 2048 || desc.Height >= 2048)
+            && (!desc.Width.is_power_of_two() || !desc.Height.is_power_of_two());
+        if is_npot_large {
+            return None;
+        }
+        let is_bc = matches!(
+            desc.Format,
+            DXGI_FORMAT_BC1_TYPELESS
+                | DXGI_FORMAT_BC1_UNORM
+                | DXGI_FORMAT_BC1_UNORM_SRGB
+                | DXGI_FORMAT_BC2_TYPELESS
+                | DXGI_FORMAT_BC2_UNORM
+                | DXGI_FORMAT_BC2_UNORM_SRGB
+                | DXGI_FORMAT_BC3_TYPELESS
+                | DXGI_FORMAT_BC3_UNORM
+                | DXGI_FORMAT_BC3_UNORM_SRGB
+                | DXGI_FORMAT_BC4_TYPELESS
+                | DXGI_FORMAT_BC4_UNORM
+                | DXGI_FORMAT_BC4_SNORM
+                | DXGI_FORMAT_BC5_TYPELESS
+                | DXGI_FORMAT_BC5_UNORM
+                | DXGI_FORMAT_BC5_SNORM
+                | DXGI_FORMAT_BC6H_TYPELESS
+                | DXGI_FORMAT_BC6H_UF16
+                | DXGI_FORMAT_BC6H_SF16
+                | DXGI_FORMAT_BC7_TYPELESS
+                | DXGI_FORMAT_BC7_UNORM
+                | DXGI_FORMAT_BC7_UNORM_SRGB
+        );
+        if desc.MipLevels <= 1 && !is_bc {
+            let is_16_9 = desc.Width >= 16
+                && desc.Height >= 9
+                && desc.Width.saturating_mul(9) == u64::from(desc.Height).saturating_mul(16);
+            if is_16_9 {
+                return None;
+            }
+            preferred = false;
+        }
+        Some(preferred)
+    }
+
+    fn probe_alpha_slot(
+        host: &crate::descriptor::host::HostHeap,
+        title_slot: u32,
+        table_handle: Option<u64>,
+        heap: &crate::descriptor::Heap,
+    ) -> Option<(OmmAlphaTex, bool)> {
+        Self::probe_alpha_slot_checked(host, title_slot, table_handle, heap).ok()
+    }
+
+    fn probe_alpha_slot_checked(
+        host: &crate::descriptor::host::HostHeap,
+        title_slot: u32,
+        table_handle: Option<u64>,
+        heap: &crate::descriptor::Heap,
+    ) -> Result<(OmmAlphaTex, bool), AlphaProbeFail> {
+        let handle = match table_handle {
+            Some(h) => h,
+            None => heap.handle(title_slot).ok_or(AlphaProbeFail::NoHandle)?,
+        };
+        let view = crate::descriptor::view(handle).ok_or(AlphaProbeFail::NoView)?;
+        if !crate::descriptor::host::is_texture_view(&view) || matches!(view, View::Shader(0, _)) {
+            return Err(AlphaProbeFail::NotTex);
+        }
+        let placed = crate::descriptor::host::placed_texture(&view);
+        let alpha_host_tex = match placed.as_ref().or(Some(&view)) {
+            Some(&View::Shader(resource, _)) if resource != 0 => crate::resource::made_copy(resource as This),
+            _ => None,
+        };
+        let kept = host.kept_in(title_slot);
+        let alpha_res = match (&alpha_host_tex, &kept) {
+            (Some(ht), Some(k)) if k.as_raw() == ht.texture.as_raw() => k.clone(),
+            (Some(ht), _) => ht.texture.clone(),
+            (None, Some(k)) if crate::texevents::takes(&view) => {
+                if crate::texevents::peek_ready_mip0(&view) != Some(true) {
+                    OMM_SAW_UNRESIDENT.set(true);
+                    return Err(AlphaProbeFail::Unready);
+                }
+                k.clone()
+            }
+            (None, _) => {
+                OMM_SAW_UNRESIDENT.set(true);
+                return Err(AlphaProbeFail::Unresident);
+            }
+        };
+        // SAFETY: live COM `ID3D12Resource` pinned by `alpha_res`.
+        let desc = unsafe { alpha_res.GetDesc() };
+        if crate::rt_omm_bake::validate_texture2d_srv_desc(&desc).is_none() {
+            return Err(AlphaProbeFail::SrvDesc {
+                fmt: desc.Format.0 as u32,
+                w: desc.Width,
+                h: desc.Height,
+                mips: desc.MipLevels,
+            });
+        }
+        if desc.Width < 2 || desc.Height < 2 {
+            return Err(AlphaProbeFail::Small {
+                fmt: desc.Format.0 as u32,
+                w: desc.Width,
+                h: desc.Height,
+                mips: desc.MipLevels,
+            });
+        }
+        let Some(preferred) = Self::classify_omm_alpha_desc(&desc) else {
+            return Err(AlphaProbeFail::Classify {
+                fmt: desc.Format.0 as u32,
+                w: desc.Width,
+                h: desc.Height,
+                mips: desc.MipLevels,
+            });
+        };
+        let alpha_raw = alpha_res.as_raw() as usize;
+        let matches_kept = kept.is_some_and(|r| r.as_raw() as usize == alpha_raw);
+        let (alpha_srv, slot_check, alpha_key) = if matches_kept {
+            let srv = host.gpu_handle(title_slot);
+            (
+                srv,
+                Some((host.kept_table(), title_slot, alpha_raw)),
+                srv.ptr ^ (alpha_raw as u64).rotate_left(13),
+            )
+        } else {
+            (
+                D3D12_GPU_DESCRIPTOR_HANDLE::default(),
+                None,
+                (alpha_raw as u64).rotate_left(13) ^ u64::from(title_slot),
+            )
+        };
+        let srv_heap = host.heap.clone().ok_or(AlphaProbeFail::NoHandle)?;
+        let tex = OmmAlphaTex {
+            srv_heap,
+            alpha_srv,
+            slot_check,
+            alpha_host_tex,
+            alpha_res,
+            alpha_key,
+            alpha_fmt: desc.Format.0 as u32,
+            alpha_w: desc.Width,
+            alpha_h: desc.Height,
+        };
+        Ok((tex, preferred))
+    }
+
+    fn resolve_ps_alpha_texture(
+        &self,
+        p: &HostPipeline,
+        binding: &crate::pipeline::host::OmmHookBinding,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+    ) -> Option<OmmAlphaTex> {
+        let mut fallback: Option<OmmAlphaTex> = None;
+        if let Some(tex) = self.resolve_ps_alpha_kill_tables(binding, heap, host, &mut fallback) {
+            return Some(tex);
+        }
+        if let Some(tex) = self.resolve_ps_alpha_from_meta(binding, heap, host, &mut fallback) {
+            return Some(tex);
+        }
+        let ps_meta = binding.ps_meta.as_ref()?;
+        let has_kill_srv_hints = ps_meta
+            .kill_srv_tables
+            .iter()
+            .any(|h| h.feeds_kill && !h.field_byte_offsets.is_empty() && h.stride >= 4);
+        if has_kill_srv_hints
+            && let Some(ps) = p
+                .stages
+                .iter()
+                .find(|s| s.translated().host.stage == larp_shader::HwStage::Ps)
+        {
+            let ps_t = ps.translated();
+            let mut words: Vec<u32> = Vec::new();
+            for u in &ps_t.used {
+                if u.root == RootType::Constants {
+                    if let Some(Root::Constants(c)) = self.roots_ref(false).get(usize::from(u.slot)) {
+                        words.extend(c.iter().copied());
+                    }
+                } else if u.root == RootType::Table
+                    && u.kind == ResourceType::Cbv
+                    && words.len() < 64
+                    && let Some(&Root::Table(table_va)) = self.roots_ref(false).get(usize::from(u.slot))
+                    && let Some(View::Constant(addr, size)) =
+                        crate::descriptor::view(table_va + u64::from(u.table_offset_dwords) * 4)
+                {
+                    let mut bytes = [0u8; 256];
+                    let n = (usize::try_from(size).unwrap_or(256).min(bytes.len())) & !3;
+                    if n > 0 && Self::read_omm_bytes(addr, &mut bytes[..n]) {
+                        words.extend(
+                            bytes[..n]
+                                .chunks_exact(4)
+                                .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
+                        );
+                    }
+                }
+            }
+            if let Some(tex) =
+                self.resolve_ps_alpha_from_srv_tables(binding, &words, heap, host, &mut fallback)
+            {
+                return Some(tex);
+            }
+        }
+        fallback
+    }
+
+    fn capture_mesh_omm_source(
+        &self,
+        p: &HostPipeline,
+        binding: &crate::pipeline::host::OmmHookBinding,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+    ) {
+        if self.capture_stream_header_omm_source(p, binding, heap, host) {
+            return;
+        }
+        let mut candidates: Vec<OmmGeomBuf> = Vec::new();
+        let push_cand = |cands: &mut Vec<OmmGeomBuf>, cand: OmmGeomBuf| {
+            if cand.title_va == 0 || cand.len_bytes == 0 {
+                return;
+            }
+            if let Some(cur) = cands.iter_mut().find(|c| c.title_va == cand.title_va) {
+                if cur.stride == 0 && cand.stride > 0 {
+                    cur.stride = cand.stride;
+                    cur.is_raw = cand.is_raw;
+                }
+                if cur.dxgi_fmt == 0 && cand.dxgi_fmt > 0 {
+                    cur.dxgi_fmt = cand.dxgi_fmt;
+                }
+                if cand.len_bytes > cur.len_bytes {
+                    cur.len_bytes = cand.len_bytes;
+                    cur.host_va = cand.host_va;
+                    cur.shadow = cand.shadow;
+                }
+                return;
+            }
+            cands.push(cand);
+        };
+        if !binding.is_mesh && p.slots != 0 {
+            for (slot, vv) in self.vertex.iter().enumerate() {
+                if (p.slots & (1u32 << slot)) == 0 {
+                    continue;
+                }
+                if vv.address != 0
+                    && vv.size > 0
+                    && let Some(shadow) = self.find_draw_shadow(vv.address, u64::from(vv.size))
+                {
+                    push_cand(
+                        &mut candidates,
+                        OmmGeomBuf {
+                            title_va: vv.address,
+                            len_bytes: u64::from(vv.size).min(shadow.left(vv.address)),
+                            dxgi_fmt: 0,
+                            stride: vv.stride,
+                            is_raw: false,
+                            host_va: shadow.gpu(vv.address),
+                            shadow,
+                        },
+                    );
+                }
+            }
+        }
+        for &slot in &binding.geom_root_srvs {
+            let Some(&Root::View(title_va, _)) = self.roots_ref(false).get(usize::from(slot)) else {
+                continue;
+            };
+            let Some(shadow) = crate::shadow::find(title_va, 1) else { continue };
+            push_cand(
+                &mut candidates,
+                OmmGeomBuf {
+                    title_va,
+                    len_bytes: shadow.left(title_va),
+                    dxgi_fmt: 39,
+                    stride: 4,
+                    is_raw: true,
+                    host_va: shadow.gpu(title_va),
+                    shadow,
+                },
+            );
+        }
+        for ts in &binding.geom_tables {
+            let Some(&Root::Table(table_va)) = self.roots_ref(false).get(usize::from(ts.root_param)) else {
+                continue;
+            };
+            let handle = table_va + u64::from(ts.table_offset) * 32;
+            let Some(view) = crate::descriptor::view(handle) else { continue };
+            let Some((title_va, len, dxgi_fmt, view_stride, is_raw)) = inspect_buffer_view(&view) else {
+                continue;
+            };
+            let Some(shadow) = crate::shadow::find(title_va, len.max(1)) else { continue };
+            push_cand(
+                &mut candidates,
+                OmmGeomBuf {
+                    title_va,
+                    len_bytes: len.min(shadow.left(title_va)),
+                    dxgi_fmt,
+                    stride: if view_stride > 0 { view_stride } else { ts.stride },
+                    is_raw,
+                    host_va: shadow.gpu(title_va),
+                    shadow,
+                },
+            );
+        }
+        if binding.geom_bindless
+            && let Some(gs) = p
+                .stages
+                .iter()
+                .find(|s| s.translated().host.stage == larp_shader::HwStage::Ms)
+                .or_else(|| p.stages.iter().find(|s| s.translated().host.stage == larp_shader::HwStage::Vs))
+        {
+            let gt = gs.translated();
+            for riv in &gt.host.root_indexed_views {
+                let Some(&Root::Table(table_va)) = self.roots_ref(false).get(usize::from(riv.table_slot)) else {
+                    continue;
+                };
+                let constant = self.user_value(false, riv.constant_slot, RootType::Constants, riv.constant_dword);
+                let table_offset = riv.byte_offset.wrapping_add(constant << riv.shift) / 32;
+                let handle = table_va + u64::from(table_offset) * 32;
+                if let Some(view) = crate::descriptor::view(handle)
+                    && let Some((title_va, len, dxgi_fmt, view_stride, is_raw)) = inspect_buffer_view(&view)
+                    && let Some(shadow) = crate::shadow::find(title_va, len.max(1))
+                {
+                    push_cand(
+                        &mut candidates,
+                        OmmGeomBuf {
+                            title_va,
+                            len_bytes: len.min(shadow.left(title_va)),
+                            dxgi_fmt,
+                            stride: view_stride,
+                            is_raw,
+                            host_va: shadow.gpu(title_va),
+                            shadow,
+                        },
+                    );
+                }
+            }
+            let max_slots = host.count();
+            let mut seen: Vec<u32> = Vec::new();
+            for r in self.roots_ref(false) {
+                let Root::Constants(c) = r else { continue };
+                for &w in c {
+                    if w == 0 || w >= max_slots || seen.contains(&w) {
+                        continue;
+                    }
+                    seen.push(w);
+                    if seen.len() > 24 {
+                        break;
+                    }
+                    if let Some(handle) = heap.handle(w)
+                        && let Some(view) = crate::descriptor::view(handle)
+                        && let Some((title_va, len, dxgi_fmt, view_stride, is_raw)) = inspect_buffer_view(&view)
+                        && let Some(shadow) = crate::shadow::find(title_va, len.max(1))
+                    {
+                        push_cand(
+                            &mut candidates,
+                            OmmGeomBuf {
+                                title_va,
+                                len_bytes: len.min(shadow.left(title_va)),
+                                dxgi_fmt,
+                                stride: view_stride,
+                                is_raw,
+                                host_va: shadow.gpu(title_va),
+                                shadow,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        static MESH_SEEN: AtomicU64 = AtomicU64::new(0);
+        if MESH_SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+            let summary: Vec<String> = candidates
+                .iter()
+                .take(6)
+                .map(|c| {
+                    format!(
+                        "{:#x}+{} fmt={} stride={} raw={}",
+                        c.title_va, c.len_bytes, c.dxgi_fmt, c.stride, c.is_raw
+                    )
+                })
+                .collect();
+            tracing::info!(
+                mesh = binding.is_mesh,
+                bufs = ?summary,
+                "LARP_RT_OMM_HOOK: mesh/vertexless geometry candidates"
+            );
+        }
+        if binding.is_mesh {
+            static MESH_CAND_SEEN: AtomicU64 = AtomicU64::new(0);
+            if MESH_CAND_SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                let summary: Vec<String> = candidates
+                    .iter()
+                    .take(6)
+                    .map(|c| {
+                        format!(
+                            "{:#x}+{} fmt={} stride={} raw={}",
+                            c.title_va, c.len_bytes, c.dxgi_fmt, c.stride, c.is_raw
+                        )
+                    })
+                    .collect();
+                tracing::info!(
+                    bufs = ?summary,
+                    "LARP_RT_OMM_HOOK: mesh geometry candidates"
+                );
+            }
+        }
+
+        // Plausibility-gated strict unambiguous 2-component UV search only.
+        let uv_match = candidates
+            .iter()
+            .filter(|c| plausible_uv_buf(c.dxgi_fmt, c.stride, c.len_bytes, true))
+            .find_map(|c| crate::pipeline::host::omm_uv_format(c.dxgi_fmt).map(|fmt| (c, fmt)));
+
+        if crate::rt_omm_bake::omm_diag() {
+            for c in &candidates {
+                crate::rt_omm_bake::note_observed_draw_buffer(
+                    c.title_va,
+                    c.len_bytes,
+                    c.dxgi_fmt,
+                    if c.is_raw { 0 } else { c.stride },
+                    binding.is_mesh,
+                );
+            }
+        }
+
+        let Some((uv_cand, uv_format)) = uv_match else {
+            if binding.is_mesh {
+                static MISSED_MESH_COUNT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if MISSED_MESH_COUNT.load(Ordering::Relaxed) < 12 {
+                    static MISSED_MESH: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
+                        std::sync::Mutex::new(None);
+                    let pso_key = p.pso.as_raw() as usize;
+                    let mut guard = MISSED_MESH.lock().unwrap_or_else(|e| e.into_inner());
+                    let seen = guard.get_or_insert_with(std::collections::HashSet::new);
+                    if seen.len() < 12 && seen.insert(pso_key) {
+                        MISSED_MESH_COUNT.store(seen.len(), Ordering::Relaxed);
+                        drop(guard);
+                        let ms_hash = p
+                            .stages
+                            .iter()
+                            .find(|s| s.translated().host.stage == larp_shader::HwStage::Ms)
+                            .map(|s| s.shader.hash.as_str())
+                            .unwrap_or("none");
+                        let summary: Vec<String> = candidates
+                            .iter()
+                            .take(6)
+                            .map(|c| {
+                                format!(
+                                    "{:#x}+{} fmt={} stride={} raw={}",
+                                    c.title_va, c.len_bytes, c.dxgi_fmt, c.stride, c.is_raw
+                                )
+                            })
+                            .collect();
+                        tracing::info!(
+                            ms_hash,
+                            geom_root_srvs = ?binding.geom_root_srvs,
+                            geom_tables = ?binding.geom_tables,
+                            stream_hdrs = binding.geom_meta.as_ref().map_or(0, |m| m.stream_headers.len()),
+                            candidates = ?summary,
+                            "LARP_RT_OMM_HOOK: missed mesh draw"
+                        );
+                    }
+                }
+            }
+            return;
+        };
+
+        if uv_format == larp_shader::emit::omm_bake::UvFormat::I16Snorm2 as u32 {
+            // Non-stream-header bindless/mesh buffers do not have a `vb[124]` quantization scale header.
+            return;
+        }
+        let Some(alpha) = self.resolve_ps_alpha_texture(p, binding, heap, host) else {
+            return;
+        };
+        let source_kind = if binding.is_mesh {
+            crate::rt_omm_bake::SourceKind::Mesh
+        } else {
+            crate::rt_omm_bake::SourceKind::Bindless
+        };
+        let uv_quant_scale = 1.0f32;
+        let uv_xform = [1.0f32, 1.0, 0.0, 0.0];
+        let alpha_channel = omm_alpha_channel_for_fmt(alpha.alpha_fmt);
+        let flags = 0u32;
+        let cutoff = DEFAULT_OMM_ALPHA_CUTOFF;
+        let generation = (alpha.alpha_key
+            ^ uv_cand.host_va
+            ^ (u64::from(uv_cand.stride) << 32)
+            ^ (u64::from(uv_format) << 48)
+            ^ (u64::from(alpha_channel) << 56)
+            ^ (u64::from(flags) << 60)
+            ^ u64::from(cutoff.to_bits()))
+            .max(1);
+        for pos in &candidates {
+            if candidates.len() >= 2 && pos.title_va == uv_cand.title_va {
+                continue;
+            }
+            if !plausible_pos_buf(
+                pos.title_va,
+                pos.len_bytes,
+                pos.stride,
+                pos.is_raw,
+                uv_cand.title_va,
+                uv_cand.len_bytes,
+                uv_cand.stride,
+            ) {
+                continue;
+            }
+            if crate::rt_omm_bake::has_vertex_source(pos.title_va, generation) {
+                p.omm_regs.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let pos_stride = if pos.is_raw { 0 } else { pos.stride };
+            let src = crate::rt_omm_bake::AlphaSource {
+                uv_gpu_va: uv_cand.host_va,
+                uv_buf_bytes: uv_cand.len_bytes,
+                uv_stride: uv_cand.stride,
+                uv_offset: 0,
+                uv_format,
+                srv_heap: alpha.srv_heap.clone(),
+                alpha_srv: alpha.alpha_srv,
+                cutoff,
+                alpha_channel,
+                flags,
+                level: larp_shader::emit::omm_bake::configured_level(),
+                format: larp_shader::emit::omm_bake::configured_format(),
+                uv_quant_scale,
+                uv_xform,
+                generation,
+                source_kind,
+                slot_check: alpha.slot_check.clone(),
+                uv_refresh: Some((std::sync::Arc::downgrade(&uv_cand.shadow), uv_cand.title_va)),
+                alpha_host_tex: alpha.alpha_host_tex.as_ref().map(std::sync::Arc::downgrade),
+                keep: if alpha.alpha_host_tex.is_none() {
+                    vec![alpha.alpha_res.clone()]
+                } else {
+                    Vec::new()
+                },
+            };
+            static MESH_REG: AtomicU64 = AtomicU64::new(0);
+            if MESH_REG.fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::info!(
+                    kind = if binding.is_mesh { "mesh" } else { "bindless" },
+                    key = format_args!("{:#x}", pos.title_va),
+                    span = pos.len_bytes,
+                    pos_stride,
+                    uv_va = format_args!("{:#x}", src.uv_gpu_va),
+                    uv_bytes = src.uv_buf_bytes,
+                    uv_stride = src.uv_stride,
+                    uv_fmt = src.uv_format,
+                    "LARP_RT_OMM_HOOK: source registered"
+                );
+            }
+            if crate::rt_omm_bake::register_vertex_span(pos.title_va, pos.len_bytes, pos_stride, src) {
+                p.omm_regs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn observe_rt_materials(&self, list: &HostList, p: &HostPipeline) {
+        use crate::rt_omm_bake::RtPassKind;
+        if !crate::rt_omm_bake::active() || !crate::rt_omm_bake::has_non_opaque_rehyd_blases() {
+            return;
+        }
+        fn rt_material_pass_slots(hash: &str) -> Option<(u32, RtPassKind, &'static [u32])> {
+            match hash {
+                "08e50a381bf0a55d" | "41d9434155880e8a" => {
+                    Some((144, RtPassKind::Reflection, &[32]))
+                }
+                "0fa0a1fcb90a8d21" => Some((144, RtPassKind::Reflection, &[24])),
+                "381ef16494cc782d" => Some((144, RtPassKind::Reflection, &[16, 24])),
+                "6d7fe7745ab9c6d8" | "8e5d070d8d4793ea" => {
+                    Some((144, RtPassKind::Reflection, &[8, 32]))
+                }
+                "07c93bfb77fecebb"
+                | "0e64f14fae060d04"
+                | "002e93a6cc2aa355"
+                | "96ccb14ef981fd85"
+                | "dbdbf36298727135" => Some((160, RtPassKind::Shadow, &[24])),
+                _ => None,
+            }
+        }
+        let Some((r_dword_off, pass_kind, tlas_dwords)) = p
+            .stages
+            .iter()
+            .find_map(|s| rt_material_pass_slots(s.shader.hash.as_str()))
+        else {
+            return;
+        };
+        crate::rt_omm_bake::note_rt_mat_obs();
+        let Some(&Root::Table(table0)) = self.compute.first() else {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        };
+        let Some(&Root::Table(table1)) = self.compute.get(1) else {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        };
+        let r_handle = table0.wrapping_add(u64::from(r_dword_off) * 4);
+        let Some(r_view) = crate::descriptor::view(r_handle) else {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        };
+        let Some((r_title_va, r_view_bytes)) = crate::descriptor::host::buffer_range(&r_view) else {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        };
+        let min_rec = crate::rt_omm_bake::RT_MATERIAL_RECORD_STRIDE as u64;
+        if r_title_va == 0 || r_view_bytes < min_rec {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        }
+        let Some(r_shadow) = crate::shadow::find(r_title_va, min_rec) else {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        };
+        let r_bytes = r_view_bytes.min(r_shadow.left(r_title_va));
+        if r_bytes < min_rec {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        }
+        let Some(heap) = self.heap_of(table0).or_else(|| {
+            self.heaps
+                .iter()
+                .filter(|&&h| h != 0)
+                .map(|&h| crate::descriptor::heap(h as This))
+                .find(|h| !h.samplers())
+        }) else {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        };
+        let Some(host) = heap.host() else {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        };
+        let Some(host_dev) = crate::host::host() else {
+            crate::rt_omm_bake::note_rt_mat_miss_r();
+            return;
+        };
+        let frame = crate::frame::current();
+
+        let mut resolve_material =
+            |parsed: &crate::rt_omm_bake::ParsedRtMaterial| -> Option<crate::rt_omm_bake::ResolvedRtMaterial> {
+                static REJ_ALPHA_LOG: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                static REJ_UV_LOG: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let log_alpha_rej = |alpha_slot: u32, reason: &'static str, fmt: u32, w: u64, h: u32, mips: u16| {
+                    crate::rt_omm_bake::note_rt_mat_rej_alpha();
+                    if REJ_ALPHA_LOG.load(Ordering::Relaxed) < 5
+                        && REJ_ALPHA_LOG.fetch_add(1, Ordering::Relaxed) < 5
+                    {
+                        tracing::info!(
+                            alpha_slot,
+                            reason,
+                            fmt,
+                            w,
+                            h,
+                            mips,
+                            "rt_mat_rej_alpha sample"
+                        );
+                    }
+                };
+                let log_uv_rej = |uv_hdr_slot: u32, reason: &'static str, uv_hdr_va: u64, uv_hdr_len: u64, hdr12: u32| {
+                    crate::rt_omm_bake::note_rt_mat_rej_uv();
+                    if REJ_UV_LOG.load(Ordering::Relaxed) < 5
+                        && REJ_UV_LOG.fetch_add(1, Ordering::Relaxed) < 5
+                    {
+                        tracing::info!(
+                            uv_hdr_slot,
+                            reason,
+                            uv_hdr_va = format_args!("{uv_hdr_va:#x}"),
+                            uv_hdr_len,
+                            hdr12 = format_args!("{hdr12:#x}"),
+                            "rt_mat_rej_uv sample"
+                        );
+                    }
+                };
+
+                if parsed.alpha_slot >= host.count() {
+                    log_alpha_rej(parsed.alpha_slot, "slot_oob", 0, 0, 0, 0);
+                    return None;
+                }
+                let (alpha_tex, _preferred) =
+                    match Self::probe_alpha_slot_checked(host, parsed.alpha_slot, None, heap) {
+                        Ok(ok) => ok,
+                        Err(fail) => {
+                            let (reason, fmt, w, h, mips) = match fail {
+                                AlphaProbeFail::NoHandle => ("no_handle", 0, 0, 0, 0),
+                                AlphaProbeFail::NoView => ("no_view", 0, 0, 0, 0),
+                                AlphaProbeFail::NotTex => ("not_tex", 0, 0, 0, 0),
+                                AlphaProbeFail::Unresident => ("unresident", 0, 0, 0, 0),
+                                AlphaProbeFail::Unready => ("unready", 0, 0, 0, 0),
+                                AlphaProbeFail::SrvDesc { fmt, w, h, mips } => ("srv_desc", fmt, w, h, mips),
+                                AlphaProbeFail::Small { fmt, w, h, mips } => ("small", fmt, w, h, mips),
+                                AlphaProbeFail::Classify { fmt, w, h, mips } => ("classify", fmt, w, h, mips),
+                            };
+                            log_alpha_rej(parsed.alpha_slot, reason, fmt, w, h, mips);
+                            return None;
+                        }
+                    };
+                let alpha_res_ptr = alpha_tex.alpha_res.as_raw() as usize;
+                let alpha_weak = alpha_tex.alpha_host_tex.as_ref().map(std::sync::Arc::downgrade);
+
+                let Some(uv_hdr_slot) = (parsed.uv_hdr_slot < host.count()).then_some(parsed.uv_hdr_slot) else {
+                    log_uv_rej(parsed.uv_hdr_slot, "slot_oob", 0, 0, 0);
+                    return None;
+                };
+                let Some(uv_handle) = heap.handle(uv_hdr_slot) else {
+                    log_uv_rej(uv_hdr_slot, "no_handle", 0, 0, 0);
+                    return None;
+                };
+                let Some(uv_view) = crate::descriptor::view(uv_handle) else {
+                    log_uv_rej(uv_hdr_slot, "no_view", 0, 0, 0);
+                    return None;
+                };
+                let Some((uv_hdr_va, uv_hdr_len)) = crate::descriptor::host::buffer_range(&uv_view) else {
+                    log_uv_rej(uv_hdr_slot, "no_buf", 0, 0, 0);
+                    return None;
+                };
+                if uv_hdr_va == 0 || uv_hdr_len < 16 {
+                    log_uv_rej(uv_hdr_slot, "short_buf", uv_hdr_va, uv_hdr_len, 0);
+                    return None;
+                }
+                let Some(hdr12) = uv_hdr_va.checked_add(12).and_then(Self::read_omm_u32_at) else {
+                    log_uv_rej(uv_hdr_slot, "hdr12", uv_hdr_va, uv_hdr_len, 0);
+                    return None;
+                };
+                let fmt_tag = hdr12 & 0xF;
+                let quant = if fmt_tag == 2 {
+                    None
+                } else {
+                    if uv_hdr_len < 128 {
+                        log_uv_rej(uv_hdr_slot, "short_buf", uv_hdr_va, uv_hdr_len, hdr12);
+                        return None;
+                    }
+                    let Some(qbits) = uv_hdr_va.checked_add(124).and_then(Self::read_omm_u32_at) else {
+                        log_uv_rej(uv_hdr_slot, "quant", uv_hdr_va, uv_hdr_len, hdr12);
+                        return None;
+                    };
+                    Some(f32::from_bits(qbits))
+                };
+                let Some((uv_format, uv_stride, uv_offset, uv_quant_scale)) =
+                    crate::rt_omm_bake::decode_uv_stream_header(hdr12, quant)
+                else {
+                    let reason = if quant.is_some_and(|q| !q.is_finite() || q <= 0.0) {
+                        "quant"
+                    } else {
+                        "hdr12"
+                    };
+                    log_uv_rej(uv_hdr_slot, reason, uv_hdr_va, uv_hdr_len, hdr12);
+                    return None;
+                };
+                let Some(uv_shadow) = crate::shadow::find(uv_hdr_va, uv_hdr_len.min(128)) else {
+                    log_uv_rej(uv_hdr_slot, "vbuf", uv_hdr_va, uv_hdr_len, hdr12);
+                    return None;
+                };
+                let uv_buf_bytes = uv_hdr_len.min(uv_shadow.left(uv_hdr_va));
+                let uv_gpu_va = uv_shadow.gpu(uv_hdr_va);
+                let uv_hdr_res_ptr = uv_shadow.buffer.as_raw() as usize;
+                let uv_refresh = std::sync::Arc::downgrade(&uv_shadow);
+                let srv_heap = host.heap.clone()?;
+
+                let key = crate::rt_omm_bake::ResolvedMaterialKey::from_parts(
+                    alpha_res_ptr,
+                    uv_hdr_res_ptr,
+                    uv_hdr_va,
+                    parsed,
+                );
+                Some(crate::rt_omm_bake::ResolvedRtMaterial {
+                    key,
+                    mat: *parsed,
+                    resources: Some(crate::rt_omm_bake::ResolvedRtResources {
+                        alpha_host_tex: alpha_weak,
+                        alpha_res: alpha_tex.alpha_host_tex.is_none().then_some(alpha_tex.alpha_res),
+                        alpha_srv: alpha_tex.alpha_srv,
+                        slot_check: alpha_tex.slot_check,
+                        srv_heap,
+                        uv_hdr_va,
+                        uv_gpu_va,
+                        uv_buf_bytes,
+                        uv_format,
+                        uv_stride,
+                        uv_offset,
+                        uv_quant_scale,
+                        uv_refresh,
+                    }),
+                })
+            };
+
+        let mut seen_tlas = [0u64; 2];
+        let mut seen_n = 0usize;
+        for &tlas_dword in tlas_dwords {
+            let tlas_handle = table1.wrapping_add(u64::from(tlas_dword) * 4);
+            let Some(tlas_title_va) = crate::descriptor::view(tlas_handle)
+                .as_ref()
+                .and_then(crate::bvh::structure_view)
+            else {
+                crate::rt_omm_bake::note_rt_mat_miss_tlas();
+                continue;
+            };
+            if tlas_title_va == 0 {
+                crate::rt_omm_bake::note_rt_mat_miss_tlas();
+                continue;
+            }
+            if seen_tlas[..seen_n].contains(&tlas_title_va) {
+                continue;
+            }
+            if seen_n < seen_tlas.len() {
+                seen_tlas[seen_n] = tlas_title_va;
+                seen_n += 1;
+            }
+            crate::rt_omm_bake::observe_rt_material_pass(
+                list,
+                &host_dev.device,
+                tlas_title_va,
+                r_title_va,
+                r_bytes,
+                &r_shadow,
+                frame,
+                pass_kind,
+                &mut resolve_material,
+            );
+        }
+    }
+
+    fn note_omm_compute_uavs(&self, p: &HostPipeline) {
+        if !crate::perf_flags::rt_omm_stream_hdr() || !crate::rt_omm_bake::active() {
+            return;
+        }
+        let Some(stage) = p.stages.first() else {
+            return;
+        };
+        let t = stage.translated();
+        if !t.used.iter().any(|u| u.kind == ResourceType::Uav) {
+            return;
+        }
+        thread_local! {
+            static LAST_UAVS: std::cell::RefCell<([(u64, u64, u64); 8], usize)> =
+                const { std::cell::RefCell::new(([(0, 0, 0); 8], 0)) };
+        }
+        let frame = crate::frame::current();
+        let record_uav = |base: u64, len: u64| {
+            if base == 0 || len < 4096 {
+                return;
+            }
+            let cur = (base, len, frame);
+            let hit = LAST_UAVS.with(|c| {
+                let mut st = c.borrow_mut();
+                if st.0.contains(&cur) {
+                    true
+                } else {
+                    let idx = st.1;
+                    st.0[idx] = cur;
+                    st.1 = (idx + 1) & 7;
+                    false
+                }
+            });
+            if hit {
+                return;
+            }
+            crate::rt_omm_bake::note_compute_uav_range(base, len);
+        };
+        for u in &t.used {
+            if u.kind != ResourceType::Uav {
+                continue;
+            }
+            match u.root {
+                RootType::Table => {
+                    if let Some(&Root::Table(table)) = self.compute.get(usize::from(u.slot))
+                        && let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                        && let Some((base, len)) = crate::descriptor::host::buffer_range(&view)
+                    {
+                        record_uav(base, len);
+                    }
+                }
+                RootType::Descriptor => {
+                    if let Some(&Root::View(va, _)) = self.compute.get(usize::from(u.slot))
+                        && let Some(shadow) = crate::shadow::find(va, 4096)
+                    {
+                        record_uav(va, shadow.left(va));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_omm_buf_range(
+        &self,
+        buf: &crate::pipeline::omm_meta::OmmBufSource,
+        heap: &crate::descriptor::Heap,
+    ) -> Option<(u64, u64)> {
+        use crate::pipeline::omm_meta::OmmBufSource;
+        match buf {
+            OmmBufSource::HeapFixed(slot) => {
+                let handle = heap.handle(*slot)?;
+                let view = crate::descriptor::view(handle)?;
+                crate::descriptor::host::buffer_range(&view)
+            }
+            OmmBufSource::TableFixed { root_param, byte_off } => {
+                let Some(&Root::Table(table_va)) = self.roots_ref(false).get(usize::from(*root_param)) else {
+                    return None;
+                };
+                let handle = table_va.checked_add(u64::from(*byte_off))?;
+                let view = crate::descriptor::view(handle)?;
+                crate::descriptor::host::buffer_range(&view)
+            }
+            OmmBufSource::RootView { slot } => {
+                let Some(&Root::View(va, _)) = self.roots_ref(false).get(usize::from(*slot)) else {
+                    return None;
+                };
+                let shadow = crate::shadow::find(va, 4)?;
+                Some((va, shadow.left(va)))
+            }
+        }
+    }
+
+    fn read_omm_bytes(addr: u64, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        let from = crate::pieces::readable(addr, dst.len() as u64, crate::pieces::Reader::Header);
+        if from != addr {
+            return crate::host::read_title(from as *const u8, dst);
+        }
+        if crate::pieces::holds(from, 1) {
+            return false;
+        }
+        if crate::regions::touches_owned(from as usize, dst.len()) {
+            return false;
+        }
+        crate::host::read_into(from as *const u8, dst)
+    }
+
+    fn read_omm_u32_at(addr: u64) -> Option<u32> {
+        let mut bytes = [0u8; 4];
+        Self::read_omm_bytes(addr, &mut bytes).then(|| u32::from_le_bytes(bytes))
+    }
+
+    fn read_omm_scalar_word(
+        &self,
+        spec: &crate::pipeline::omm_meta::OmmScalarWordSpec,
+        heap: &crate::descriptor::Heap,
+    ) -> Option<u32> {
+        use crate::pipeline::omm_meta::OmmWordLoc;
+        let raw = match &spec.src {
+            OmmWordLoc::RootConstant { slot, dword } => {
+                let Some(Root::Constants(c)) = self.roots_ref(false).get(usize::from(*slot)) else {
+                    return None;
+                };
+                c.get(*dword as usize).copied()?
+            }
+            OmmWordLoc::BufferDword { buf, byte_off } => {
+                let (base, len) = self.resolve_omm_buf_range(buf, heap)?;
+                let end = u64::from(*byte_off).checked_add(4)?;
+                if end > len {
+                    return None;
+                }
+                Self::read_omm_u32_at(base.checked_add(u64::from(*byte_off))?)?
+            }
+        };
+        Some(raw.wrapping_shl(u32::from(spec.shift)) & spec.mask)
+    }
+
+    fn probe_heap_alpha_candidate(
+        slot: u32,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        fallback: &mut Option<OmmAlphaTex>,
+    ) -> Option<OmmAlphaTex> {
+        if slot == 0 || slot >= host.count() {
+            return None;
+        }
+        let (tex, preferred) = Self::probe_alpha_slot(host, slot, None, heap)?;
+        if preferred {
+            Some(tex)
+        } else {
+            if fallback.is_none() {
+                *fallback = Some(tex);
+            }
+            None
+        }
+    }
+
+    fn resolve_ps_alpha_kill_tables(
+        &self,
+        binding: &crate::pipeline::host::OmmHookBinding,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        fallback: &mut Option<OmmAlphaTex>,
+    ) -> Option<OmmAlphaTex> {
+        let ps_meta = binding.ps_meta.as_ref()?;
+        for &(root_param, table_off) in &ps_meta.kill_table_textures {
+            let Some(&Root::Table(table_va)) = self.roots_ref(false).get(usize::from(root_param)) else {
+                continue;
+            };
+            let handle = table_va + u64::from(table_off) * 32;
+            let Some(title_slot) = heap.index(handle) else { continue };
+            if let Some((tex, preferred)) = Self::probe_alpha_slot(host, title_slot, Some(handle), heap) {
+                if preferred {
+                    return Some(tex);
+                }
+                if fallback.is_none() {
+                    *fallback = Some(tex);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_ps_alpha_from_meta(
+        &self,
+        binding: &crate::pipeline::host::OmmHookBinding,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        fallback: &mut Option<OmmAlphaTex>,
+    ) -> Option<OmmAlphaTex> {
+        use crate::pipeline::omm_meta::OmmPsSlotSource;
+        let ps_meta = binding.ps_meta.as_ref()?;
+        for src in &ps_meta.heap_slot_sources {
+            let slot = match src {
+                OmmPsSlotSource::FixedHeapSlot(s) => Some(*s),
+                OmmPsSlotSource::Word(wspec) => self.read_omm_scalar_word(wspec, heap),
+                OmmPsSlotSource::IndexedTableSrv {
+                    buf,
+                    record_stride,
+                    field_byte_off,
+                    index,
+                } => {
+                    let Some(idx_val) = self.read_omm_scalar_word(index, heap) else {
+                        continue;
+                    };
+                    let Some((base, len)) = self.resolve_omm_buf_range(buf, heap) else {
+                        continue;
+                    };
+                    let Some(byte_off) = u64::from(idx_val)
+                        .checked_mul(u64::from(*record_stride))
+                        .and_then(|o| o.checked_add(u64::from(*field_byte_off)))
+                    else {
+                        continue;
+                    };
+                    if byte_off.saturating_add(4) > len {
+                        continue;
+                    }
+                    base.checked_add(byte_off).and_then(Self::read_omm_u32_at)
+                }
+            };
+            if let Some(slot) = slot
+                && let Some(tex) = Self::probe_heap_alpha_candidate(slot, heap, host, fallback)
+            {
+                return Some(tex);
+            }
+        }
+        None
+    }
+
+    fn resolve_ps_alpha_from_srv_tables(
+        &self,
+        binding: &crate::pipeline::host::OmmHookBinding,
+        cbv_words: &[u32],
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        fallback: &mut Option<OmmAlphaTex>,
+    ) -> Option<OmmAlphaTex> {
+        let (first, end) = bake_record_range(cbv_words)?;
+        let meta = binding.ps_meta.as_ref()?;
+        let max_slots = host.count();
+        let mut seen: Vec<u32> = Vec::with_capacity(48);
+
+        for h in &meta.kill_srv_tables {
+            if !h.feeds_kill || h.field_byte_offsets.is_empty() || h.stride < 4 {
+                continue;
+            }
+            let Some(&Root::Table(table_va)) = self.roots_ref(false).get(usize::from(h.root_param)) else {
+                continue;
+            };
+            let Some(view) = crate::descriptor::view(table_va + u64::from(h.table_offset) * 32) else {
+                continue;
+            };
+            let Some((addr, len)) = crate::descriptor::host::buffer_range(&view) else {
+                continue;
+            };
+            if u64::from(end) * u64::from(h.stride) > len {
+                continue;
+            }
+            for rec in first..end {
+                for &foff in &h.field_byte_offsets {
+                    let off = u64::from(rec) * u64::from(h.stride) + u64::from(foff);
+                    if off + 4 > len {
+                        continue;
+                    }
+                    if let Some(w) = Self::read_omm_u32_at(addr + off)
+                        && w > 0
+                        && w < max_slots
+                        && !seen.contains(&w)
+                    {
+                        seen.push(w);
+                        if let Some(tex) = Self::probe_heap_alpha_candidate(w, heap, host, fallback) {
+                            return Some(tex);
+                        }
+                        if seen.len() >= 48 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn capture_stream_header_omm_source(
+        &self,
+        p: &HostPipeline,
+        binding: &crate::pipeline::host::OmmHookBinding,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+    ) -> bool {
+        if !crate::perf_flags::rt_omm_stream_hdr() {
+            return false;
+        }
+        let Some(geom_meta) = binding.geom_meta.as_ref() else {
+            return false;
+        };
+        if geom_meta.stream_headers.is_empty() {
+            return false;
+        }
+        let mut best_uv: Option<(
+            u64,
+            u64,
+            std::sync::Arc<crate::shadow::Shadow>,
+            u64,
+            u64,
+            u32,
+            u32,
+            Option<(u64, u64, u32)>,
+        )> = None;
+        let mut first_diag: Option<(u8, u64, bool, Option<u32>, usize, Vec<String>, Option<String>)> = None;
+        for sh in &geom_meta.stream_headers {
+            let Some(&Root::View(root_va, _)) = self.roots_ref(false).get(usize::from(sh.root_srv_slot)) else {
+                continue;
+            };
+            if crate::rt_omm_bake::omm_diag()
+                && let Some(root_shadow) = crate::shadow::find(root_va, 4)
+            {
+                crate::rt_omm_bake::note_observed_draw_buffer(
+                    root_va,
+                    root_shadow.left(root_va),
+                    39,
+                    4,
+                    binding.is_mesh,
+                );
+            }
+            let max_hdr_byte = sh
+                .uv_streams
+                .iter()
+                .map(|u| u.hdr_byte)
+                .chain(sh.pos_hdr_byte)
+                .chain(sh.pos_hdr_byte.map(|_| 12u32))
+                .max()
+                .unwrap_or(0);
+            let need_bytes = (max_hdr_byte as usize).saturating_add(4);
+            if need_bytes == 0 || need_bytes > 512 {
+                continue;
+            }
+            let mut hdr_buf = vec![0u8; need_bytes];
+            let read_ok = Self::read_omm_bytes(root_va, &mut hdr_buf);
+            if !read_ok {
+                if binding.is_mesh && first_diag.is_none() {
+                    first_diag = Some((
+                        sh.root_srv_slot,
+                        root_va,
+                        false,
+                        sh.pos_hdr_byte,
+                        sh.uv_streams.len(),
+                        Vec::new(),
+                        None,
+                    ));
+                }
+                continue;
+            }
+            let read_hdr_u32 = |byte_off: u32| -> Option<u32> {
+                let at = byte_off as usize;
+                hdr_buf
+                    .get(at..at + 4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            };
+            let pos0 = sh.pos_hdr_byte.and_then(|hb| {
+                let word = read_hdr_u32(hb)?;
+                let (p_stride, p_off) = crate::pipeline::omm_meta::decode_stream_header_word(word);
+                if p_stride == 0 {
+                    return None;
+                }
+                let p_va = root_va.checked_add(p_off)?.checked_add(u64::from(sh.pos_elem_offset))?;
+                let p_shadow = crate::shadow::find(p_va, u64::from(p_stride))?;
+                Some((p_va, p_shadow.left(p_va), p_stride))
+            });
+            if binding.is_mesh && first_diag.is_none() {
+                let words: Vec<String> = hdr_buf
+                    .chunks_exact(4)
+                    .take(8)
+                    .map(|w| format!("{:#010x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                    .collect();
+                let pos0_fmt = pos0.map(|(va, left, stride)| format!("{va:#x}+{left} stride={stride}"));
+                first_diag = Some((
+                    sh.root_srv_slot,
+                    root_va,
+                    true,
+                    sh.pos_hdr_byte,
+                    sh.uv_streams.len(),
+                    words,
+                    pos0_fmt,
+                ));
+            }
+            if crate::rt_omm_bake::omm_diag()
+                && let Some((p_va, p_left, p_stride)) = pos0
+            {
+                crate::rt_omm_bake::note_observed_draw_buffer(
+                    p_va,
+                    p_left,
+                    0,
+                    p_stride,
+                    binding.is_mesh,
+                );
+            }
+            for uv_spec in &sh.uv_streams {
+                let Some(uv_word) = read_hdr_u32(uv_spec.hdr_byte) else {
+                    continue;
+                };
+                let (uv_stride, uv_off) = crate::pipeline::omm_meta::decode_stream_header_word(uv_word);
+                if uv_stride == 0 {
+                    continue;
+                }
+                let uv_fmt = if uv_stride >= 8 {
+                    uv_spec.fmt_8b
+                } else if uv_stride == 4 {
+                    uv_spec.fmt_4b
+                } else {
+                    None
+                };
+                let Some(uv_fmt) = uv_fmt else {
+                    continue;
+                };
+                let uv_fmt_u32 = uv_fmt as u32;
+                let uv_elem_bytes = if uv_fmt_u32 == larp_shader::emit::omm_bake::UvFormat::F32x2 as u32 {
+                    8u64
+                } else {
+                    4u64
+                };
+                let Some(uv_title_va) = root_va
+                    .checked_add(uv_off)
+                    .and_then(|v| v.checked_add(u64::from(uv_spec.uv_offset)))
+                else {
+                    continue;
+                };
+                let Some(uv_shadow) = crate::shadow::find(uv_title_va, uv_elem_bytes) else {
+                    continue;
+                };
+                let uv_left = uv_shadow.left(uv_title_va);
+                if uv_left < u64::from(uv_stride).max(uv_elem_bytes) {
+                    continue;
+                }
+                let uv_host_va = uv_shadow.gpu(uv_title_va);
+                best_uv = Some((root_va, uv_title_va, uv_shadow, uv_host_va, uv_left, uv_stride, uv_fmt_u32, pos0));
+                break;
+            }
+            if best_uv.is_none()
+                && sh.uv_streams.is_empty()
+                && let Some((pos_va, pos_left, pos_stride)) = pos0
+                && let Some(word12) = read_hdr_u32(12)
+            {
+                let (uv_stride, uv_off) = crate::pipeline::omm_meta::decode_stream_header_word(word12);
+                let pos_off = pos_va.saturating_sub(root_va);
+                let nibble = word12 & 0xf;
+                let uv_fmt = if uv_stride == 8 && nibble == 2 {
+                    Some(larp_shader::emit::omm_bake::UvFormat::F32x2)
+                } else if uv_stride == 4 && nibble != 2 {
+                    Some(larp_shader::emit::omm_bake::UvFormat::I16Snorm2)
+                } else {
+                    None
+                };
+                if let Some(uv_fmt) = uv_fmt
+                    && uv_off >= 128
+                    && uv_off != pos_off
+                    && let Some(uv_title_va) = root_va.checked_add(uv_off)
+                {
+                    let uv_fmt_u32 = uv_fmt as u32;
+                    let uv_elem_bytes = if uv_fmt_u32 == larp_shader::emit::omm_bake::UvFormat::F32x2 as u32 {
+                        8u64
+                    } else {
+                        4u64
+                    };
+                    if let Some(uv_shadow) = crate::shadow::find(uv_title_va, uv_elem_bytes) {
+                        let uv_left = uv_shadow.left(uv_title_va);
+                        let min_verts = if uv_title_va > pos_va && pos_stride > 0 && uv_title_va - pos_va <= pos_left {
+                            ((uv_title_va - pos_va) / u64::from(pos_stride)).max(3)
+                        } else {
+                            3
+                        };
+                        if uv_left >= u64::from(uv_stride).max(uv_elem_bytes).saturating_mul(min_verts) {
+                            let uv_host_va = uv_shadow.gpu(uv_title_va);
+                            best_uv = Some((
+                                root_va,
+                                uv_title_va,
+                                uv_shadow,
+                                uv_host_va,
+                                uv_left,
+                                uv_stride,
+                                uv_fmt_u32,
+                                pos0,
+                            ));
+                        }
+                    }
+                }
+            }
+            if best_uv.is_some() {
+                break;
+            }
+        }
+
+        let Some((uv_header_va, uv_title_va, uv_shadow, uv_host_va, uv_left, uv_stride, uv_format, pos0)) = best_uv else {
+            if binding.is_mesh
+                && let Some((slot, root_va, read_ok, pos_hdr_byte, uv_streams_len, words, pos0_fmt)) = first_diag
+            {
+                static SH_MISS_COUNT: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                if SH_MISS_COUNT.load(Ordering::Relaxed) < 8 {
+                    static SH_MISS_SEEN: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
+                        std::sync::Mutex::new(None);
+                    let pso_key = p.pso.as_raw() as usize;
+                    let mut guard = SH_MISS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    let seen = guard.get_or_insert_with(std::collections::HashSet::new);
+                    if seen.len() < 8 && seen.insert(pso_key) {
+                        SH_MISS_COUNT.store(seen.len(), Ordering::Relaxed);
+                        drop(guard);
+                        let ms_hash = p
+                            .stages
+                            .iter()
+                            .find(|s| s.translated().host.stage == larp_shader::HwStage::Ms)
+                            .map(|s| s.shader.hash.as_str())
+                            .unwrap_or("none");
+                        tracing::info!(
+                            ms_hash,
+                            slot,
+                            root_va = format_args!("{root_va:#x}"),
+                            read_ok,
+                            pos_hdr_byte = ?pos_hdr_byte,
+                            uv_streams_len,
+                            words = ?words,
+                            pos0 = ?pos0_fmt,
+                            "LARP_RT_OMM_HOOK: mesh stream-hdr decode miss"
+                        );
+                    }
+                }
+            }
+            return false;
+        };
+        let Some(alpha) = self.resolve_ps_alpha_texture(p, binding, heap, host) else {
+            let ps_hash = p
+                .stages
+                .iter()
+                .find(|s| s.translated().host.stage == larp_shader::HwStage::Ps)
+                .map(|s| s.shader.hash.as_str())
+                .unwrap_or("none");
+            let should_log = {
+                static SEEN_PS: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+                    std::sync::Mutex::new(None);
+                let mut guard = SEEN_PS.lock().unwrap_or_else(|e| e.into_inner());
+                let seen = guard.get_or_insert_with(std::collections::HashSet::new);
+                seen.len() < 64 && seen.insert(ps_hash.to_owned())
+            };
+            if should_log {
+                let pos0_fmt = pos0.map(|(va, left, stride)| format!("{va:#x}+{left} stride={stride}"));
+                tracing::info!(
+                    mesh = binding.is_mesh,
+                    ps_hash,
+                    pos0 = ?pos0_fmt,
+                    uv_title_va = format_args!("{uv_title_va:#x}"),
+                    "LARP_RT_OMM_HOOK: stream-hdr draw has no PS alpha texture"
+                );
+            }
+            return false;
+        };
+
+        let mut skinned_entries: Vec<(u64, u64, u32, Option<u64>)> = Vec::new();
+        for sp in &geom_meta.skinned_positions {
+            let Some((buf_base, buf_len)) = self.resolve_omm_buf_range(&sp.buf, heap) else {
+                continue;
+            };
+            let off = match &sp.offset {
+                Some(expr) => {
+                    let word_off = match &expr.word {
+                        Some(ws) => match self.read_omm_scalar_word(ws, heap) {
+                            Some(w) => u64::from(w),
+                            None => continue,
+                        },
+                        None => 0,
+                    };
+                    word_off.saturating_add(expr.add)
+                }
+                None => 0,
+            };
+            if off >= buf_len {
+                continue;
+            }
+            let Some(skinned_va) = buf_base.checked_add(off) else {
+                continue;
+            };
+            let max_rem = buf_len - off;
+            let static_cap = pos0
+                .and_then(|(pva, _, pstride)| {
+                    (uv_title_va > pva && pstride > 0)
+                        .then(|| ((uv_title_va - pva) / u64::from(pstride)).saturating_mul(12))
+                })
+                .unwrap_or_else(|| (uv_left / u64::from(uv_stride)).min(65_536).saturating_mul(12));
+            let skinned_span = static_cap.max(12).min(max_rem);
+            if crate::rt_omm_bake::omm_diag() {
+                crate::rt_omm_bake::note_observed_draw_buffer(
+                    skinned_va,
+                    skinned_span,
+                    0,
+                    12,
+                    binding.is_mesh,
+                );
+            }
+            let uav_seq = crate::rt_omm_bake::recent_compute_uav_seq(buf_base, buf_len);
+            if !skinned_entries.iter().any(|&(k, _, _, _)| k == skinned_va) {
+                skinned_entries.push((skinned_va, skinned_span, 12, uav_seq));
+            }
+        }
+        let max_uav_seq = skinned_entries.iter().filter_map(|e| e.3).max();
+
+        let mut pos_keys: Vec<(u64, u64, u32)> = Vec::new();
+        if !skinned_entries.is_empty() {
+            for (va, span, stride, seq) in skinned_entries {
+                if max_uav_seq.is_none() || seq == max_uav_seq {
+                    pos_keys.push((va, span, stride));
+                }
+            }
+        }
+        if let Some((pos_va, pos_left, pos_stride)) = pos0 {
+            let pos_span = if uv_title_va > pos_va && uv_title_va - pos_va <= pos_left {
+                (uv_title_va - pos_va).min(4 << 20)
+            } else {
+                pos_left.min(2 << 20)
+            };
+            if !pos_keys.iter().any(|&(k, _, _)| k == pos_va) {
+                pos_keys.push((pos_va, pos_span, pos_stride));
+            }
+        }
+        if pos_keys.is_empty() {
+            return false;
+        }
+
+        let uv_quant_scale = if uv_format == larp_shader::emit::omm_bake::UvFormat::I16Snorm2 as u32 {
+            let Some(scale) = uv_header_va
+                .checked_add(124)
+                .and_then(Self::read_omm_u32_at)
+                .map(f32::from_bits)
+                .filter(|s| s.is_finite() && *s > 0.0)
+            else {
+                return true;
+            };
+            scale
+        } else {
+            1.0f32
+        };
+        let uv_xform = [1.0f32, 1.0, 0.0, 0.0];
+        let alpha_channel = omm_alpha_channel_for_fmt(alpha.alpha_fmt);
+        let flags = 0u32;
+        let cutoff = DEFAULT_OMM_ALPHA_CUTOFF;
+
+        let source_kind = if binding.is_mesh {
+            crate::rt_omm_bake::SourceKind::Mesh
+        } else {
+            crate::rt_omm_bake::SourceKind::Bindless
+        };
+        let generation = (alpha.alpha_key
+            ^ uv_host_va
+            ^ (u64::from(uv_stride) << 32)
+            ^ (u64::from(uv_format) << 48)
+            ^ (u64::from(alpha_channel) << 56)
+            ^ (u64::from(flags) << 60)
+            ^ u64::from(uv_quant_scale.to_bits())
+            ^ u64::from(cutoff.to_bits()))
+            .max(1);
+
+        for (pos_va, pos_span, pos_stride) in pos_keys {
+            if crate::rt_omm_bake::has_vertex_source(pos_va, generation) {
+                p.omm_regs.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let src = crate::rt_omm_bake::AlphaSource {
+                uv_gpu_va: uv_host_va,
+                uv_buf_bytes: uv_left,
+                uv_stride,
+                uv_offset: 0,
+                uv_format,
+                srv_heap: alpha.srv_heap.clone(),
+                alpha_srv: alpha.alpha_srv,
+                cutoff,
+                alpha_channel,
+                flags,
+                level: larp_shader::emit::omm_bake::configured_level(),
+                format: larp_shader::emit::omm_bake::configured_format(),
+                uv_quant_scale,
+                uv_xform,
+                generation,
+                source_kind,
+                slot_check: alpha.slot_check.clone(),
+                uv_refresh: Some((std::sync::Arc::downgrade(&uv_shadow), uv_title_va)),
+                alpha_host_tex: alpha.alpha_host_tex.as_ref().map(std::sync::Arc::downgrade),
+                keep: if alpha.alpha_host_tex.is_none() {
+                    vec![alpha.alpha_res.clone()]
+                } else {
+                    Vec::new()
+                },
+            };
+            static STREAM_REG: AtomicU64 = AtomicU64::new(0);
+            if STREAM_REG.fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::info!(
+                    kind = if binding.is_mesh { "mesh" } else { "bindless" },
+                    mode = "stream-hdr",
+                    key = format_args!("{pos_va:#x}"),
+                    span = pos_span,
+                    pos_stride,
+                    uv_va = format_args!("{:#x}", src.uv_gpu_va),
+                    uv_bytes = src.uv_buf_bytes,
+                    uv_stride = src.uv_stride,
+                    uv_fmt = src.uv_format,
+                    alpha_fmt = alpha.alpha_fmt,
+                    alpha_dims = format_args!("{}x{}", alpha.alpha_w, alpha.alpha_h),
+                    "LARP_RT_OMM_HOOK: source registered"
+                );
+            }
+            if crate::rt_omm_bake::register_vertex_span(pos_va, pos_span, pos_stride, src) {
+                p.omm_regs.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        true
+    }
+}
+
+fn inspect_buffer_view(view: &View) -> Option<(u64, u64, u32, u32, bool)> {
+    let (va, len) = crate::descriptor::host::buffer_range(view)?;
+    let words: &[u32] = match view {
+        View::Shader(_, Some(desc)) => desc,
+        View::Placed(false, resource, desc) if resource[0] == 1 => &desc[..10],
+        _ => return None,
+    };
+    let mut w = [0u32; 10];
+    w.copy_from_slice(words);
+    w[0] = crate::resource::pc_format(w[0]);
+    // SAFETY: 40-byte `D3D12_SHADER_RESOURCE_VIEW_DESC` layout matching `descriptor::host::srv_desc`.
+    let desc: D3D12_SHADER_RESOURCE_VIEW_DESC =
+        unsafe { std::ptr::from_ref(&w).cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned() };
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+        return None;
+    }
+    // SAFETY: checked `ViewDimension == D3D12_SRV_DIMENSION_BUFFER`.
+    let buf = unsafe { desc.Anonymous.Buffer };
+    let is_raw = (buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) != 0;
+    let dxgi_fmt = desc.Format.0 as u32;
+    let stride = if buf.StructureByteStride > 0 {
+        buf.StructureByteStride
+    } else if is_raw {
+        4
+    } else {
+        crate::resource::element(dxgi_fmt).map_or(0, |(b, _)| b as u32)
+    };
+    Some((va, len, dxgi_fmt, stride, is_raw))
+}
+
+#[cfg(test)]
+mod omm_view_tests {
+    use super::inspect_buffer_view;
+    use crate::descriptor::View;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    fn placed_srv_view(
+        base_va: u64,
+        fmt: DXGI_FORMAT,
+        first_elem: u64,
+        num_elems: u32,
+        stride: u32,
+        raw: bool,
+    ) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first_elem,
+                    NumElements: num_elems,
+                    StructureByteStride: stride,
+                    Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
+                },
+            },
+        };
+        let mut words = [0u32; 16];
+        // SAFETY: 40-byte read of `D3D12_SHADER_RESOURCE_VIEW_DESC` into first 10 dwords.
+        let src = unsafe { std::slice::from_raw_parts(std::ptr::from_ref(&desc).cast::<u32>(), 10) };
+        words[..10].copy_from_slice(src);
+        words[10] = base_va as u32;
+        words[11] = (base_va >> 32) as u32;
+        View::Placed(false, resource, words)
+    }
+
+    #[test]
+    fn inspect_buffer_view_decodes_typed_structured_and_raw_srvs() {
+        let base = 0x7000_1000u64;
+        let uv_view = placed_srv_view(base, DXGI_FORMAT_R16G16_UNORM, 10, 100, 0, false);
+        assert_eq!(
+            inspect_buffer_view(&uv_view),
+            Some((base + 40, 400, DXGI_FORMAT_R16G16_UNORM.0 as u32, 4, false))
+        );
+        let pos_view = placed_srv_view(base, DXGI_FORMAT_UNKNOWN, 2, 64, 12, false);
+        assert_eq!(
+            inspect_buffer_view(&pos_view),
+            Some((base + 24, 768, DXGI_FORMAT_UNKNOWN.0 as u32, 12, false))
+        );
+        let raw_view = placed_srv_view(base, DXGI_FORMAT_R32_TYPELESS, 8, 256, 0, true);
+        assert_eq!(
+            inspect_buffer_view(&raw_view),
+            Some((base + 32, 1024, DXGI_FORMAT_R32_TYPELESS.0 as u32, 4, true))
+        );
+    }
+
+    #[test]
+    fn plausible_uv_and_pos_reject_junk_pairs() {
+        use super::{plausible_pos_buf, plausible_uv_buf};
+        let big = crate::rt_omm_bake::MAX_SPAN_BYTES + 4096;
+        assert!(plausible_uv_buf(35, 4, 2048, true));
+        assert!(!plausible_uv_buf(10, 8, 2048, true));
+        assert!(plausible_uv_buf(10, 8, 2048, false));
+        assert!(!plausible_uv_buf(35, 8, 8, true));
+        assert!(!plausible_uv_buf(35, 8, 16, true));
+        assert!(!plausible_uv_buf(35, 3, 2048, true));
+        assert!(!plausible_uv_buf(35, 8, big, true));
+        assert!(!plausible_pos_buf(0x2098_0000, 182 << 20, 0, true, 0x4dab_d0a40, 2048, 8));
+        assert!(!plausible_pos_buf(0x5000_0000, 65536, 2048, false, 0x4dab_d0a40, 2048, 8));
+        assert!(!plausible_pos_buf(0x5000_0000, 12 * 1024, 12, false, 0x4dab_d0a40, 2048, 8));
+        assert!(!plausible_pos_buf(0x4dab_d0a40, 2048, 12, false, 0x4dab_d0a40, 2048, 8));
+        assert!(plausible_pos_buf(0x5000_0000, 12 * 256, 12, false, 0x4dab_d0a40, 2048, 8));
+        assert!(!plausible_pos_buf(0x5000_0000, 1 << 20, 0, true, 0x4dab_d0a40, 2048, 8));
+        assert!(!plausible_pos_buf(0x5000_0000, 68, 0, true, 0x4dab_d0a40, 2048, 8));
+        assert!(plausible_pos_buf(0x5000_0000, 12 * 256, 0, true, 0x4dab_d0a40, 2048, 8));
+    }
+
+    #[test]
+    fn omm_try_guard_skips_unresident_textures() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use super::{OMM_SAW_UNRESIDENT, OMM_SEEN, OmmTryGuard};
+        let tries = AtomicU32::new(0);
+        let regs = AtomicU32::new(0);
+        let sig = 0x1234_5679u64;
+        OMM_SEEN.with(|t| t.borrow_mut()[(sig as usize) & ((1 << 14) - 1)] = (sig, 42));
+        OMM_SAW_UNRESIDENT.set(true);
+        {
+            let _g = OmmTryGuard { tries: &tries, regs: &regs, regs_before: 0, sig };
+        }
+        assert_eq!(tries.load(Ordering::Relaxed), 0);
+        OMM_SEEN.with(|t| assert_eq!(t.borrow()[(sig as usize) & ((1 << 14) - 1)], (0, 0)));
+        OMM_SAW_UNRESIDENT.set(false);
+        {
+            let _g = OmmTryGuard { tries: &tries, regs: &regs, regs_before: 0, sig };
+        }
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        OMM_SAW_UNRESIDENT.set(false);
+        {
+            let _g = OmmTryGuard { tries: &tries, regs: &regs, regs_before: 0, sig };
+            regs.fetch_add(1, Ordering::Relaxed);
+        }
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn classify_omm_alpha_tex_filters_rts_uavs_and_hdr_formats() {
+        use crate::draw::State;
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, DXGI_FORMAT_R8G8B8A8_UNORM),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            Some(false)
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_BC6H_UF16),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_BC5_UNORM),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R8G8_UNORM),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R16G16_FLOAT),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R11G11B10_FLOAT),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_B5G6R5_UNORM),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R16_UNORM),
+            Some(false)
+        );
+        assert_eq!(super::omm_alpha_channel_for_fmt(DXGI_FORMAT_R16_UNORM.0 as u32), 0);
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_BC3_UNORM),
+            Some(true)
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_BC7_UNORM),
+            Some(true)
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R8G8B8A8_UNORM),
+            Some(true)
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R32_FLOAT),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R16_FLOAT),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R32_UINT),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R16_UINT),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R8_UINT),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_D32_FLOAT),
+            None
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_BC4_UNORM),
+            Some(false)
+        );
+        assert_eq!(
+            State::classify_omm_alpha_tex(D3D12_RESOURCE_FLAG_NONE, DXGI_FORMAT_R8_UNORM),
+            Some(false)
+        );
+
+        let base_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 128,
+            Height: 72,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert_eq!(State::classify_omm_alpha_desc(&base_desc), None);
+        let mut single_mip_square = base_desc;
+        single_mip_square.Width = 256;
+        single_mip_square.Height = 256;
+        assert_eq!(State::classify_omm_alpha_desc(&single_mip_square), Some(false));
+        let mut mipmapped_rgba = base_desc;
+        mipmapped_rgba.MipLevels = 4;
+        assert_eq!(State::classify_omm_alpha_desc(&mipmapped_rgba), Some(true));
+        let mut bc3_single = base_desc;
+        bc3_single.Format = DXGI_FORMAT_BC3_UNORM;
+        assert_eq!(State::classify_omm_alpha_desc(&bc3_single), Some(true));
+
+        let mut vt_cache = base_desc;
+        vt_cache.Width = 5808;
+        vt_cache.Height = 5808;
+        vt_cache.MipLevels = 1;
+        vt_cache.Format = DXGI_FORMAT_BC1_UNORM;
+        assert_eq!(State::classify_omm_alpha_desc(&vt_cache), None);
+
+        let mut pot_1024 = vt_cache;
+        pot_1024.Width = 1024;
+        pot_1024.Height = 1024;
+        assert_eq!(State::classify_omm_alpha_desc(&pot_1024), Some(true));
+
+        let mut pot_2048 = vt_cache;
+        pot_2048.Width = 2048;
+        pot_2048.Height = 2048;
+        assert_eq!(State::classify_omm_alpha_desc(&pot_2048), Some(true));
+
+        assert_eq!(super::omm_alpha_channel_for_fmt(DXGI_FORMAT_R8_UNORM.0 as u32), 0);
+        assert_eq!(super::omm_alpha_channel_for_fmt(DXGI_FORMAT_BC4_UNORM.0 as u32), 0);
+        assert_eq!(super::omm_alpha_channel_for_fmt(DXGI_FORMAT_BC3_UNORM.0 as u32), 3);
+        assert_eq!(super::omm_alpha_channel_for_fmt(DXGI_FORMAT_BC7_UNORM.0 as u32), 3);
+        assert!((super::DEFAULT_OMM_ALPHA_CUTOFF - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn read_omm_bytes_reads_local_bytes_and_empty_slice() {
+        use crate::draw::State;
+        let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut out = [0u8; 8];
+        assert!(State::read_omm_bytes(payload.as_ptr() as u64, &mut out));
+        assert_eq!(out, payload);
+        let mut empty = [];
+        assert!(State::read_omm_bytes(0, &mut empty));
     }
 }

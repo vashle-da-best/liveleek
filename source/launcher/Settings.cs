@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -8,9 +8,24 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 
-#if WALLABY1324
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3.29.wallaby")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.29.0")]
+#if BUNNY1343
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.43.bunny")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.43.0")]
+#elif WALLABY1328
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.42.bunny")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.42.0")]
+#elif WALLABY1327
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.33.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.33.0")]
+#elif WALLABY1326
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.32.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.32.0")]
+#elif WALLABY1325
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.31.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.31.0")]
+#elif WALLABY1324
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.30.wallaby")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.30.0")]
 #elif WALLABY1323
 [assembly: System.Reflection.AssemblyInformationalVersion("1.3.23.wallaby")]
 [assembly: System.Reflection.AssemblyFileVersion("1.3.23.0")]
@@ -228,8 +243,18 @@ using System.Xml;
 
 namespace Liveleek {
     internal static class BuildIdentity {
-#if WALLABY1324
-        internal const string Version="1.3.29.wallaby";
+#if BUNNY1343
+        internal const string Version="1.3.43.bunny";
+#elif WALLABY1328
+        internal const string Version="1.3.42.bunny";
+#elif WALLABY1327
+        internal const string Version="1.3.33.wallaby";
+#elif WALLABY1326
+        internal const string Version="1.3.32.wallaby";
+#elif WALLABY1325
+        internal const string Version="1.3.31.wallaby";
+#elif WALLABY1324
+        internal const string Version="1.3.30.wallaby";
 #elif WALLABY1323
         internal const string Version="1.3.23.wallaby";
 #elif WALLABY1322
@@ -450,7 +475,7 @@ namespace Liveleek {
             Dlss = "bin/dlss"; Fsr = "bin/fsr"; Controls = "controls.ini";
             CheckUpdates = true; SkippedUpdate = "";
             StreamBudget = "Profile default"; CardBudget = "Automatic";
-            Warmup = "Selective"; MipEviction = "Report only";
+            Warmup = "Selective"; MipEviction = "Least recently used";
             TexturePressure = false; DlssPreset = "M"; RayReconstruction = false;
             Advanced = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase) {
                 {"LARP_KEEP_USED","1"}, {"LARP_QUAD_NO_WAIT","1"},
@@ -615,13 +640,13 @@ namespace Liveleek {
             if (p.FrameGen != "off" && p.Generator == "dlss" && !File.Exists(Path.Combine(Full(p.Dlss),"nvngx_dlssg.dll"))) return "DLSS frame generation selected. Choose its DLL folder in Files.";
             if (p.Console != "series-x" && p.Console != "series-s") return "Choose a Series X or Series S profile.";
             int hz;
-            if (p.Refresh != "Automatic" && (!Int32.TryParse(p.Refresh,out hz) || hz < 24 || hz > 500)) return "Pacing target must be 24–500 Hz or Automatic.";
+            if (p.Refresh != "Automatic" && (!Int32.TryParse(p.Refresh,out hz) || hz < 24 || hz > 500)) return "Pacing target must be 24â€“500 Hz or Automatic.";
             int fps;
-            if (!String.IsNullOrEmpty(p.MaxFps) && p.MaxFps != "Off" && (!Int32.TryParse(p.MaxFps,out fps) || fps < 24 || fps > 1000)) return "Frame-rate limit must be 24–1000 fps or Off.";
+            if (!String.IsNullOrEmpty(p.MaxFps) && p.MaxFps != "Off" && (!Int32.TryParse(p.MaxFps,out fps) || fps < 24 || fps > 1000)) return "Frame-rate limit must be 24â€“1000 fps or Off.";
             if (!Regex.IsMatch(Output(p) ?? "", @"^\d{3,5}x\d{3,5}$")) return "Enter a valid output resolution.";
             foreach (string budget in new[]{Stream(p),p.CardBudget}) {
                 int mb;
-                if (budget != "Automatic" && (!Int32.TryParse(budget,out mb) || mb < 256 || mb > 65536)) return "Memory budgets must be 256–65,536 MiB or Automatic.";
+                if (budget != "Automatic" && (!Int32.TryParse(budget,out mb) || mb < 256 || mb > 65536)) return "Memory budgets must be 256â€“65,536 MiB or Automatic.";
             }
             string cache = Cache(p).TrimEnd('\\','/');
             string pipes = Pipelines(p).TrimEnd('\\','/');
@@ -657,7 +682,12 @@ namespace Liveleek {
             Set(start,"LARP_FRAME_GENERATION",p.FrameGen); Set(start,"LARP_FRAME_GENERATOR",p.Generator); Set(start,"LARP_DISPLAY_MODE",p.Display);
             Set(start,"LARP_CONTROLS_INI",ControlFile(p));
             Set(start,"LARP_WARM",p.Warmup=="Full warmup" ? "0" : p.Warmup=="Report only" ? "report" : "used");
-            Set(start,"LARP_KEPT_ORDER",p.MipEviction=="Title-guided" ? "1" : p.MipEviction=="Least recently used" ? "0" : "report");
+            Set(start,"LARP_KEPT_ORDER",p.MipEviction switch {
+                "Title-guided" => "1",
+                "Title-guided + report" => "1+report",
+                "Least recently used" => "0",
+                _ => "report"
+            });
             Set(start,"LARP_TEXTURE_PRESSURE",p.TexturePressure ? "on" : "off");
             Set(start,"LARP_DLSS_PRESET",String.IsNullOrWhiteSpace(p.DlssPreset) ? "M" : p.DlssPreset.Trim());
             Set(start,"LARP_RAY_RECONSTRUCTION",p.RayReconstruction ? "1" : "0");

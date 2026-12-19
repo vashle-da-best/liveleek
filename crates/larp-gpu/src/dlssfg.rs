@@ -144,6 +144,14 @@ pub enum Generator {
 impl Generator {
     const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
 
+    // MVFG scatters one key per motion texel. The vendor contexts take the depth grid.
+    fn input_size(self, render: [u32; 2], vectors_size: [u32; 2]) -> [u32; 2] {
+        match self {
+            Generator::Mvfg => vectors_size,
+            Generator::Dlss | Generator::Fsr | Generator::Ditto => render,
+        }
+    }
+
     fn index(self) -> usize {
         self as usize
     }
@@ -817,6 +825,12 @@ struct InputCopies {
     made_for: [(u64, u32, i32); 2],
 }
 
+fn input_sizes_fit(render: [u32; 2], vectors: [u32; 2], made_for: [(u64, u32, i32); 2]) -> bool {
+    [render, vectors].into_iter().zip(made_for).all(|(size, (width, height, _))| {
+        !size.contains(&0) && u64::from(size[0]) <= width && size[1] <= height
+    })
+}
+
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
@@ -1197,6 +1211,23 @@ struct Made {
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
     flags: u32,
+}
+
+#[cfg(test)]
+#[test]
+fn mvfg_context_matches_the_motion_grid_for_both_vector_resolutions() {
+    let render = [1280, 720];
+    let display = [1920, 1080];
+    assert_eq!(Generator::Mvfg.input_size(render, render), render);
+    assert_eq!(Generator::Mvfg.input_size(render, display), display);
+    for generator in [Generator::Dlss, Generator::Fsr, Generator::Ditto] {
+        assert_eq!(generator.input_size(render, display), render);
+    }
+    let copies = [(1280, 720, 0), (1920, 1080, 0)];
+    assert!(input_sizes_fit(render, display, copies));
+    assert!(!input_sizes_fit(display, display, copies));
+    assert!(!input_sizes_fit(render, [1920, 1081], copies));
+    assert!(!input_sizes_fit(render, [0, 1080], copies));
 }
 
 /// A generator's feature: NGX's, or AMD's context.
@@ -1808,13 +1839,8 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 made.generator.name()
             );
         }
-        Of::Mvfg(context) => tracing::info!(
-            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-            render = format_args!("{}x{}", render[0], render[1]),
-            card_memory_mb = context.memory / (1 << 20),
-            generated_each = generated_each(),
-            "MVFG frame generation: context made"
-        ),
+        // MVFG can allocate depth on its first generation. Report its memory after recording.
+        Of::Mvfg(_) => {}
     }
     Some(Feature { of, made_for: made })
 }
@@ -2339,7 +2365,7 @@ pub(crate) fn present(
         return false;
     }
     let generator = target.0;
-    let Some(p) = presenting.as_mut() else { return false };
+    let Some(mut p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -2353,9 +2379,41 @@ pub(crate) fn present(
         WAITING.notify_all();
         return false;
     }
-    // Cap queued title frames at 3 without blocking the title thread: if CPU
-    // runs 3 frames ahead (or a fence stalls), flush the oldest frame right
-    // away so `present()` can never stall behind `pacer()`.
+    // Bounded GPU-fence frame-latency pacing (`LARP_FG_MAX_IN_FLIGHT`, default 2,
+    // matching D3D12 MaximumFrameLatency = 2). When 2 title frames are already
+    // queued (1 pacing / finishing + 1 overlapping on the GPU), wait for the
+    // oldest frame's GPU `gen_fence` with `PRESENTING` unlocked so the CPU stays
+    // smoothly paced to the GPU instead of bursting 3+ frames ahead into
+    // sawtooth stalls and forced `finish_frame` generated-picture drops.
+    let max_in_flight = fg_max_in_flight();
+    if max_in_flight < 3 && p.frames.len() >= max_in_flight {
+        if let Some(oldest_gen) = p.frames.front().map(|f| f.gen_value) {
+            // SAFETY: reading GPU fence completion value.
+            let completed = unsafe { p.gen_fence.GetCompletedValue() };
+            if completed != u64::MAX && completed < oldest_gen {
+                let fence = p.gen_fence.clone();
+                drop(presenting);
+                wait_fg_fence(&fence, oldest_gen, 100);
+                presenting = held(&PRESENTING);
+                let Some(p_again) = presenting.as_mut() else {
+                    return false;
+                };
+                p = p_again;
+                p.land();
+                if p.device_removed() {
+                    p.frames.clear();
+                    p.last_gpu_ready = None;
+                    p.anew = true;
+                    p.earlier = None;
+                    WAITING.notify_all();
+                    return false;
+                }
+            }
+        }
+    }
+    // Safety cap at 3 queued title frames without blocking behind `pacer()`:
+    // if a fence timed out or `LARP_FG_MAX_IN_FLIGHT=3` was requested, flush
+    // the oldest frame right away so `present()` can never stall indefinitely.
     while p.frames.len() >= 3 {
         if let Some(oldest) = p.frames.pop_front() {
             p.finish_frame(host, oldest);
@@ -2406,6 +2464,9 @@ pub(crate) fn present(
         }
         return aside(p, &NO_INPUTS);
     };
+    if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return aside(p, &NO_INPUTS);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2441,7 +2502,7 @@ pub(crate) fn present(
     let wanted = Made {
         generator,
         picture,
-        render: inputs.render,
+        render: generator.input_size(inputs.render, inputs.vectors_size),
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
@@ -2489,6 +2550,7 @@ pub(crate) fn present(
     let pictures_us = first.map(|start| start.elapsed().as_micros() as u64);
     let record_start = first.map(|_| Instant::now());
     let mut evaluate_us = None;
+    let mut replaced_history = None;
     let ran = p.run_gen(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2592,13 +2654,17 @@ pub(crate) fn present(
                             outputs: &pictures.generated,
                             size,
                             format,
-                            render: inputs.vectors_size,
+                            render: feature.made_for.render,
+                            depth_size: inputs.render,
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(old) => replaced_history = old,
+                            Err(why) => failure = Some(why),
+                        }
                     }
                 }
                 let post_fg = post_fg_barriers(&pictures, hudless.as_ref());
@@ -2614,8 +2680,22 @@ pub(crate) fn present(
     // What the generation list names, until `gen_fence` passes.
     let gen_value = p.gen_sent;
     p.retire_gen(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // Earlier lists can still name these even though the same MVFG context now owns new copies.
+    if let Some(old) = replaced_history {
+        p.retire_gen(Box::new(old));
+    }
     match made {
         Some(Some(new)) => {
+            if let Of::Mvfg(context) = &new.of {
+                let [w, h] = new.made_for.render;
+                tracing::info!(
+                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                    render = format_args!("{w}x{h}"),
+                    card_memory_mb = context.memory() / (1 << 20),
+                    generated_each = generated_each(),
+                    "MVFG frame generation: context made"
+                );
+            }
             if let Some(old) = p.feature.replace(new) {
                 p.retire_gen(Box::new(old));
             }
@@ -2807,12 +2887,66 @@ fn fence_reached(completed: u64, target: u64) -> bool {
     completed != u64::MAX && completed >= target
 }
 
-/// Smooths a newly measured GPU-to-GPU frame step into `current` (75/25 EMA).
+/// Maximum queued FG title frames before pacing on the oldest GPU `gen_fence`
+/// (`LARP_FG_MAX_IN_FLIGHT`, default `2`, clamped `1..=3`; `3` disables
+/// pre-submit fence pacing).
+fn parse_fg_max_in_flight(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(2, |n| n.clamp(1, 3))
+}
+
+fn fg_max_in_flight() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = parse_fg_max_in_flight(std::env::var("LARP_FG_MAX_IN_FLIGHT").ok().as_deref());
+        tracing::info!(
+            max_in_flight = max,
+            "frame generation: bounded GPU-fence frame latency pacer (LARP_FG_MAX_IN_FLIGHT)"
+        );
+        max
+    })
+}
+
+/// Waits up to `timeout_ms` for `fence` to reach `target` using a reusable
+/// thread-local Win32 auto-reset event (no per-frame handle churn).
+fn wait_fg_fence(fence: &ID3D12Fence, target: u64, timeout_ms: u32) {
+    struct EventHandle(windows::Win32::Foundation::HANDLE);
+    impl Drop for EventHandle {
+        fn drop(&mut self) {
+            // SAFETY: owned Win32 event handle.
+            unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); }
+        }
+    }
+    thread_local! {
+        static EV: Option<EventHandle> = unsafe { CreateEventW(None, false, false, None) }.ok().map(EventHandle);
+    }
+    let waited = EV.with(|slot| {
+        let Some(ev) = slot.as_ref() else { return false };
+        // SAFETY: `fence` and `ev.0` are valid; bounded timeout prevents deadlock.
+        unsafe {
+            if fence.SetEventOnCompletion(target, ev.0).is_ok() {
+                let _ = WaitForSingleObject(ev.0, timeout_ms);
+                true
+            } else {
+                false
+            }
+        }
+    });
+    if !waited {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Smooths a newly measured GPU-to-GPU frame step into `current` (75/25 EMA
+/// with +-50% per-frame outlier winsorization so a single stutter spike does
+/// not stretch the next frame's FG schedule into cascading dropped pictures).
 fn smooth_gpu_interval(current: Duration, last_ready: Option<Instant>, now: Instant) -> Duration {
     match last_ready {
         None => current,
         Some(prev) => {
-            let step = clamp_step(now.saturating_duration_since(prev));
+            let raw = clamp_step(now.saturating_duration_since(prev));
+            let lo = (current / 2).max(Duration::from_millis(4));
+            let hi = (current * 3 / 2).min(Duration::from_millis(160));
+            let step = raw.clamp(lo, hi);
             (current * 3 + step) / 4
         }
     }
@@ -3410,10 +3544,8 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         return None;
     }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            return None;
-        }
+    if !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return None;
     }
     if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
         return None;
@@ -3652,6 +3784,16 @@ mod pacing_tests {
         assert_eq!(sched_4x[1].0.duration_since(t0), Duration::from_millis(20));
         assert!(sched_4x[2].1 == Shown::Kept);
         assert_eq!(sched_4x[2].0.duration_since(t0), Duration::from_millis(30));
+        // A single 120 ms stutter outlier is winsorized to +50% before EMA,
+        // keeping the smoothed interval bounded instead of stretching slots.
+        let before = Duration::from_millis(40);
+        let spiked = smooth_gpu_interval(before, Some(t0), t0 + Duration::from_millis(120));
+        assert_eq!(spiked, Duration::from_millis(45));
+        assert_eq!(super::parse_fg_max_in_flight(None), 2);
+        assert_eq!(super::parse_fg_max_in_flight(Some("1")), 1);
+        assert_eq!(super::parse_fg_max_in_flight(Some("3")), 3);
+        assert_eq!(super::parse_fg_max_in_flight(Some("99")), 3);
+        assert_eq!(super::parse_fg_max_in_flight(Some("0")), 1);
     }
 
     #[test]

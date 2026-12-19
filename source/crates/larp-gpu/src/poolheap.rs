@@ -134,6 +134,7 @@ struct Layout {
     /// (`crate::regions::pool_placements`).
     placement: u64,
     heaps: Vec<ID3D12Heap>,
+    bytes: u64,
     places: HashMap<usize, Place>,
 }
 
@@ -163,7 +164,7 @@ const PLACED_BUFFERS: usize = 2;
 /// (made after it), and one whose description is not the one laid out.
 const LATE: usize = 3;
 const UNLIKE: usize = 4;
-/// The pages could not be asked without waiting; a heap was refused; a
+/// Pages were busy or the reservation changed; a heap was refused; a
 /// placement was refused (the caller then makes the copy on its own).
 const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
@@ -174,9 +175,8 @@ const MORE_TILES: usize = 8;
 const TILED: usize = 9;
 const COUNTS: usize = 10;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
-/// Of the layout made last: members, the bytes of a host copy each, the
-/// heaps' bytes.
-static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Last attempt: members, independent estimate, planned and allocated bytes.
+static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The title made `object`, of host description `desc`, at `[address,
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
@@ -617,7 +617,7 @@ pub(crate) fn send(host: &crate::host::Host) -> bool {
 enum Why {
     Busy,
     NoHeap,
-    /// The card has room for a host copy each ([`crate::cardmem::share_pool_of`]).
+    /// Independent copies were selected by the admission or savings check.
     Room,
 }
 
@@ -717,6 +717,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         address: usize,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
+        independent: u64,
         alignment: u64,
         heap: usize,
         /// Its bytes of title memory.
@@ -756,8 +757,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         if its.is_empty() {
             continue;
         }
-        let (size, alignment, whole) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64, false)
+        let (size, independent, alignment, whole) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            let bytes = m.desc.Width.next_multiple_of(PAGE as u64);
+            (bytes, bytes, PAGE as u64, false)
         } else {
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
@@ -778,8 +780,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 && (in_tiles.is_none()
                     || (m.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
                     || (m.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0));
+            let independent = info.SizeInBytes.max(castable.map_or(0, |c| c.0));
             (
-                info.SizeInBytes.max(castable.map_or(0, |c| c.0)).max(in_tiles.unwrap_or(0)),
+                independent.max(in_tiles.unwrap_or(0)),
+                independent,
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
                 whole,
             )
@@ -789,31 +793,31 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             address,
             desc: m.desc,
             size,
+            independent,
             alignment,
             heap: if one_heap { 0 } else { kind(&m.desc) },
             title: (m.end - address) as u64,
             whole,
         });
     }
-    // Decided for the whole placement before any member is made
-    // (`crate::cardmem::share_pool_of`), by one reading of the budget that the
-    // line states too.
-    let own: u64 = ones.iter().map(|o| o.size).sum();
-    let budget = crate::cardmem::figures().map(|f| f.budget);
+    // One budget sample for the decision and the log.
+    let own: u64 = ones.iter().map(|o| o.independent).sum();
+    let figures = crate::cardmem::figures();
+    let budget = figures.map_or(0, |f| f.budget);
+    let target = figures.map_or(0, |f| f.target());
     let said = format!(
-        "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB)",
+        "alias pool: {} members, independent estimate {} MiB, budget {} MiB, target {} MiB",
         ones.len(),
         own >> 20,
-        (u128::from(own) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
-        budget.unwrap_or(0) >> 20,
+        budget >> 20,
+        target >> 20,
     );
-    let Some(why) = crate::cardmem::share_pool_of(own, budget) else {
-        // (The census line, `crate::hostmem`, then states the pool as held
-        // by its members with memory of their own each.)
-        LAST[0].store(ones.len() as u64, Relaxed);
-        LAST[1].store(own, Relaxed);
-        LAST[2].store(own, Relaxed);
-        tracing::info!("{said}: not shared, the card has room for it");
+    LAST[0].store(ones.len() as u64, Relaxed);
+    LAST[1].store(own, Relaxed);
+    LAST[2].store(0, Relaxed);
+    LAST[3].store(0, Relaxed);
+    let Some(sharing) = crate::cardmem::share_pool_of(own, figures) else {
+        tracing::info!("{said}: independent backing by admission policy");
         return Err(Why::Room);
     };
     let common = common_bytes(by_page.values(), ones.len());
@@ -874,24 +878,39 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    let mut heaps: Vec<ID3D12Heap> = Vec::new();
-    let mut held = 0u64;
-    for (n, &(bytes, alignment)) in extents.iter().enumerate() {
-        let top = bytes.max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
+    let descriptors: Vec<_> = extents
+        .into_iter()
+        .zip(flags)
+        .map(|((bytes, alignment), flags)| D3D12_HEAP_DESC {
+            SizeInBytes: aligned_heap_bytes(bytes, alignment),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
-            Flags: flags[n],
-        };
+            Flags: flags,
+        })
+        .collect();
+    let held = descriptors.iter().map(|d| d.SizeInBytes).sum::<u64>();
+    LAST[2].store(held, Relaxed);
+    if !sharing.accepts(own, held) {
+        tracing::info!("{said}: independent backing, shared plan {} MiB saves too little", held >> 20);
+        return Err(Why::Room);
+    }
+
+    // The title can replace the reservation while we plan or call CreateHeap.
+    // A stale plan must not latch automatic sharing or supply a resource.
+    if crate::regions::pool_range_and_placement(range.0) != Some((range, placement)) {
+        return Err(Why::Busy);
+    }
+    let mut heaps = Vec::with_capacity(descriptors.len());
+    for (n, desc) in descriptors.iter().enumerate() {
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        let made = unsafe { host.device.CreateHeap(desc, &mut heap) };
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
                 error = ?made.err(),
                 bytes = desc.SizeInBytes,
-                "alias pool: no heap for its host copies: each gets memory of its own"
+                planned_mib = held >> 20,
+                "{said}: heap creation refused, independent backing"
             );
             return Err(Why::NoHeap);
         };
@@ -899,13 +918,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         let priority = residency_priority().unwrap_or_else(|| heap_residency_priority(one_heap, n));
         crate::residency::set_heap(&host.device, &heap, priority);
-        held += desc.SizeInBytes;
         heaps.push(heap);
     }
+    if crate::regions::pool_range_and_placement(range.0) != Some((range, placement)) {
+        return Err(Why::Busy);
+    }
+    crate::cardmem::shared_pool_by_need(sharing);
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
-    LAST[0].store(ones.len() as u64, Relaxed);
-    LAST[1].store(own, Relaxed);
-    LAST[2].store(held, Relaxed);
+    LAST[3].store(held, Relaxed);
+    let why = sharing.reason();
     tracing::info!(
         "{said}: shared ({why}), placement {placement} at {:#x}+{:#x}: {} MB in {} heap(s) of {} (the title's pages: {} \
          MB; {} placed whole), {} MB saved, {} of {} members with pages under them, overlapping only where the title has \
@@ -927,7 +948,17 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .enumerate()
         .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, heaps, bytes: held, places })
+}
+
+fn aligned_heap_bytes(bytes: u64, alignment: u64) -> u64 {
+    bytes.max(PAGE as u64).next_multiple_of(PAGE as u64).next_multiple_of(alignment)
+}
+
+#[test]
+fn alias_heap_plan_counts_alignment_and_empty_heaps() {
+    assert_eq!(aligned_heap_bytes(0, PAGE as u64), PAGE as u64);
+    assert_eq!(aligned_heap_bytes((4 << 20) + 1, 4 << 20), 8 << 20);
 }
 
 /// Each member's pages as [`tile_layout`] takes them: those its host copy's
@@ -1114,11 +1145,14 @@ pub(crate) fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
 }
 
-/// The diagnostics report's line.
-/// The last layout's members, their bytes with memory of their own each,
-/// and the bytes of its heaps (0s before one).
-pub(crate) fn last_layout() -> [u64; 3] {
-    LAST.each_ref().map(|v| v.load(Relaxed))
+/// Compare layouts still associated with title reservations to tagged heaps
+/// that D3D12 has not destroyed yet. The difference includes references
+/// outside the layout table, e.g. resources awaiting fenced retirement.
+pub(crate) fn census() -> Option<([u64; 4], u64, u64)> {
+    let state = STATE.try_lock().ok()?;
+    let active: u64 = state.as_ref().map_or(0, |s| s.layouts.iter().map(|layout| layout.bytes).sum());
+    let tracked = crate::hostmem::alias_heap_bytes();
+    Some((LAST.each_ref().map(|v| v.load(Relaxed)), active, tracked.saturating_sub(active)))
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1136,7 +1170,7 @@ pub(crate) fn report() {
         c[LAID_OUT],
         LAST[0].load(Relaxed),
         LAST[1].load(Relaxed) >> 20,
-        LAST[2].load(Relaxed) >> 20,
+        LAST[3].load(Relaxed) >> 20,
         c[PLACED_TEXTURES],
         c[PLACED_BUFFERS],
         c[LATE],

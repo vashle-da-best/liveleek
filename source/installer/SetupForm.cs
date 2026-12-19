@@ -8,6 +8,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using LiveleekHardware;
 
 namespace LiveleekSetup {
     /// The installer's window: borderless, the launcher's skyline behind a darkened left side,
@@ -28,9 +29,9 @@ namespace LiveleekSetup {
         ReleaseInfo release;
         /// Whether the release check is done and something can be installed.
         bool sourceReady;
-        readonly string[] steps = { "Welcome", "Folders", "Extras", "Install" };
+        readonly string[] steps = { "Welcome", "Folders", "Optimize", "Extras", "Install" };
         int step;
-        readonly List<Control>[] pages = { new List<Control>(), new List<Control>(), new List<Control>(), new List<Control>() };
+        readonly List<Control>[] pages = { new List<Control>(), new List<Control>(), new List<Control>(), new List<Control>(), new List<Control>() };
         readonly GlowButton next = new GlowButton("Next", true), back = new GlowButton("Back", false);
         readonly GlowButton releaseFile = new GlowButton("Use a release file…", false) { Size = new Size(200, 38) };
         readonly Painted close = new Painted(), minimize = new Painted();
@@ -45,6 +46,33 @@ namespace LiveleekSetup {
         readonly Meter meter = new Meter();
         readonly List<ComponentCard> cards = new List<ComponentCard>();
         readonly Words extrasTotal = new Words("", 9.5f, false, Theme.Cyan);
+
+        // Optimize step (Hardware Auto-Detect & Wizard) controls
+        readonly Words optHardware = new Words("", 9.25f, true, Theme.Text);
+        readonly Words optCapability = new Words("", 8.75f, false, Theme.Cyan);
+        readonly Words optWarning = new Words("", 8.5f, false, Theme.Danger);
+        readonly Toggle optApplyToggle = new Toggle { Checked = true };
+        readonly Words optApplyLabel = new Words("Apply hardware-optimized settings to liveleek.json", 9.5f, true, Theme.Text);
+        readonly Words optPresetCaption = new Words("Target base framerate (WITHOUT Frame Generation):", 9f, true, Theme.Text);
+        readonly ComboBox optPresetBox = new ComboBox {
+            DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
+            BackColor = Theme.Input, ForeColor = Theme.Text, Font = Theme.Font(9.5f)
+        };
+        readonly Words optPresetDetail = new Words("", 8.5f, false, Theme.Muted);
+        readonly Words optFgCaption = new Words("Frame Generation (multiplies smoothness on top of base FPS):", 9f, true, Theme.Text);
+        readonly ComboBox optFgBox = new ComboBox {
+            DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
+            BackColor = Theme.Input, ForeColor = Theme.Text, Font = Theme.Font(9.5f)
+        };
+        readonly Words optFgDetail = new Words("", 8.5f, false, Theme.Cyan);
+        readonly Words optDevStatus = new Words("", 8.5f, false, Theme.Muted);
+        readonly GlowButton optDevButton = new GlowButton("Enable Dev Mode", false) { Size = new Size(156, 34) };
+        readonly Toggle optRrToggle = new Toggle { Checked = false };
+        readonly Words optRrLabel = new Words("DLSS Ray Reconstruction (downloads nvngx_dlssd.dll)", 8.75f, false, Theme.Text);
+        HardwareSnapshot detectedHw;
+        WizardRecommendation recommendation;
+        bool optInitializedForTarget;
+        string optLastTarget;
         List<Component> catalog;
         CancellationTokenSource cancel;
         bool installing, finished;
@@ -99,20 +127,44 @@ namespace LiveleekSetup {
             game.Box.TextChanged += (s, e) => GameChanged();
             target.Box.TextChanged += (s, e) => Validate();
 
-            // Extras: cards are made when the page opens (they depend on the install folder);
-            // under them, the required runtimes' terms when Setup is about to install one.
-            Add(2, terms, Left0, BodyTop + 362, 46, 26);
-            Add(2, termsText, Left0 + 60, BodyTop + 358, ContentWidth - 60, 40);
-            Add(2, webviewTerms, Left0 + 60, BodyTop + 398, 250, 22);
-            Add(2, vcTerms, Left0 + 320, BodyTop + 398, 260, 22);
-            terms.Changed += (s, e) => { if (step == 2) next.Enabled = CanInstall(); };
-            termsText.Click += (s, e) => terms.Checked = !terms.Checked;
-            Add(2, extrasTotal, Left0, 732, 300, 22);
+            // 2: Optimize (Hardware Wizard)
+            int oy = BodyTop + 6;
+            Add(2, optHardware, Left0, oy, ContentWidth, 34); oy += 36;
+            Add(2, optCapability, Left0, oy, ContentWidth, 24); oy += 26;
+            Add(2, optWarning, Left0, oy, ContentWidth, 62); oy += 66;
+            Add(2, optApplyToggle, Left0, oy, 46, 26);
+            Add(2, optApplyLabel, Left0 + 58, oy + 3, ContentWidth - 58, 24); oy += 36;
+            Add(2, optPresetCaption, Left0, oy, ContentWidth, 20); oy += 22;
+            Add(2, optPresetBox, Left0, oy, ContentWidth, 28); oy += 32;
+            Add(2, optPresetDetail, Left0, oy, ContentWidth, 40); oy += 44;
+            Add(2, optFgCaption, Left0, oy, ContentWidth, 20); oy += 22;
+            Add(2, optFgBox, Left0, oy, ContentWidth, 28); oy += 32;
+            Add(2, optFgDetail, Left0, oy, ContentWidth, 26); oy += 30;
+            Add(2, optRrToggle, Left0, oy, 46, 26);
+            Add(2, optRrLabel, Left0 + 58, oy + 3, ContentWidth - 58, 24); oy += 34;
+            Add(2, optDevStatus, Left0, oy + 4, ContentWidth - 168, 38);
+            Add(2, optDevButton, Left0 + ContentWidth - 156, oy + 2, 156, 34);
 
-            // Install
-            Add(3, status, Left0, BodyTop + 24, ContentWidth, 48);
-            Add(3, meter, Left0, BodyTop + 80, ContentWidth, 10);
-            Add(3, details, Left0, BodyTop + 104, ContentWidth, 380);
+            optApplyToggle.Changed += (s, e) => UpdateOptimizeControls();
+            optApplyLabel.Click += (s, e) => optApplyToggle.Checked = !optApplyToggle.Checked;
+            optPresetBox.SelectedIndexChanged += (s, e) => UpdateOptimizeReadout();
+            optFgBox.SelectedIndexChanged += (s, e) => UpdateOptimizeReadout();
+            optDevButton.Click += (s, e) => EnableDeveloperModeClicked();
+
+            // 3: Extras: cards are made when the page opens (they depend on the install folder);
+            // under them, the required runtimes' terms when Setup is about to install one.
+            Add(3, terms, Left0, BodyTop + 362, 46, 26);
+            Add(3, termsText, Left0 + 60, BodyTop + 358, ContentWidth - 60, 40);
+            Add(3, webviewTerms, Left0 + 60, BodyTop + 398, 250, 22);
+            Add(3, vcTerms, Left0 + 320, BodyTop + 398, 260, 22);
+            terms.Changed += (s, e) => { if (step == 3) next.Enabled = CanInstall(); };
+            termsText.Click += (s, e) => terms.Checked = !terms.Checked;
+            Add(3, extrasTotal, Left0, 732, 300, 22);
+
+            // 4: Install
+            Add(4, status, Left0, BodyTop + 24, ContentWidth, 48);
+            Add(4, meter, Left0, BodyTop + 80, ContentWidth, 10);
+            Add(4, details, Left0, BodyTop + 104, ContentWidth, 380);
 
             Add(-1, back, Left0 + ContentWidth - 150 - 12 - 120, 720, 120, 42);
             Add(-1, next, Left0 + ContentWidth - 150, 720, 150, 42);
@@ -295,12 +347,14 @@ namespace LiveleekSetup {
         bool CanInstall() { return catalog == null || Engine.RequiredToInstall(catalog).Count == 0 || terms.Checked; }
 
         void Go(int to) {
-            if (to < 0 || to > 3) return;
+            if (to < 0 || to > 4) return;
             step = to;
-            if (step == 2) MakeCards();
+            if (step == 2) PrepareOptimizeStep();
+            if (step == 3) MakeCards();
             for (int i = 0; i < pages.Length; i++) foreach (var c in pages[i]) c.Visible = i == step;
-            foreach (var card in cards) card.Visible = step == 2;
-            back.Visible = step == 1 || step == 2;
+            foreach (var card in cards) card.Visible = step == 3;
+            if (step == 2) UpdateOptimizeControls();
+            back.Visible = step == 1 || step == 2 || step == 3;
             switch (step) {
                 case 0:
                     // One Setup remembers, or one from before Setup existed in the folder it suggests.
@@ -308,10 +362,10 @@ namespace LiveleekSetup {
                     title.Text = existing != null ? "Update Liveleek" : "Welcome to Liveleek";
                     subtitle.Text = Version.Length > 0 ? "Version " + Version : "Finding the latest release…";
                     welcome.Text =
-                        "Setup downloads Liveleek, puts it in its own folder inside your game's folder, adds a desktop shortcut, " +
-                        "and installs what it needs to run: Microsoft's WebView2 and Visual C++ runtimes. It can also fetch NVIDIA's DLSS files and controller support.\n\n" +
+                        "Setup downloads Liveleek, detects your GPU, CPU and RAM to suggest optimized settings for your target framerate, " +
+                        "and installs Microsoft's WebView2 and Visual C++ runtimes plus optional NVIDIA DLSS files and controller support.\n\n" +
                         (existing != null
-                            ? "Liveleek " + Engine.VersionOf(existing) + " is installed in " + existing + ". Setup updates it in place: your settings, saves, caches, controls and DLLs stay."
+                            ? "Liveleek " + Engine.VersionOf(existing) + " is installed in " + existing + ". Setup updates it in place: your settings, saves, caches, controls and DLLs stay unless you opt into re-optimizing."
                             : "If Liveleek is already in the folder you choose, Setup updates it in place and keeps your settings, saves and caches.");
                     // The release file is there whenever GitHub's release is not in use.
                     releaseFile.Visible = release == null || release.FromFile;
@@ -327,8 +381,14 @@ namespace LiveleekSetup {
                     Validate();
                     break;
                 case 2:
+                    title.Text = "Hardware Optimization";
+                    subtitle.Text = "Hypothetical base FPS estimates (without FG) until real benchmarks are added.";
+                    next.Text = "Next";
+                    next.Enabled = true;
+                    break;
+                case 3:
                     title.Text = "Extras";
-                    subtitle.Text = "Fetched from their makers and checked before use.";
+                    subtitle.Text = "Pre-selected for your chosen preset · fetched from their makers and verified.";
                     next.Text = Engine.IsInstall(target.Box.Text.Trim()) ? "Update" : "Install";
                     // The required runtimes' terms, only when Setup will install one of them.
                     var required = Engine.RequiredToInstall(catalog);
@@ -341,7 +401,7 @@ namespace LiveleekSetup {
                     next.Enabled = CanInstall();
                     Total();
                     break;
-                case 3:
+                case 4:
                     title.Text = Engine.IsInstall(target.Box.Text.Trim()) ? "Updating Liveleek" : "Installing Liveleek";
                     subtitle.Text = target.Box.Text.Trim();
                     next.Text = "Installing…";
@@ -355,7 +415,130 @@ namespace LiveleekSetup {
             if (finished) { Finish(); return; }
             if (step == 0) { if (CanStart()) Go(1); }
             else if (step == 1) { if (Validate()) Go(2); }
-            else if (step == 2) { if (CanInstall()) { Go(3); Run(); } }
+            else if (step == 2) Go(3);
+            else if (step == 3) { if (CanInstall()) { Go(4); Run(); } }
+        }
+
+        void PrepareOptimizeStep() {
+            string t = target.Box.Text.Trim();
+            bool isUpdate = Engine.IsInstall(t) && File.Exists(Path.Combine(t, "liveleek.json"));
+            if (!optInitializedForTarget || !Engine.Same(optLastTarget, t)) {
+                optLastTarget = t;
+                optInitializedForTarget = true;
+                optApplyToggle.Checked = !isUpdate;
+                optApplyLabel.Text = isUpdate
+                    ? "Overwrite existing liveleek.json with hardware-optimized settings (backs up to .bak)"
+                    : "Apply hardware-optimized settings to liveleek.json";
+            }
+            if (detectedHw == null) {
+                detectedHw = HardwareAdvisor.DetectLocal();
+                PopulateOptimizeFromSnapshot(detectedHw);
+                if (local != null) {
+                    Task.Run(() => Engine.DetectHardware(local)).ContinueWith(task => {
+                        if (IsDisposed || task.IsFaulted || task.Result == null) return;
+                        BeginInvoke(new Action(() => {
+                            if (IsDisposed) return;
+                            detectedHw = task.Result;
+                            PopulateOptimizeFromSnapshot(detectedHw);
+                        }));
+                    });
+                }
+            } else {
+                RefreshDevModeUi();
+            }
+        }
+
+        void PopulateOptimizeFromSnapshot(HardwareSnapshot hw) {
+            recommendation = HardwareAdvisor.Recommend(hw);
+            optHardware.Text = hw.SummaryLine;
+            optCapability.Text = recommendation.CapabilityHeadline;
+            optWarning.Text = string.IsNullOrEmpty(hw.WarningMessage)
+                ? "✓ Modern DXR hardware detected — tailored 20-series+ / modern GPU optimizations ready."
+                : "⚠ " + hw.WarningMessage;
+            optWarning.Color = string.IsNullOrEmpty(hw.WarningMessage) ? Theme.Good : Theme.Danger;
+
+            optPresetBox.Items.Clear();
+            foreach (var p in recommendation.Presets)
+                optPresetBox.Items.Add(p.Title + "  —  " + p.BaseFpsLabel);
+            int recPreset = Math.Max(0, recommendation.Presets.FindIndex(p => p.Recommended));
+            if (optPresetBox.Items.Count > 0) optPresetBox.SelectedIndex = recPreset;
+
+            optFgBox.Items.Clear();
+            foreach (var f in recommendation.FrameGenChoices) optFgBox.Items.Add(f.Label);
+            int recFg = Math.Max(0, recommendation.FrameGenChoices.FindIndex(f => f.Recommended));
+            if (optFgBox.Items.Count > 0) optFgBox.SelectedIndex = recFg;
+
+            optRrToggle.Checked = recommendation.Presets[recPreset].RecommendRayReconstruction;
+            RefreshDevModeUi();
+            UpdateOptimizeReadout();
+            UpdateOptimizeControls();
+        }
+
+        void UpdateOptimizeControls() {
+            bool on = optApplyToggle.Checked;
+            optPresetBox.Enabled = on;
+            optFgBox.Enabled = on;
+            bool showRr = step == 2 && detectedHw != null && detectedHw.SupportsDlss;
+            optRrToggle.Visible = optRrLabel.Visible = showRr;
+            optRrToggle.Enabled = on && showRr && CurrentPreset()?.RayTracing == true;
+        }
+
+        void UpdateOptimizeReadout() {
+            var p = CurrentPreset();
+            var fg = CurrentFg();
+            if (p != null) {
+                optPresetDetail.Text = p.Description;
+                optRrToggle.Enabled = optApplyToggle.Checked && detectedHw != null && detectedHw.SupportsDlss && p.RayTracing;
+                if (!p.RayTracing) optRrToggle.Checked = false;
+            }
+            if (p != null && fg != null && detectedHw != null)
+                optFgDetail.Text = HardwareAdvisor.DisplayedFpsText(p, fg, detectedHw.ScreenRefreshHz) + " · " + fg.Note;
+        }
+
+        void RefreshDevModeUi() {
+            bool devOn = HardwareAdvisor.IsDeveloperModeEnabled();
+            if (detectedHw != null) detectedHw.DeveloperModeEnabled = devOn;
+            optDevStatus.Text = devOn
+                ? "✓ Windows Developer Mode is enabled (disables D3D12 background driver shader work)."
+                : "Windows Developer Mode is off. Enabling it boosts D3D12 stability & frame times (requires Admin).";
+            optDevStatus.Color = devOn ? Theme.Good : Theme.Muted;
+            optDevButton.Text = devOn ? "Dev Mode On" : "Enable Dev Mode";
+            optDevButton.Enabled = !devOn;
+        }
+
+        void EnableDeveloperModeClicked() {
+            var res = HardwareAdvisor.TryEnableDeveloperMode();
+            RefreshDevModeUi();
+            if (!res.Ok) {
+                if (MessageBox.Show(this, res.Message + "\n\nOpen Windows Developer Settings instead?",
+                    "Windows Developer Mode", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                    HardwareAdvisor.OpenDeveloperSettings();
+            }
+        }
+
+        TargetPreset CurrentPreset() {
+            if (recommendation == null || recommendation.Presets.Count == 0) return null;
+            int idx = optPresetBox.SelectedIndex;
+            return recommendation.Presets[idx >= 0 && idx < recommendation.Presets.Count ? idx : 0];
+        }
+
+        FrameGenChoice CurrentFg() {
+            if (recommendation == null || recommendation.FrameGenChoices.Count == 0) return null;
+            int idx = optFgBox.SelectedIndex;
+            return recommendation.FrameGenChoices[idx >= 0 && idx < recommendation.FrameGenChoices.Count ? idx : 0];
+        }
+
+        WizardSelection CurrentWizardSelection() {
+            var p = CurrentPreset();
+            var fg = CurrentFg();
+            if (p == null || fg == null || detectedHw == null) return null;
+            return new WizardSelection {
+                Preset = p, FrameGen = fg,
+                EnableRayReconstruction = optRrToggle.Checked && p.RayTracing && detectedHw.SupportsDlss,
+                EnableDeveloperMode = !detectedHw.DeveloperModeEnabled,
+                RefreshHz = HardwareAdvisor.RecommendedRefresh(detectedHw),
+                MaxFpsLimit = "Off"
+            };
         }
 
         void Prefill() {
@@ -436,7 +619,8 @@ namespace LiveleekSetup {
             cards.Clear();
             string t = target.Box.Text.Trim();
             try { t = t.Length > 0 ? Path.GetFullPath(t) : null; } catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is IOException) { t = null; }
-            catalog = Engine.Catalog(Planned, t);
+            var wizard = optApplyToggle.Checked ? CurrentWizardSelection() : null;
+            catalog = Engine.Catalog(Planned, t, wizard);
             // The offline preview shows a PC without the required runtimes, to check their terms.
             if (previewing && release == null)
                 foreach (var c in catalog.Where(c => c.Required)) { c.Present = null; c.Selected = true; }
@@ -465,6 +649,9 @@ namespace LiveleekSetup {
             var plan = new InstallPlan {
                 Game = game.Box.Text.Trim(), Target = Path.GetFullPath(target.Box.Text.Trim()),
                 Desktop = desktop.Checked, StartMenu = startMenu.Checked,
+                ApplyWizardSettings = optApplyToggle.Checked,
+                Hardware = detectedHw,
+                Wizard = optApplyToggle.Checked ? CurrentWizardSelection() : null,
                 Downloads = catalog.Where(c => c.Selected && c.Present == null).ToList()
             };
             var progress = new Progress<(double, string)>(p => {
@@ -542,7 +729,7 @@ namespace LiveleekSetup {
             ShowInTaskbar = false;
             previewing = true;
             Show();
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < steps.Length; i++) {
                 if (i == 0) {
                     if (sample != null) Use(sample);
                     else {
@@ -552,9 +739,9 @@ namespace LiveleekSetup {
                     }
                     ownCopy.Checked = true;
                 }
-                if (i == 2) terms.Checked = false;
+                if (i == 3) terms.Checked = false;
                 Go(i);
-                if (i == 3) {
+                if (i == 4) {
                     meter.Value = 0.32; status.Text = "Downloading Liveleek " + Version + " from github.com… 28 of 84 MB";
                     details.Text = "";
                 }

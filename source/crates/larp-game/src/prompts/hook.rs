@@ -487,7 +487,10 @@ fn combined(
     // underlying geometry stays Xbox, so an AS3-less image consumer or a
     // refused transform cannot retain a keyboard snapshot.
     let (base, base_movie) = if link_originals {
-        (None, own_movie(original))
+        match own_movie(original) {
+            Some(own) => (None, own),
+            None => (base, base_movie),
+        }
     } else {
         (base, base_movie)
     };
@@ -560,8 +563,10 @@ unsafe fn keep(memory: &InMemory) {
             }
         }
         if !redrawn.is_empty() {
-            let own: &'static [u8] = own_movie(original);
-            let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
+            let mut looks: Vec<(Option<Style>, &'static [u8])> = Vec::new();
+            if let Some(own) = own_movie(original) {
+                looks.push((None, own));
+            }
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
             for &(base, base_movie) in &looks {
                 served.push((base, combined(original, base, base_movie, &looks)));
@@ -586,17 +591,18 @@ unsafe fn keep(memory: &InMemory) {
 
 /// The title's own icon movie, kept for as long as it runs: once for each
 /// distinct movie.
-fn own_movie(original: &[u8]) -> &'static [u8] {
+fn own_movie(original: &[u8]) -> Option<&'static [u8]> {
     static OWN: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
     let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(&movie) = own.iter().find(|&&movie| movie == original) {
-        return movie;
+        return Some(movie);
+    }
+    if own.len() >= MOST_DRAWN {
+        return None;
     }
     let movie: &'static [u8] = Box::leak(original.into());
-    if own.len() < MOST_DRAWN {
-        own.push(movie);
-    }
-    movie
+    own.push(movie);
+    Some(movie)
 }
 
 /// The copies served of the movie the store keeps at `memory`, one per look
@@ -1090,7 +1096,7 @@ mod tests {
             .ok()
             .flatten()
             .unwrap();
-        let own = super::own_movie(&broken);
+        let own = super::own_movie(&broken).unwrap();
         assert_eq!(
             super::combined(
                 &broken,

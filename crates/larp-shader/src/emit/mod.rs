@@ -114,6 +114,8 @@ mod lower;
 mod mesh_link;
 pub use mesh_link::link_mesh_pipeline;
 mod made;
+pub mod omm;
+pub mod omm_bake;
 mod own_bits;
 // The LARP_NO_VIGNETTE / _SCREEN_GRADIENT / _SCREEN_OVERLAY / _DOF picture switches (from
 // DropItLikeItsHot larp-dilih 1.2.4.2, itself from Darner PR #483).
@@ -129,6 +131,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use omm::{rt_omm, rt_omm_bake_enabled, rt_omm_refused};
 pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_nvidia, host_uses_hw_f16_rtz, host_uses_wave32, host_waves_of_64, set_host_hw_f16_rtz, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
@@ -181,6 +184,20 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Whether clean pixel shaders that the console tested late recover `ForceEarlyDepthStencil`
+/// (`LARP_EARLY_DEPTH_RECOVER`, default on; `0`/`off`/`false`/`no` disables).
+/// Backed by NVIDIA Early-Z / ZCULL best practices: enables hardware depth rejection before
+/// pixel shader execution whenever no discard, UAV write, ROV, depth/stencil/coverage export,
+/// input coverage read, wave op, or console kill/export bit is present.
+pub fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var_os("LARP_EARLY_DEPTH_RECOVER").is_some_and(|v| {
+            matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -227,6 +244,38 @@ pub(super) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
     let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
     let _guard = Reset(prev);
     f()
+}
+
+/// D2 module-level optimization passes (`LARP_SHADER_D2`, from larp-more-better
+/// v0.6.3 / funk-larp): all 5 passes on by default (`barrier`, `ldsrange`,
+/// `wavesplit`, `deschoist`, `memfence`).
+pub fn shader_d2() -> u32 {
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| parse_shader_d2(std::env::var("LARP_SHADER_D2").ok().as_deref()))
+}
+
+fn parse_shader_d2(raw: Option<&str>) -> u32 {
+    use bitcode::opt::{BARRIER, D2, DESCHOIST, LDSRANGE, MEMFENCE, WAVESPLIT};
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return D2;
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "1" | "on" | "all" | "true" | "yes" => return D2,
+        "0" | "off" | "false" | "no" | "none" => return 0,
+        _ => {}
+    }
+    lower
+        .split([',', '+', '|', ' '])
+        .filter_map(|name| match name.trim() {
+            "barrier" => Some(BARRIER),
+            "ldsrange" => Some(LDSRANGE),
+            "wavesplit" => Some(WAVESPLIT),
+            "deschoist" => Some(DESCHOIST),
+            "memfence" => Some(MEMFENCE),
+            _ => None,
+        })
+        .fold(0, |m, b| m | b)
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
@@ -427,6 +476,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     position.interp = 4;
     position.usage = 0;
     let mut s = shader::Shader::new(true);
+    s.quad_mask = true;
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();

@@ -87,6 +87,14 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// `LARP_RT_OMM_STREAM_HDR` (on unless `0`/`off`): enables mesh/bindless
+/// `STREAM_HEADER` OMM source extraction and compute-UAV range tracking.
+#[inline]
+pub(crate) fn rt_omm_stream_hdr() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_RT_OMM_STREAM_HDR", "OMM mesh stream-header capture")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

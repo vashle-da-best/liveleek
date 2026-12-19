@@ -128,6 +128,8 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+mod rt_hw;
+mod rt_omm_bake;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -235,3 +237,22 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+static ALLOCATOR_PURGE: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+
+/// Registers the binary's global allocator purge hook (e.g. `mi_collect` from
+/// `apps/larp`) so worker threads and post-warmup trims can decommit idle
+/// thread-local heap pages back to the OS instead of leaving Windows commit
+/// charge pinned after bulk shader/pipeline warmup.
+pub fn set_allocator_purge(purge: fn(bool)) {
+    let _ = ALLOCATOR_PURGE.set(purge);
+}
+
+/// Asks the process's global allocator (if registered) to collect delayed
+/// frees and purge/decommit empty pages on the calling thread (`force = true`
+/// forces immediate decommit ignoring the purge delay).
+pub(crate) fn purge_allocator(force: bool) {
+    if let Some(purge) = ALLOCATOR_PURGE.get() {
+        purge(force);
+    }
+}

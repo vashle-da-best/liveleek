@@ -17,28 +17,39 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The panel's size: off, small or medium.
+/// The panel's size: off, small, medium, or full (dev).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
     Small = 1,
     Medium = 2,
+    Full = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n % 4 {
             1 => Size::Small,
             2 => Size::Medium,
+            3 => Size::Full,
             _ => Size::Off,
         }
     }
 }
 
-/// Presses of F9 so far (the size is this modulo 3, [`Size::of`]), with the environment's start
+/// Presses of F9 so far (the size is this modulo 4, [`Size::of`]), with the environment's start
 /// size; [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
+
+fn parse_env_size(raw: &str) -> Size {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => Size::Off,
+        "mini" | "small" => Size::Small,
+        "full" | "dev" | "3" | "detailed" => Size::Full,
+        _ => Size::Medium,
+    }
+}
 
 /// [`TOGGLES`], read from the environment the first time.
 fn toggles() -> u32 {
@@ -46,11 +57,7 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Size::Off,
-        "mini" | "small" => Size::Small,
-        _ => Size::Medium,
-    };
+    let start = parse_env_size(&std::env::var("LARP_PERF_OVERLAY").unwrap_or_default());
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
@@ -116,7 +123,7 @@ pub fn toggle() {
 pub fn set_size(size: Size) {
     let t = toggles();
     let _sampler = sampler::lock();
-    let ahead = (size as u32 + 3 - t % 3) % 3;
+    let ahead = (size as u32 + 4 - t % 4) % 4;
     if ahead == 0 {
         return;
     }
@@ -130,8 +137,8 @@ pub fn set_size(size: Size) {
 /// Sessions of the panel so far: one more each time it shows after being off, so that its history
 /// starts anew then but not from size to size.
 fn session(t: u32) -> u32 {
-    // Each round of three presses is one session; the start size counts as the first round's.
-    t / 3
+    // Each round of four presses is one session; the start size counts as the first round's.
+    t / 4
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
@@ -163,18 +170,36 @@ pub(crate) fn presented() {
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
-/// the first): the card's busy share in percent (NaN too while it is not
-/// known), and the megabytes of title memory a frame copied.
+/// the first): GPU busy %, MB copied/frame, CPU prep ms, GPU wait ms,
+/// draws/frame, dropped/frame, and indirect executions/frame.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+static CPU_PREP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static GPU_WAIT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
+static DRAWS_PER_FRAME: AtomicU32 = AtomicU32::new(0);
+static DROPPED_PER_FRAME: AtomicU32 = AtomicU32::new(0);
+static INDIRECT_PER_FRAME: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SecondStats {
+    pub busy_percent: Option<f64>,
+    pub copied_mb: f64,
+    pub cpu_prep_ms: f64,
+    pub gpu_wait_ms: f64,
+    pub draws_per_frame: f64,
+    pub dropped_per_frame: f64,
+    pub indirect_per_frame: f64,
+}
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
-    BUSY.store(
-        (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
-        Ordering::Relaxed,
-    );
-    COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
+pub(crate) fn second(s: SecondStats) {
+    BUSY.store((s.busy_percent.unwrap_or(f64::NAN) as f32).to_bits(), Ordering::Relaxed);
+    COPIED.store((s.copied_mb as f32).to_bits(), Ordering::Relaxed);
+    CPU_PREP_MS.store((s.cpu_prep_ms as f32).to_bits(), Ordering::Relaxed);
+    GPU_WAIT_MS.store((s.gpu_wait_ms as f32).to_bits(), Ordering::Relaxed);
+    DRAWS_PER_FRAME.store(s.draws_per_frame.round().max(0.0) as u32, Ordering::Relaxed);
+    DROPPED_PER_FRAME.store(s.dropped_per_frame.round().max(0.0) as u32, Ordering::Relaxed);
+    INDIRECT_PER_FRAME.store(s.indirect_per_frame.round().max(0.0) as u32, Ordering::Relaxed);
 }
 
 pub(crate) use sampler::frame;
@@ -219,13 +244,15 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use super::{
+        BUSY, COPIED, CPU_PREP_MS, DRAWS_PER_FRAME, DROPPED_PER_FRAME, GPU_WAIT_MS,
+        INDIRECT_PER_FRAME, Ordering, PRESENTS, Size, TOGGLES, session, toggles,
+    };
 
-    /// The panel's width in characters with English labels: its values are
-    /// laid against it, and [`Panel::fit`] widens the panel when a
-    /// translated label needs more. The graph has a bar for each three
-    /// pixels of the width before scaling ([`graph`] frames).
-    const COLUMNS: u16 = 30;
+    /// Width of the Medium panel in characters (English labels).
+    const COLUMNS_MEDIUM: u16 = 30;
+    /// Width of the Full (Dev) panel in characters (English labels).
+    const COLUMNS_FULL: u16 = 42;
     /// The frames the graph has bars for at a panel `columns` wide.
     fn graph(columns: u16) -> usize {
         usize::from(columns) * 4
@@ -255,10 +282,10 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
-        /// The widest the panel was made while it shows: it does not
-        /// narrow again as a row comes and goes or a figure loses a digit,
-        /// which would move every value at the refresh.
+        /// The widest the panel was made while it shows (reset when switching
+        /// between Medium and Full so Medium does not stay widened to Full's width).
         columns: u16,
+        last_size: Size,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -282,27 +309,35 @@ mod sampler {
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if Size::of(t) != Size::Medium {
+        let active_size = Size::of(t);
+        if !matches!(active_size, Size::Medium | Size::Full) {
             return;
         }
+        let base_cols = if active_size == Size::Full { COLUMNS_FULL } else { COLUMNS_MEDIUM };
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.session != session(t)) {
             *held = Some(Sampler {
                 session: session(t),
                 last: now,
-                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
+                times: VecDeque::with_capacity(graph(COLUMNS_FULL) + 1),
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                columns: COLUMNS,
+                columns: base_cols,
+                last_size: active_size,
             });
         }
         let s = held.as_mut().expect("made above");
+        let size_changed = s.last_size != active_size;
+        if size_changed {
+            s.last_size = active_size;
+            s.columns = base_cols;
+        }
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.times.push_back(ms);
-            while s.times.len() > graph(s.columns) {
+            while s.times.len() > graph(COLUMNS_FULL) {
                 s.times.pop_front();
             }
             s.minute.push_back(ms);
@@ -312,7 +347,7 @@ mod sampler {
             }
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        if !size_changed && s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
         s.refreshed = Some(now);
@@ -326,12 +361,12 @@ mod sampler {
             let figures = s.clone();
             drop(held);
             super::super::off_present(move || {
-                let panel = figures.panel().fit(figures.columns);
+                let panel = figures.panel_for(active_size).fit(figures.columns);
                 {
                     let mut held = lock();
                     let t = TOGGLES.load(Ordering::Acquire);
                     match held.as_mut() {
-                        Some(s) if Size::of(t) == Size::Medium && s.session == figures.session => {
+                        Some(s) if Size::of(t) == active_size && s.session == figures.session => {
                             s.columns = s.columns.max(panel.columns);
                         }
                         _ => return,
@@ -341,7 +376,7 @@ mod sampler {
             });
             return;
         }
-        let panel = s.panel().fit(s.columns);
+        let panel = s.panel_for(active_size).fit(s.columns);
         s.columns = panel.columns;
         super::super::show_in_corner(panel);
     }
@@ -354,18 +389,22 @@ mod sampler {
         }
     }
 
-    /// A span that ends at the panel's right edge.
-    fn right(text: impl Into<String>, tone: Tone) -> Span {
+    /// A span that ends at the panel's right edge (`cols`).
+    fn right_at(cols: u16, text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
-        span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
+        span(cols.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
     }
 
-    /// A row of a label at the left and its value at the right.
-    fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
+    /// A row of a label at the left and its value at the right (`cols`).
+    fn line_at(cols: u16, label: &str, value: impl Into<String>, tone: Tone) -> Row {
         Row {
             band: Band::Plain,
-            spans: vec![span(0, label, Tone::Dim), right(value, tone)],
+            spans: vec![span(0, label, Tone::Dim), right_at(cols, value, tone)],
         }
+    }
+
+    fn rule_row() -> Row {
+        Row { band: Band::Rule, spans: Vec::new() }
     }
 
     /// A frame time as the rate it makes and itself, in the columns every
@@ -426,7 +465,7 @@ mod sampler {
     /// row for each of these of [`ROW_LEAST`] or more, its name in its
     /// colour and its size, with a bar of its share of the same scale
     /// under it; the smaller ones, whatever they are, in one row.
-    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
+    fn memory(rows: &mut Vec<Row>, cols: u16, budget: u64, used: u64, max_rows: Option<usize>) {
         let a = crate::hostmem::now();
         let mut parts: Vec<(&str, u64, [u8; 3])> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
@@ -448,8 +487,16 @@ mod sampler {
             let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
             parts.insert(at, (larp_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
         }
-        let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
+        let mut small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
         parts.retain(|p| p.1 >= ROW_LEAST);
+        if let Some(cap) = max_rows
+            && parts.len() > cap
+        {
+            for &(_, b, _) in &parts[cap..] {
+                small += b;
+            }
+            parts.truncate(cap);
+        }
         if small > 0 {
             parts.push((larp_core::i18n::text("perf.smaller_pools"), small, OTHER));
         }
@@ -457,14 +504,69 @@ mod sampler {
             // The remainder's name in the panel's dim tone: its colour is
             // dimmer, as its bar's place is.
             let tone = if c == UNNAMED { Tone::Dim } else { Tone::Rgb(c) };
-            let spans = vec![span(0, name, tone), right(size(bytes), Tone::Text)];
+            let spans = vec![span(0, name, tone), right_at(cols, size(bytes), Tone::Text)];
             rows.push(Row { band: Band::Plain, spans });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
         }
     }
 
+    fn active_flags_summary() -> &'static str {
+        static FLAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        FLAGS.get_or_init(|| {
+            let mut tags: Vec<&'static str> = Vec::new();
+            if crate::rt_omm_bake::active() {
+                tags.push("OMM");
+            }
+            let env_on = |k: &str| matches!(std::env::var(k).as_deref(), Ok("1" | "true" | "on" | "always"));
+            if env_on("LARP_TEXTURE_PAGE_DECOMMIT") {
+                tags.push("DECOM");
+            }
+            if std::env::var("LARP_HOST_FLOAT").as_deref() != Ok("0") {
+                tags.push("HF");
+            }
+            if std::env::var("LARP_NATIVE_BIT_OPS").as_deref() != Ok("0") {
+                tags.push("BIT");
+            }
+            if std::env::var("LARP_LDS_BATCH").as_deref() != Ok("0") {
+                tags.push("LDS");
+            }
+            if std::env::var("LARP_CSE_LOCAL").as_deref() != Ok("0") {
+                tags.push("CSE");
+            }
+            if tags.is_empty() { "-".to_owned() } else { tags.join(" ") }
+        })
+    }
+
+    fn mip_eviction_label() -> &'static str {
+        static LABEL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        *LABEL.get_or_init(|| {
+            if larp_core::switch::on("LARP_KEPT_ORDER") { "Title" } else { "LRU" }
+        })
+    }
+
+    fn upscaler_label(each: u32, fg_name: &str) -> String {
+        let rr = crate::dlss::ray_reconstruction_wanted();
+        let mut parts: Vec<String> = Vec::new();
+        if each > 1 && !fg_name.is_empty() {
+            parts.push(format!("{fg_name} {each}x FG"));
+        } else if crate::dlss::model_folder().is_some() {
+            parts.push("DLSS".to_owned());
+        } else {
+            parts.push("Native".to_owned());
+        }
+        if rr {
+            parts.push("RR".to_owned());
+        }
+        parts.join(" + ")
+    }
+
     impl Sampler {
-        fn panel(&self) -> Panel {
+        pub(super) fn panel_for(&self, mode: Size) -> Panel {
+            let full = mode == Size::Full;
+            let cols = if full { COLUMNS_FULL } else { COLUMNS_MEDIUM };
+            let right = |text: String, tone: Tone| right_at(cols, text, tone);
+            let line = |label: &str, value: String, tone: Tone| line_at(cols, label, value, tone);
+
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -475,9 +577,8 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
+            let (each, fg_name, _, streamline) = super::generation();
             let shown = if streamline {
-                // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
             } else {
                 match (self.presents.front(), self.presents.back()) {
@@ -487,7 +588,9 @@ mod sampler {
                     _ => None,
                 }
             };
-            let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let graph_limit = graph(cols);
+            let graph_slice_start = self.times.len().saturating_sub(graph_limit);
+            let longest = self.times.iter().skip(graph_slice_start).copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
@@ -506,80 +609,159 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
-            // The frames' times, a bar each, the top of the graph the
-            // longest (at least 33.3 ms, a frame at 30 fps); one more than
-            // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
+            let mut sorted: Vec<f32> = self.times.iter().skip(graph_slice_start).copied().collect();
             sorted.sort_by(f32::total_cmp);
             let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
             let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
                 .iter()
+                .skip(graph_slice_start)
                 .map(|&ms| {
                     let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
-            rows.push(Row {
-                band: Band::Bars(bars),
-                spans: Vec::new(),
-            });
-            // The last minute's frames: the slowest hundredth and the
-            // slowest thousandth of them, each as the mean of those
-            // frames' times (at least one frame), and the longest.
+            rows.push(Row { band: Band::Bars(bars), spans: Vec::new() });
+
+            if full && n > 0 {
+                let avg = sum / n as f32;
+                rows.push(line("Med / Avg", format!("{median:.1} / {avg:.1} ms"), Tone::Value));
+            }
             if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
-                    rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
+                    rows.push(line(larp_core::i18n::text(key), "-".to_owned(), Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
-            let [busy, copied] =
-                [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+
+            let [busy, copied, cpu_prep, gpu_wait] = [&BUSY, &COPIED, &CPU_PREP_MS, &GPU_WAIT_MS]
+                .map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !copied.is_nan() {
-                let busy = if busy.is_nan() {
-                    "-".to_owned()
+                let busy_txt = if busy.is_nan() { "-".to_owned() } else { format!("{busy:.0}%") };
+                if full {
+                    let bound = if !busy.is_nan() && busy >= 95.0 {
+                        "GPU"
+                    } else if !busy.is_nan() && busy < 85.0 {
+                        "CPU"
+                    } else {
+                        "BAL"
+                    };
+                    let prep_txt = if cpu_prep.is_nan() { "-".to_owned() } else { format!("{cpu_prep:.1}") };
+                    let wait_txt = if gpu_wait.is_nan() { "-".to_owned() } else { format!("{gpu_wait:.1}") };
+                    rows.push(line(
+                        "GPU / Copy",
+                        format!("{busy_txt} ({bound}) {copied:.1} MB/f"),
+                        Tone::Value,
+                    ));
+                    rows.push(line("CPU / GPU wait", format!("{prep_txt} / {wait_txt} ms"), Tone::Value));
+                    let draws = DRAWS_PER_FRAME.load(Ordering::Relaxed);
+                    let dropped = DROPPED_PER_FRAME.load(Ordering::Relaxed);
+                    let indirect = INDIRECT_PER_FRAME.load(Ordering::Relaxed);
+                    let draw_tone = if dropped > 0 { Tone::Fixed } else { Tone::Value };
+                    rows.push(line(
+                        "Draws / Indir",
+                        format!("{draws} / {indirect} ({dropped} drop)"),
+                        draw_tone,
+                    ));
                 } else {
-                    format!("{busy:.0}%")
-                };
-                rows.push(line(
-                    "GPU",
-                    format!("{busy}  {copied:.0} MB/frame"),
-                    Tone::Value,
-                ));
+                    rows.push(line("GPU", format!("{busy_txt}  {copied:.0} MB/frame"), Tone::Value));
+                }
             }
-            // Memory: the process's committed private memory, labelled
-            // Commit, not RAM: it counts pages committed whether in the PC's
-            // physical memory or not, so it reads above the resident figure
-            // (`crate::host::private_bytes`: one counter, no walk of the
-            // working set on the present thread); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
-            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
+            if full {
+                rows.push(line("Upscaler", upscaler_label(each, fg_name), Tone::Rgb(GENERATED)));
+                rows.push(rule_row());
+            }
+
+            // Memory & VRAM section
+            let proc_commit = crate::host::private_bytes();
+            if full {
+                let free_commit = crate::host::last_commit_headroom_bytes();
+                let hard_p = crate::host::in_commit_pressure();
+                let soft_p = crate::host::in_soft_commit_pressure();
+                let commit_tone = if hard_p || soft_p { Tone::Fixed } else { Tone::Value };
+                let tag = if hard_p {
+                    " [LOW]"
+                } else if soft_p {
+                    " [SOFT]"
+                } else {
+                    ""
+                };
+                let free_str = if free_commit > 0 {
+                    format!("{:.1} GB free{tag}", gb(free_commit))
+                } else {
+                    format!("sampling{tag}")
+                };
+                rows.push(line("Commit", format!("{:.1} GB ({free_str})", gb(proc_commit)), commit_tone));
+                let (arena_comm, tex_decom) = crate::pager::arena_commit_stats();
+                rows.push(line(
+                    "Arena / Decom",
+                    format!("{} / {}", size(arena_comm), size(tex_decom)),
+                    Tone::Text,
+                ));
+            } else {
+                rows.push(line("Commit", format!("{:.1} GB", gb(proc_commit)), Tone::Value));
+            }
+
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                memory(&mut rows, g[0][0], g[0][1]);
-                if g[1][1] >= 1 << 29 {
+                rows.push(line(
+                    "VRAM",
+                    format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])),
+                    over(g[0]),
+                ));
+                memory(&mut rows, cols, g[0][0], g[0][1], if full { Some(5) } else { None });
+                if full || g[1][1] >= 1 << 29 {
+                    let shared_tone = if g[1][1] > g[1][0] || (full && g[1][1] >= 4u64 << 30) {
+                        Tone::Fixed
+                    } else {
+                        Tone::Value
+                    };
                     rows.push(line(
-                        larp_core::i18n::text("perf.shared"),
+                        if full { "PCIe Shared" } else { larp_core::i18n::text("perf.shared") },
                         format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
-                        over(g[1]),
+                        shared_tone,
                     ));
                 }
             }
-            // Host pipelines made and loaded so far; and, while any is being
-            // made, those being made now and those queued behind them (the
-            // queue's count holds both).
+
+            if full {
+                let queued_mips = crate::mips::queued_count();
+                let refusals = crate::pager::budget_refusals();
+                let stage = crate::cardmem::pressure_stage();
+                let mip_tone = if refusals > 0 || stage > 0 { Tone::Fixed } else { Tone::Text };
+                rows.push(line(
+                    "Mips / Pager",
+                    format!("{} q:{queued_mips} ref:{refusals} p:{stage}", mip_eviction_label()),
+                    mip_tone,
+                ));
+                rows.push(rule_row());
+                // RT / OMM section
+                let (bk, ch, fail, rdy) = crate::rt_omm_bake::overlay_counts();
+                let omm_txt = if crate::rt_omm_bake::active() {
+                    format!("ON {bk}bk {ch}ch {rdy}rdy")
+                } else {
+                    "OFF".to_owned()
+                };
+                let omm_tone = if fail > 0 { Tone::Fixed } else if crate::rt_omm_bake::active() { Tone::Now } else { Tone::Dim };
+                rows.push(line("RT HW OMM", omm_txt, omm_tone));
+            }
+
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+            if full {
+                let (hits, misses) = crate::shader_cache::counts();
+                rows.push(line(
+                    "Pipelines",
+                    format!("{} ({hits}h/{misses}m)", made + loaded),
+                    Tone::Value,
+                ));
+            } else {
+                rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+            }
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(
@@ -588,7 +770,40 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
-            Panel { columns: COLUMNS, rows }
+            if full {
+                rows.push(line("Build", crate::host::build_name().to_owned(), Tone::Dim));
+                rows.push(line("Flags", active_flags_summary().to_owned(), Tone::Dim));
+            }
+            Panel { columns: cols, rows }
         }
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::{Size, parse_env_size, session};
+
+    #[test]
+    fn f9_cycles_four_states_off_small_medium_full() {
+        assert_eq!(Size::of(0), Size::Off);
+        assert_eq!(Size::of(1), Size::Small);
+        assert_eq!(Size::of(2), Size::Medium);
+        assert_eq!(Size::of(3), Size::Full);
+        assert_eq!(Size::of(4), Size::Off);
+        assert_eq!(session(0), 0);
+        assert_eq!(session(3), 0);
+        assert_eq!(session(4), 1);
+    }
+
+    #[test]
+    fn perf_overlay_env_parses_full_and_dev() {
+        assert_eq!(parse_env_size(""), Size::Off);
+        assert_eq!(parse_env_size("0"), Size::Off);
+        assert_eq!(parse_env_size("mini"), Size::Small);
+        assert_eq!(parse_env_size("1"), Size::Medium);
+        assert_eq!(parse_env_size("medium"), Size::Medium);
+        assert_eq!(parse_env_size("full"), Size::Full);
+        assert_eq!(parse_env_size("dev"), Size::Full);
+        assert_eq!(parse_env_size("3"), Size::Full);
     }
 }

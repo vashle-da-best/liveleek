@@ -82,11 +82,16 @@ pub fn sources() -> &'static [(&'static str, &'static str)] {
         "dxbc.rs",
         "dxil.rs",
         "emit/bitcode.rs",
+        "emit/bitcode/d2.rs",
         "emit/bitcode/opt.rs",
+        "emit/bitcode/uniform_analysis.rs",
         "emit/by_hash.rs",
         "emit/container.rs",
         "emit/halves.rs",
         "emit/lower.rs",
+        "emit/lower/bit_native.rs",
+        "emit/lower/div_f32.rs",
+        "emit/lower/lds_batch.rs",
         "emit/made.rs",
         "emit/mesh_link.rs",
         "emit/mod.rs",
@@ -159,6 +164,8 @@ pub fn pack_rule_sources() -> impl Iterator<Item = &'static str> {
 pub fn aux_sources() -> &'static [(&'static str, &'static str)] {
     &[
         ("emit/host.rs", include_str!("emit/host.rs")),
+        ("emit/omm.rs", include_str!("emit/omm.rs")),
+        ("emit/omm_bake.rs", include_str!("emit/omm_bake.rs")),
         ("emit/rect.rs", include_str!("emit/rect.rs")),
         ("emit/validator.rs", include_str!("emit/validator.rs")),
     ]
@@ -167,10 +174,17 @@ pub fn aux_sources() -> &'static [(&'static str, &'static str)] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_CSE_LOCAL",
+    "LARP_EARLY_DEPTH_RECOVER",
     "LARP_EXEC_LOAD_SKIPS",
     "LARP_HW_F16_RTZ",
+    "LARP_LDS_BATCH",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_NATIVE_BIT_OPS",
+    "LARP_RT_OMM",
+    "LARP_RT_OMM_REPLACE",
+    "LARP_SHADER_D2",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

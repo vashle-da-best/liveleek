@@ -1,10 +1,10 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms><ImplicitUsings>disable</ImplicitUsings><Nullable>disable</Nullable>
     <PlatformTarget>x64</PlatformTarget><RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <AssemblyName>Liveleek</AssemblyName><RootNamespace>Liveleek</RootNamespace>
-    <GenerateAssemblyInfo>false</GenerateAssemblyInfo><DefineConstants>$(DefineConstants);WALLABY1324</DefineConstants>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo><DefineConstants>$(DefineConstants);BUNNY1343</DefineConstants>
     <ApplicationManifest>Windows.manifest</ApplicationManifest><ApplicationIcon>Resources/Liveleek.ico</ApplicationIcon>
     <PublishSingleFile>true</PublishSingleFile><SelfContained>true</SelfContained><IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <PublishTrimmed>false</PublishTrimmed><DebugType>embedded</DebugType>

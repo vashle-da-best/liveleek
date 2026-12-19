@@ -97,6 +97,9 @@ pub(crate) fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        if larp_shader::emit::rt_omm() {
+            hash.update(b"LARP_RT_OMM=1\0");
+        }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
