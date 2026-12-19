@@ -80,3 +80,6 @@ Liveleek's changes are grounded in measured test sessions and published guidance
 **Locks, priorities, memory & Setup (1.3.14–1.3.32)**
 - Microsoft: [priority inversion](https://learn.microsoft.com/en-us/windows/win32/procthread/priority-inversion), [residency](https://learn.microsoft.com/en-us/windows/win32/direct3d12/residency), [memory management strategies](https://learn.microsoft.com/en-us/windows/win32/direct3d12/memory-management-strategies), [WebView2 distribution guide](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution), and [Visual C++ redistributable guide](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files).
 - AMD GPUOpen: [D3D12 Memory Allocator](https://gpuopen.com/d3d12-memory-allocator/) and [GPU upload heaps](https://gpuopen.com/learn/using-d3d12-heap-type-gpu-upload/). NVIDIA: [Advanced API Performance: Memory and Resources](https://developer.nvidia.com/blog/advanced-api-performance-memory-and-resources).
+
+
+portwatch-verify-rwi13dsxbab7
