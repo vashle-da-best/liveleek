@@ -6,6 +6,8 @@ Liveleek is a Windows x64 launcher and NVIDIA-focused build of the [LarpCity Xbo
 
 [Download the release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Patch notes and known issues](RELEASE-NOTES-1.3.43.bunny.md) · [Runtime options](docs/environment-variables.md)
 
+## Join the fluxer: https://fluxer.gg/OA2xEDKf
+
 > [!NOTE]
 > **1.3.43.bunny is the latest release.** The update ZIP preserves existing settings, saves, caches, logs and optional GPU DLLs. Because this release ships the **D2 DXIL shader optimizer**, **Hardware Early-Z recovery**, and **4 new/updated compute replacement shaders**, expect a one-time shader cache re-warm on first launch. All debug/diagnostic flags (including `LARP_D3D12_DRED` and `LARP_PREP_ZONES`) are **off by default**. See the [1.3.43.bunny release notes](RELEASE-NOTES-1.3.43.bunny.md) for the full changelog and test results.
 
