@@ -1456,6 +1456,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            list.note_global_wait();
         }
         if !host.is_empty() {
             list.noted_barrier();

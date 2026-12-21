@@ -83,7 +83,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -110,11 +110,48 @@ const MOST_GENERATED: u32 = 5;
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// The state our pictures (the kept frame and the generated ones) are in
-/// between the lists that use them: the two they are shown from, a copy
-/// where a picture has the window's size and nothing lies over it, a draw
-/// where not.
+/// between the lists that use them: a copy's source (shown by a copy where a
+/// picture has the window's size and nothing lies over it) and a shader's
+/// read outside the pixel stage. Both are states a compute list may move a
+/// texture to, so frame generation's evaluation on its own compute queue
+/// (`Host::run_on_fg_queue`, 1.3.47) leaves the pictures at rest there; the
+/// one draw that reads a picture in a pixel shader ([`Presenting::show_pictures`],
+/// stretched to the window) moves it to [`PICTURE_DRAWN`] and back in its own
+/// list. (Before 1.3.47 the rest held the pixel read instead, which a compute
+/// list may not name.)
 const PICTURE_REST: D3D12_RESOURCE_STATES =
-    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
+    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+
+/// [`PICTURE_REST`] with the pixel shader's read, for the draw that stretches
+/// a picture over the window.
+const PICTURE_DRAWN: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(PICTURE_REST.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
+
+/// The DLSS-G evaluation on its own queue failed once: it runs on the
+/// graphics queue for the rest of the run ([`Phase`]).
+static FG_QUEUE_BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// What one recording of the generation records ([`Presenting::run_gen`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// Everything, on one graphics list.
+    Both,
+    /// The copies of the title's pictures, a feature made where none is, and
+    /// the barriers into the evaluation's states: on the graphics queue.
+    Copies,
+    /// The evaluation and the barriers back to rest: on the compute queue of
+    /// frame generation's own, behind the copies.
+    Evaluation,
+}
+
+impl Phase {
+    fn copies(self) -> bool {
+        self != Phase::Evaluation
+    }
+    fn evaluates(self) -> bool {
+        self != Phase::Copies
+    }
+}
 
 /// The state our copies of the planes over the picture are in between the
 /// lists that use them: the one they are drawn from.
@@ -848,7 +885,16 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Our copies of the frames' depth and motion vectors, a few sets: a set is
+/// written again only once nothing holds it but this pool (the frame's
+/// inputs until its present, the generation's retiring until `gen_fence`
+/// passes), since the evaluation on its own queue (1.3.47) may still read the
+/// last frame's set while the title's next frame copies into a set.
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+/// The most sets [`COPIES`] makes for one size; with all of them held a
+/// frame's inputs are not copied (it is presented as it is).
+const MOST_COPIES: usize = 4;
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -915,9 +961,17 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    let mut pool = held(&COPIES);
+    pool.retain(|c| c.made_for == [depth_key, vectors_key]);
+    if let Some(copies) = pool.iter().find(|c| Arc::strong_count(c) == 1) {
         return Some(copies.clone());
+    }
+    if pool.len() >= MOST_COPIES {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(sets = pool.len(), "frame generation: every set of depth and motion vector copies is still read; this frame's inputs are not copied (said once)");
+        }
+        return None;
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -937,7 +991,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    pool.push(made.clone());
     Some(made)
 }
 
@@ -1333,6 +1387,12 @@ struct Presenting {
     gen_fence: ID3D12Fence,
     gen_sent: u64,
     gen_lists: Vec<OwnList>,
+    /// Compute lists of the evaluation on frame generation's own queue, by
+    /// the `gen_fence` value signalled behind their last run.
+    eval_lists: Vec<OwnList>,
+    /// Signalled on `queues[GRAPHICS]` behind the copies an evaluation on
+    /// the own queue reads (same values as `gen_fence`); that queue waits for it.
+    copies_fence: ID3D12Fence,
     /// Resources referenced by FG generation lists until `gen_fence` passes.
     gen_retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// Signalled on `present_queue` (or `GRAPHICS` fallback) behind each `show()`.
@@ -1386,12 +1446,16 @@ impl Presenting {
         let gen_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         // SAFETY: plain object creation.
         let present_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        // SAFETY: plain object creation.
+        let copies_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
             gen_fence,
             gen_sent: 0,
             gen_lists: Vec::new(),
+            eval_lists: Vec::new(),
+            copies_fence,
             gen_retiring: Vec::new(),
             present_fence,
             present_sent: 0,
@@ -1444,15 +1508,24 @@ impl Presenting {
     /// Acquires a recycled or newly created DIRECT command list from `lists`
     /// whose last submission is `<= finished`.
     fn acquire_list(host: &Host, lists: &mut Vec<OwnList>, finished: u64) -> Option<usize> {
+        Self::acquire_typed(host, lists, finished, D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    /// [`Self::acquire_list`] for lists of type `kind`.
+    fn acquire_typed(
+        host: &Host,
+        lists: &mut Vec<OwnList>,
+        finished: u64,
+        kind: D3D12_COMMAND_LIST_TYPE,
+    ) -> Option<usize> {
         if let Some(i) = lists.iter().position(|l| l.sent <= finished) {
             return Some(i);
         }
         // SAFETY: plain object creation.
         let made = unsafe {
             (|| -> windows::core::Result<OwnList> {
-                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
                 list.Close()?;
                 Ok(OwnList {
                     allocator,
@@ -1476,11 +1549,22 @@ impl Presenting {
 
     /// Records with `record` into a recycled generation list, runs it on
     /// `queues[GRAPHICS]`, and signals `gen_fence`.
+    ///
+    /// `split` (DLSS-G with a queue of its own, `Host::run_on_fg_queue`):
+    /// `record` is called twice, [`Phase::Copies`] into the graphics list,
+    /// which signals `copies_fence` instead, then [`Phase::Evaluation`] into a
+    /// compute list run on the own queue behind `copies_fence`, which signals
+    /// `gen_fence`. The graphics queue never waits for the evaluation, so it
+    /// goes on to the title's next frame while the card generates; whatever
+    /// shows the pictures waits for `gen_fence` as before. The evaluation's
+    /// list takes no timestamps (`crate::cardzones` counts the two host
+    /// queues only).
     fn run_gen(
         &mut self,
         host: &Host,
         name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+        split: bool,
+        mut record: impl FnMut(Phase, &ID3D12GraphicsCommandList, Option<&crate::cardzones::OwnerLanded>),
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.gen_fence.GetCompletedValue() };
@@ -1493,6 +1577,16 @@ impl Presenting {
         let Some(index) = Self::acquire_list(host, &mut self.gen_lists, finished) else {
             return false;
         };
+        let eval_index = if split {
+            let Some(at) = Self::acquire_typed(host, &mut self.eval_lists, finished, D3D12_COMMAND_LIST_TYPE_COMPUTE)
+            else {
+                return false;
+            };
+            Some(at)
+        } else {
+            None
+        };
+        let value = self.gen_sent + 1;
         let own = &mut self.gen_lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
@@ -1501,24 +1595,43 @@ impl Presenting {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
-                record(&own.list, &own.zones);
+                record(if split { Phase::Copies } else { Phase::Both }, &own.list, Some(&own.zones));
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.gen_fence, self.gen_sent + 1)
+                host.run_own(&own.list, if split { &self.copies_fence } else { &self.gen_fence }, value)
             })()
         };
-        match ran {
-            Ok(()) => {
-                self.gen_sent += 1;
-                own.sent = self.gen_sent;
-                true
-            }
-            Err(e) => {
-                own.zones.not_sent();
-                tracing::warn!(error = %e, "frame generation: a generation list did not run");
-                false
-            }
+        if let Err(e) = ran {
+            own.zones.not_sent();
+            tracing::warn!(error = %e, "frame generation: a generation list did not run");
+            return false;
         }
+        own.sent = value;
+        if let Some(at) = eval_index {
+            let eval = &mut self.eval_lists[at];
+            // SAFETY: as above, for a compute list of ours whose last run
+            // finished by `gen_fence`.
+            let ran = unsafe {
+                (|| -> windows::core::Result<()> {
+                    eval.allocator.Reset()?;
+                    eval.list.Reset(&eval.allocator, None)?;
+                    record(Phase::Evaluation, &eval.list, None);
+                    eval.list.Close()?;
+                    host.run_on_fg_queue(&eval.list, (&self.copies_fence, value), (&self.gen_fence, value))
+                })()
+            };
+            if let Err(e) = ran {
+                // The copies ran and left the pictures in the evaluation's
+                // states; nothing signals `gen_fence` for them: the caller
+                // gives the generator up (a list of ours did not run).
+                FG_QUEUE_BROKEN.store(true, Relaxed);
+                tracing::error!(error = %e, "frame generation: the evaluation on its own queue did not run; the graphics queue evaluates from here on");
+                return false;
+            }
+            eval.sent = value;
+        }
+        self.gen_sent = value;
+        true
     }
 
     /// Records with `record` into a recycled present list, runs it on
@@ -1627,7 +1740,10 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
+                        // The rest holds no pixel read ([`PICTURE_REST`]).
+                        list.ResourceBarrier(&[transition(source, PICTURE_REST, PICTURE_DRAWN)]);
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        list.ResourceBarrier(&[transition(source, PICTURE_DRAWN, PICTURE_REST)]);
                     }
                     for (plane, viewed) in &pictures.over {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
@@ -2256,7 +2372,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Requests recreating the active frame-generation feature on the next present
@@ -2551,8 +2667,11 @@ pub(crate) fn present(
     let record_start = first.map(|_| Instant::now());
     let mut evaluate_us = None;
     let mut replaced_history = None;
-    let ran = p.run_gen(host, CARD_KEPT, |list, zones| {
-        if feature.is_none() {
+    // DLSS-G evaluates on a compute queue of its own where there is one
+    // (`Phase`); the other generators record graphics work and stay whole.
+    let split = generator == Generator::Dlss && host.has_fg_queue() && !FG_QUEUE_BROKEN.load(Relaxed);
+    let ran = p.run_gen(host, CARD_KEPT, split, |phase, list, zones| {
+        if phase.copies() && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
@@ -2561,24 +2680,31 @@ pub(crate) fn present(
         // one does (`crate::barriers::bracket`); our pictures and copies in
         // their states of rest, which they are left in.
         unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
+            if phase.copies() {
+                let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                for plane in over {
+                    let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                    read.extend(there);
+                    unread.extend(from);
+                }
+                crate::barriers::record_textures(list, &read);
+                let pre_copy = pre_copy_barriers(&pictures.kept, pictures.over.iter().zip(over).map(|((ours, _), _)| ours));
+                list.ResourceBarrier(&pre_copy);
+                list.CopyResource(&pictures.kept, &shown.texture);
+                for ((ours, _), plane) in pictures.over.iter().zip(over) {
+                    list.CopyResource(ours, &plane.0.texture);
+                }
+                crate::barriers::record_textures(list, &unread);
+                let pre_fg = pre_fg_barriers(&pictures, over.len(), feature.is_some(), hudless.as_ref());
+                list.ResourceBarrier(&pre_fg);
             }
-            crate::barriers::record_textures(list, &read);
-            let pre_copy = pre_copy_barriers(&pictures.kept, pictures.over.iter().zip(over).map(|((ours, _), _)| ours));
-            list.ResourceBarrier(&pre_copy);
-            list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.CopyResource(ours, &plane.0.texture);
+            if !phase.evaluates() {
+                return;
             }
-            crate::barriers::record_textures(list, &unread);
-            let pre_fg = pre_fg_barriers(&pictures, over.len(), feature.is_some(), hudless.as_ref());
-            list.ResourceBarrier(&pre_fg);
             if let Some(feature) = &feature {
-                zones.mark(list, feature.made_for.generator.card_name());
+                if let Some(zones) = zones {
+                    zones.mark(list, feature.made_for.generator.card_name());
+                }
                 match &feature.of {
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
@@ -2674,8 +2800,22 @@ pub(crate) fn present(
     });
     if let Some(start) = record_start {
         tracing::info!(frame = crate::frame::current(), reused, ?pictures_us, ?evaluate_us,
-            record_submit_us = start.elapsed().as_micros() as u64, ran,
+            record_submit_us = start.elapsed().as_micros() as u64, ran, own_queue = split,
             "DLSS first frame generation timing");
+    }
+    if split && let Some(why) = &failure {
+        // NGX may refuse an evaluation on a compute list: the graphics queue
+        // evaluates from the next frame on (the pictures are back at rest,
+        // the evaluation list's barriers ran).
+        if !FG_QUEUE_BROKEN.swap(true, Relaxed) {
+            tracing::error!(%why, "frame generation: DLSS-G evaluation failed on its own compute queue; the graphics queue evaluates from here on");
+        }
+    }
+    if split && ran && failure.is_none() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if feature.is_some() && !SAID.swap(true, Relaxed) {
+            tracing::info!("frame generation: DLSS-G evaluated on its own compute queue (first frame)");
+        }
     }
     // What the generation list names, until `gen_fence` passes.
     let gen_value = p.gen_sent;
@@ -3921,5 +4061,114 @@ mod barrier_batch_tests {
                 (kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod fg_queue_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12CreateDevice, D3D12GetDebugInterface, ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12Debug,
+        ID3D12Device, ID3D12InfoQueue, D3D12_COMMAND_QUEUE_DESC, D3D12_MESSAGE_SEVERITY_ERROR,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    };
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory4, DXGI_CREATE_FACTORY_FLAGS};
+
+    #[test]
+    fn picture_rest_is_compute_legal_and_phases_split() {
+        assert_eq!(PICTURE_REST.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
+        assert_ne!(PICTURE_DRAWN.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
+        assert_eq!(PICTURE_DRAWN.0 & PICTURE_REST.0, PICTURE_REST.0);
+        assert!(Phase::Both.copies() && Phase::Both.evaluates());
+        assert!(Phase::Copies.copies() && !Phase::Copies.evaluates());
+        assert!(!Phase::Evaluation.copies() && Phase::Evaluation.evaluates());
+    }
+
+    /// Errors the debug layer stored, after recording `states` (from, to)
+    /// for fresh textures on a COMPUTE list and running it on a COMPUTE queue.
+    unsafe fn compute_list_errors(device: &ID3D12Device, states: &[(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)]) -> u64 {
+        unsafe {
+            let info: ID3D12InfoQueue = device.cast().expect("the debug layer's info queue");
+            info.ClearStoredMessages();
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let textures: Vec<ID3D12Resource> = states
+                .iter()
+                .map(|(from, _)| {
+                    let mut made: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, *from, None, &mut made)
+                        .expect("a texture");
+                    made.expect("a texture")
+                })
+                .collect();
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })
+                .expect("a compute queue");
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("an allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).expect("a list");
+            let barriers: Vec<_> = textures.iter().zip(states).map(|(t, (from, to))| transition(t, *from, *to)).collect();
+            list.ResourceBarrier(&barriers);
+            let closed = list.Close().is_ok();
+            if closed {
+                queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+                queue.Signal(&fence, 1).expect("a signal");
+                while fence.GetCompletedValue() < 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            let errors = (0..info.GetNumStoredMessages())
+                .filter(|&i| {
+                    let mut len = 0usize;
+                    let _ = info.GetMessage(i, None, &mut len);
+                    let mut bytes = vec![0u8; len.max(1)];
+                    let message = bytes.as_mut_ptr().cast::<windows::Win32::Graphics::Direct3D12::D3D12_MESSAGE>();
+                    info.GetMessage(i, Some(message), &mut len).is_ok() && (*message).Severity == D3D12_MESSAGE_SEVERITY_ERROR
+                })
+                .count() as u64;
+            errors + u64::from(!closed)
+        }
+    }
+
+    /// The barriers the evaluation on frame generation's own compute queue
+    /// records (`post_fg_barriers`, with a colour without the interface) are
+    /// accepted on a COMPUTE list by the D3D12 debug layer on WARP; a move to
+    /// the pixel shader's read (the rest before 1.3.47) is refused, so the
+    /// check sees what it checks for.
+    #[test]
+    #[ignore = "WARP with the D3D12 debug layer (Graphics Tools); run by name"]
+    fn evaluation_barriers_are_legal_on_a_compute_list() {
+        // SAFETY: plain D3D12 creation calls; the debug layer is enabled
+        // before the device is made.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            D3D12GetDebugInterface(&mut debug).expect("the D3D12 debug layer (install Graphics Tools)");
+            debug.expect("the debug interface").EnableDebugLayer();
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a DXGI factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the WARP adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a WARP device");
+            let device = device.expect("a WARP device");
+            let ours: Vec<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
+                post_fg_barriers_with(&0u8, [&1u8, &2u8, &3u8], Some(&4u8), |_, from, to| (from, to));
+            assert_eq!(compute_list_errors(&device, &ours), 0, "the evaluation's barriers on a compute list: {ours:?}");
+            let old_rest = D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
+            let refused = compute_list_errors(&device, &[(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, old_rest)]);
+            assert!(refused > 0, "the debug layer did not refuse a pixel-shader state on a compute list");
+        }
     }
 }

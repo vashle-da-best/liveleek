@@ -11,11 +11,13 @@ namespace Liveleek {
         void Launch() {
             Apply(()=>{
                 if(Running) return;
-                foreach(Process existing in Process.GetProcessesByName("larp")) {
+                foreach(string name in Install.RuntimeProcesses)
+                foreach(Process existing in Process.GetProcessesByName(name)) {
                     using(existing) {
                         if(!existing.HasExited) throw new InvalidOperationException("Close the current LARP session before launching another.");
                     }
                 }
+                PrepareMods();
                 var start=install.StartInfo(profile);
                 targetScreen=profile.Monitor; targetBorderless=profile.Display=="borderless"; positioned=false;
                 string path=Path.Combine(install.Logs(profile),"liveleek-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".log");
@@ -235,9 +237,25 @@ namespace Liveleek {
             File.WriteAllText(install.Runtime,"inert test file");
             File.WriteAllText(Path.Combine(install.Shaders,"test.dxil"),"inert test shader");
             var defaults = new Profile();
-            if(defaults.Upscaler!="off" || defaults.FrameGen!="off" || defaults.TexturePressure || defaults.RayReconstruction ||
+            if(defaults.Upscaler!="off" || defaults.FrameGen!="off" || defaults.RayReconstruction ||
                 defaults.Advanced.ContainsKey("LARP_TEX_COMPACT") || defaults.Advanced.ContainsKey("LARP_FG_BACKEND"))
                 throw new Exception("The fresh profile enables optional GPU features.");
+            // 1.3.44: lowering texture detail when VRAM is full is on for a fresh profile.
+            if(!defaults.TexturePressure) throw new Exception("Texture pressure is not on by default.");
+            // 1.3.45: Diagnostic mode (DRED and the hitch log) is off for a fresh profile.
+            if(defaults.DiagnosticMode) throw new Exception("Diagnostic mode is on by default.");
+            // 1.3.51: the small VRAM margin is off for a fresh profile.
+            if(defaults.SmallVramMargin) throw new Exception("The small VRAM margin is on by default.");
+            // The runtime build for this CPU: bin/larp.exe unless the CPU lacks its instructions
+            // and bin/larp-compat.exe is there.
+            if(!String.Equals(Install.RuntimeFor(install.Bin,false),Path.Combine(install.Bin,"larp.exe"),StringComparison.OrdinalIgnoreCase))
+                throw new Exception("Without larp-compat.exe the runtime is not bin/larp.exe.");
+            File.WriteAllText(Path.Combine(install.Bin,Install.CompatRuntimeName),"inert test file");
+            if(!String.Equals(Install.RuntimeFor(install.Bin,false),Path.Combine(install.Bin,Install.CompatRuntimeName),StringComparison.OrdinalIgnoreCase) ||
+                !String.Equals(Install.RuntimeFor(install.Bin,true),Path.Combine(install.Bin,"larp.exe"),StringComparison.OrdinalIgnoreCase))
+                throw new Exception("The runtime build is not chosen by the CPU.");
+            File.Delete(Path.Combine(install.Bin,Install.CompatRuntimeName));
+            if(!Install.CpuRunsOptimized()) throw new Exception("This PC's CPU is not counted as x86-64-v3 (the build PC has one).");
             var p=new Profile { Game="Game Folder", Upscaler="off", FrameGen="off", Console="series-s", RayTracing=false, Refresh="180" };
             string exe=install.GameExe(p);
             Directory.CreateDirectory(Path.GetDirectoryName(exe));
@@ -249,11 +267,24 @@ namespace Liveleek {
                 start.EnvironmentVariables["LARP_PIPELINE_CACHE_DIR"]!=Path.Combine(root,"cache","pipelines") ||
                 start.EnvironmentVariables["TEMP"]!=Path.Combine(root,"temp") ||
                 start.EnvironmentVariables["LARP_WARM"]!="used" || start.EnvironmentVariables["LARP_KEPT_ORDER"]!="0" ||
-                start.EnvironmentVariables["LARP_TEXTURE_PRESSURE"]!="off" || start.EnvironmentVariables["LARP_DLSS_PRESET"]!="M") throw new Exception("Launch arguments or child environment do not match the profile.");
+                start.EnvironmentVariables["LARP_TEXTURE_PRESSURE"]!="on" || start.EnvironmentVariables["LARP_DLSS_PRESET"]!="M") throw new Exception("Launch arguments or child environment do not match the profile.");
             if(start.EnvironmentVariables["LARP_RAY_RECONSTRUCTION"]!="0") throw new Exception("Ray Reconstruction is not off by default.");
-            p.TexturePressure=true; p.DlssPreset="K"; p.RayReconstruction=true;
+            if(start.EnvironmentVariables.ContainsKey("LARP_D3D12_DRED") || start.EnvironmentVariables.ContainsKey("LARP_HITCH_LOG"))
+                throw new Exception("Diagnostic switches reach the runtime with Diagnostic mode off.");
+            if(start.EnvironmentVariables.ContainsKey("LARP_VRAM_MARGIN_MB")) throw new Exception("A VRAM margin reaches the runtime with the switch off.");
+            p.SmallVramMargin=true; p.Advanced["LARP_VRAM_MARGIN_MB"]="2048";
+            if(install.StartInfo(p).EnvironmentVariables["LARP_VRAM_MARGIN_MB"]!="small") throw new Exception("The small VRAM margin did not reach the runtime.");
+            p.SmallVramMargin=false;
+            if(install.StartInfo(p).EnvironmentVariables["LARP_VRAM_MARGIN_MB"]!="2048") throw new Exception("The Advanced VRAM margin did not reach the runtime.");
+            p.Advanced.Remove("LARP_VRAM_MARGIN_MB");
+            p.DiagnosticMode=true;
             start=install.StartInfo(p);
-            if(start.EnvironmentVariables["LARP_TEXTURE_PRESSURE"]!="on" || start.EnvironmentVariables["LARP_DLSS_PRESET"]!="K" || start.EnvironmentVariables["LARP_RAY_RECONSTRUCTION"]!="1")
+            if(start.EnvironmentVariables["LARP_D3D12_DRED"]!="1" || start.EnvironmentVariables["LARP_HITCH_LOG"]!="1")
+                throw new Exception("Diagnostic mode did not reach the runtime.");
+            p.DiagnosticMode=false;
+            p.TexturePressure=false; p.DlssPreset="K"; p.RayReconstruction=true;
+            start=install.StartInfo(p);
+            if(start.EnvironmentVariables["LARP_TEXTURE_PRESSURE"]!="off" || start.EnvironmentVariables["LARP_DLSS_PRESET"]!="K" || start.EnvironmentVariables["LARP_RAY_RECONSTRUCTION"]!="1")
                 throw new Exception("Texture pressure, DLSS preset or Ray Reconstruction did not reach the runtime.");
             p.RayTracing=true; p.Console="series-x"; p.CardBudget="10640";
             p.Warmup="Full warmup"; p.MipEviction="Title-guided";

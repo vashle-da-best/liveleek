@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT, ID3D12GraphicsCommandList4,
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+    ID3D12GraphicsCommandList4,
 };
 
 use super::{Lease, PostBuild, Structure, map, map_read, put};
@@ -54,6 +55,23 @@ pub(super) fn enabled() -> bool {
             default,
             "host ray tracing: prebuilt BLAS compaction (LARP_RT_OWN_COMPACTION)"
         );
+        on
+    })
+}
+
+/// `LARP_RT_COMPACT_CLONE=1`: the same copies, made in clone mode at the
+/// source's full size instead of compact mode, so nothing is saved. A
+/// diagnostic, as NVIDIA's "Tips: Acceleration Structure Compaction" advises
+/// for crashes or corruption after adding compaction: if a hang stays with
+/// clone copies, the compacted layout is not the cause; if it goes, it is.
+/// Off by default.
+fn clone_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = asked(std::env::var("LARP_RT_COMPACT_CLONE").ok().as_deref(), false);
+        if on {
+            tracing::info!("host ray tracing: prebuilt BLAS copies made in clone mode, nothing compacted (LARP_RT_COMPACT_CLONE)");
+        }
         on
     })
 }
@@ -275,8 +293,9 @@ pub(super) fn record(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
             .as_ref()
             .and_then(|m| m.get(&b.dest))
             .is_some_and(|s| can(s) && is_build(s, &from, &b.size));
-        let compacted = Structure::qword(&b.size);
-        if !stands || !worth(from.len, compacted) {
+        let clone = clone_asked();
+        let compacted = if clone { from.len } else { Structure::qword(&b.size) };
+        if !stands || (!clone && !worth(from.len, compacted)) {
             continue;
         }
         if bytes + from.len > MOST_BYTES && bytes != 0 {
@@ -315,7 +334,11 @@ pub(super) fn record(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
             l4.CopyRaytracingAccelerationStructure(
                 c.to.gpu,
                 c.from.gpu,
-                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                if clone_asked() {
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+                } else {
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
+                },
             );
         }
     }

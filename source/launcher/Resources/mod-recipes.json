@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "mods": [
+    {
+      "id": "menyoo-dx12",
+      "asset": "^Menyoo-DX12-.*windows-x64\\.zip$",
+      "files": { "dxgi.dll": "mods/MenyooDX12.dll", "menyooStuff/": "mods/menyooStuff/" }
+    },
+    {
+      "id": "sirwhy-radio-gta-vi",
+      "files": { "plugins/": "plugins/" },
+      "needs": ["vise"]
+    },
+    {
+      "id": "simple-camera",
+      "files": { "VISE/SimpleCamera.asi": "plugins/SimpleCamera.asi" },
+      "needs": ["vise"]
+    },
+    {
+      "id": "vise-skate",
+      "blocked": "This mod builds itself from your own copy of another game with its own setup program. Install it by hand."
+    },
+    {
+      "id": "xel-framework",
+      "blocked": "This is a multiplayer server's framework, not a mod for the game."
+    }
+  ]
+}

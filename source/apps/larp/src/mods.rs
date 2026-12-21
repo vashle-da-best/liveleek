@@ -10,6 +10,8 @@
 //!   directory before these; set `LARP_NO_MODS=1` to disable all mod directories.
 //!   The `.asi` files beside `ViceHook.dll` are left to ViceHook, which loads them itself,
 //!   once it has loaded; if it fails to load, larp loads them as without it.
+//! - `LARP_MOD_PROFILE=<absolute folder>` (`mod_profile`): the `mods\` of a mod profile's own
+//!   folder in place of those shared folders, after the profile's proxy DLLs.
 //! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
 //!   loaded here, first, by its full path, instead of while Windows starts the process (the
 //!   log and the run summary say which `winmm.dll` was loaded and from where).
@@ -24,7 +26,7 @@ use std::sync::OnceLock;
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+pub(crate) fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
@@ -40,7 +42,7 @@ fn load_library(path: &Path) -> Result<(), u32> {
 }
 
 #[cfg(not(windows))]
-fn load_library(_path: &Path) -> Result<(), u32> {
+pub(crate) fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
@@ -364,7 +366,8 @@ fn load_folders(
 }
 
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
-/// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]).
+/// `%LOCALAPPDATA%\larp\mods` ([`load_folders`]); with a mod profile, from its
+/// `mods\` in place of those ([`shared_or_profile`]).
 pub fn load_mods() {
     let disabled = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
     let configured = std::env::var_os("LARP_MODS_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
@@ -381,15 +384,19 @@ pub fn load_mods() {
         dirs.push(local.join("larp").join("mods"));
     }
 
-    let folders = mod_folders(disabled, configured.as_deref(), &dirs);
+    let profile = crate::mod_profile::dir();
+    let folders = mod_folders(disabled, configured.as_deref(), &shared_or_profile(profile, dirs));
+    let load = |path: &Path| if profile.is_some() { crate::mod_profile::load(path) } else { load_library(path) };
 
-    load_folders(folders, load_library, |event| match event {
+    load_folders(folders, load, |event| match event {
         ModEvent::Loaded(dll) => {
+            crate::mod_profile::note(&dll, crate::mod_profile::State::Loaded);
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());
         }
         ModEvent::Failed(dll, code) => {
+            crate::mod_profile::note(&dll, crate::mod_profile::State::Failed(code));
             let name = file_stem(&dll);
             tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
             eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
@@ -397,6 +404,7 @@ pub fn load_mods() {
         ModEvent::LeftToHost { asi, host } => {
             let name = file_stem(&asi);
             let host_file = host.file_name().unwrap_or_default().to_string_lossy();
+            crate::mod_profile::note(&asi, crate::mod_profile::State::Host(host_file.to_string()));
             tracing::info!(
                 mod_name = %name,
                 path = %asi.display(),
@@ -406,6 +414,12 @@ pub fn load_mods() {
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
     });
+    crate::mod_profile::finish();
+}
+
+/// The folders looked in for mods: a mod profile's `mods\` alone, else the `shared` ones.
+fn shared_or_profile(profile: Option<&Path>, shared: Vec<PathBuf>) -> Vec<PathBuf> {
+    profile.map_or(shared, |dir| vec![dir.join("mods")])
 }
 
 /// The mod folders in search order, each one's `.dll` and `.asi` files: an
@@ -540,6 +554,16 @@ fn load_winmm(_host_name: Option<&str>) {}
 #[cfg(test)]
 mod mod_folders_tests {
     use super::*;
+
+    #[test]
+    fn a_profile_replaces_the_shared_folders() {
+        let shared = vec![PathBuf::from(r"C:\Larp\mods"), PathBuf::from(r"C:\Larp\bin\mods")];
+        assert_eq!(shared_or_profile(None, shared.clone()), shared);
+        assert_eq!(
+            shared_or_profile(Some(Path::new(r"C:\Larp\mods\live\main")), shared),
+            [PathBuf::from(r"C:\Larp\mods\live\main\mods")]
+        );
+    }
 
     #[test]
     fn first_directory_wins_and_only_dlls_and_asi_are_loaded() {

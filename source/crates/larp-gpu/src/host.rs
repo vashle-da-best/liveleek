@@ -264,6 +264,13 @@ pub(crate) struct Host {
     /// presentation so frame-generation `show()` / `Present()` bypasses heavy
     /// title rendering queued on `queues[GRAPHICS]`.
     present_queue: Option<ID3D12CommandQueue>,
+    /// Compute queue (normal priority) for DLSS frame generation's
+    /// evaluation (`crate::dlssfg`), so the 2-6 ms it takes runs beside the
+    /// title's next frame on `queues[GRAPHICS]` instead of after it. Made
+    /// only with `present_queue` (the generated pictures are shown from
+    /// there, never from `GRAPHICS`); `LARP_FG_QUEUE=graphics` (or `0`,
+    /// `off`) keeps the evaluation on `GRAPHICS` as before 1.3.47.
+    fg_queue: Option<ID3D12CommandQueue>,
     /// Fence coordinating `queues[GRAPHICS]` and `present_queue` on non-FG
     /// presents and draining `present_queue` before `ResizeBuffers`.
     present_sync_fence: ID3D12Fence,
@@ -4589,6 +4596,7 @@ fn create() -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -4659,6 +4667,33 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!("present queue: off (LARP_FG_PRESENT_QUEUE=0), sharing graphics queue");
             None
         };
+        let want_fg_queue = !matches!(
+            std::env::var("LARP_FG_QUEUE").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0") | Some("off") | Some("false") | Some("no") | Some("graphics")
+        );
+        let fg_queue = if want_fg_queue && present_queue.is_some() {
+            match device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+                ..Default::default()
+            }) {
+                Ok(q) => {
+                    tracing::info!("frame generation queue: DLSS-G evaluation on a compute queue of its own, beside the title's next frame (LARP_FG_QUEUE=graphics keeps it on the graphics queue)");
+                    Some(q)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "frame generation queue: not made, DLSS-G evaluation stays on the graphics queue");
+                    None
+                }
+            }
+        } else {
+            tracing::info!(
+                asked = want_fg_queue,
+                present_queue = present_queue.is_some(),
+                "frame generation queue: off, DLSS-G evaluation on the graphics queue"
+            );
+            None
+        };
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
@@ -4719,6 +4754,7 @@ fn create() -> windows::core::Result<Host> {
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
             present_queue,
+            fg_queue,
             present_sync_fence,
             present_sync_sent: std::sync::atomic::AtomicU64::new(0),
             event,
@@ -5142,6 +5178,11 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// Whether a draw, dispatch or indirect command of the title's may have written through
+    /// unordered access since the last global UAV wait on this list (true when the list opens:
+    /// what earlier lists wrote is not known here). `LARP_RT_NARROW_BARRIERS=1` names single
+    /// resources only while this is false (1.3.45, [`HostList::title_work_unordered`]).
+    title_unordered: std::sync::atomic::AtomicBool,
     /// Monotonic counter incremented on every buffer/global barrier recorded on
     /// this list so `draw::Sent` re-emits `DATA_STATIC_WHILE_SET_AT_EXECUTE`
     /// root CBVs/SRVs after a GPU write + barrier to the same GPU VA.
@@ -10248,6 +10289,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                title_unordered: std::sync::atomic::AtomicBool::new(true),
                 barrier_epoch: std::sync::atomic::AtomicU64::new(0),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
@@ -14512,6 +14554,36 @@ impl Host {
         self.present_queue.is_some()
     }
 
+    /// Whether frame generation's evaluation has a compute queue of its own
+    /// ([`Self::run_on_fg_queue`]).
+    pub(crate) fn has_fg_queue(&self) -> bool {
+        self.fg_queue.is_some()
+    }
+
+    /// Runs `list`, a closed COMPUTE list of frame generation's evaluation,
+    /// on its own queue: behind `wait` (the fence the graphics queue
+    /// signalled behind the copies it reads), then signals `signal`. The list
+    /// reads and writes only textures of the caller's own, so nothing of the
+    /// title's or the layer's flights waits for it; whoever shows its
+    /// pictures waits for `signal`.
+    pub(crate) fn run_on_fg_queue(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        wait: (&ID3D12Fence, u64),
+        signal: (&ID3D12Fence, u64),
+    ) -> windows::core::Result<()> {
+        let Some(queue) = self.fg_queue.as_ref() else {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED));
+        };
+        // SAFETY: a closed compute list, our queue and fences on one device.
+        unsafe {
+            queue.Wait(wait.0, wait.1)?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.Signal(signal.0, signal.1)?;
+        }
+        Ok(())
+    }
+
     /// Runs `list` on the dedicated present queue (or `queues[GRAPHICS]` when
     /// disabled), optionally waiting on `(wait_fence, wait_value)` on the GPU
     /// first, then signals `(signal_fence, signal_value)`.
@@ -16001,6 +16073,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.title_unordered.store(true, Ordering::Relaxed);
         self.barrier_epoch.fetch_add(1, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
@@ -16675,6 +16748,29 @@ impl HostList {
         self.title
     }
 
+    /// Notes that a draw, dispatch or indirect command of the title's is recorded: it may write
+    /// through unordered access that no barrier on this list has ordered yet.
+    #[inline]
+    pub(crate) fn note_title_work(&self) {
+        self.title_unordered.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that a global UAV wait (a UAV barrier naming no resource, or a full sync) was
+    /// recorded on this list: every unordered-access write before it is ordered.
+    #[inline]
+    pub(crate) fn note_global_wait(&self) {
+        self.title_unordered.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether title work since the last global UAV wait (or since the list opened) may have
+    /// written through unordered access: what a global barrier before the layer's ray-tracing
+    /// passes orders beyond the resources they name (funk-larp 13fdf3c31; the 1.3.41-1.3.43
+    /// hang line with targeted barriers on by default, 16168236).
+    #[inline]
+    pub(crate) fn title_work_unordered(&self) -> bool {
+        self.title_unordered.load(Ordering::Relaxed)
+    }
+
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
@@ -17316,11 +17412,12 @@ impl HostList {
             hit
         } else {
             // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-            // of it before the execution it is for fetches there.
+            // of it before the execution it is for fetches there. Kept and grown for
+            // the host's life, so in heaps apart from the frames' buffers (1.3.48).
             let host = host()?;
             let buffer = crate::heaps::buffer(
                 &host.device,
-                crate::heaps::Kind::Card,
+                crate::heaps::Kind::CardLasting,
                 Pool::Bind,
                 alloc,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -20052,7 +20149,7 @@ impl Meter {
                 std::mem::take(&mut self.headline).figures();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
+                 waiting for the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {busy}",
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
@@ -22933,25 +23030,19 @@ impl Host {
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("LARP_DISPLAY_MODE")
-                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+            // A window made borderless at its creation is fitted again
+            // ([`refit_borderless`]): the swap chain's size is known now.
+            match starts_borderless() {
+                true => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
                         WM_APP_BORDERLESS,
                         windows::Win32::Foundation::WPARAM(0),
                         windows::Win32::Foundation::LPARAM(0),
                     );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
+                    tracing::info!("display mode: borderless fullscreen queued on window thread");
                 }
-                _ => {}
+                false => {}
             }
             let copy = self.new_list()?;
             copy.close();
@@ -23877,7 +23968,17 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
         *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
     };
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
+    // A list stopped at a barrier waits for the work before it: past the
+    // barriers right before it (a pair, as in vodka #4237's `47..48`, where
+    // the window collapsed to the barrier itself and named none of that
+    // work), to the barrier before that work.
+    let at_barrier = history.get(done).is_some_and(barrier);
+    let before = if at_barrier {
+        history[..done].iter().rposition(|op| !barrier(op)).map_or(0, |w| w + 1)
+    } else {
+        done
+    };
+    let from = history[..before].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
         .position(barrier)
@@ -23886,8 +23987,10 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     let mut shown = 0;
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    // mesh draws stopped at its 45th. Stopped at a barrier, the latest of
+    // the work it waits for.
+    let start = if at_barrier { from.max(done.saturating_sub(48)) } else { from.max(done.saturating_sub(4)) };
+    for i in start..to {
         let op = history[i];
         if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 48 {
             continue;
@@ -24282,8 +24385,18 @@ pub fn set_borderless(on: bool) -> bool {
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
+        let already = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.hwnd);
+        match already {
+            None => switch_borderless(HWND(hwnd)),
+            // Made borderless when it was created ([`borderless_at_creation`]),
+            // before the swap chain's size was known: fitted again by it.
+            Some(w) if w == hwnd as usize => refit_borderless(HWND(hwnd)),
+            // Another window was made borderless at its creation: the swap
+            // chain's goes borderless instead.
+            Some(_) => {
+                tracing::warn!("display mode: the window made borderless at its creation is not the one shown in; switching the shown one");
+                switch_borderless(HWND(hwnd));
+            }
         }
         return true;
     }
@@ -24426,7 +24539,6 @@ impl Drop for PerMonitorDpiAwareness {
 fn switch_borderless(hwnd: HWND) {
     // Use physical monitor pixels for both GetMonitorInfoW and SetWindowPos.
     let _dpi = PerMonitorDpiAwareness::enter();
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
@@ -24442,16 +24554,20 @@ fn switch_borderless(hwnd: HWND) {
                 (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
             };
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
+            dwm_edges(hwnd, false);
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
+        let monitor = monitor_of(hwnd);
+        let (true, Some(m)) = (GetWindowPlacement(hwnd, &mut placement).is_ok(), monitor) else {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
+        };
+        // A window not shown yet ([`borderless_at_creation`]) says so in its
+        // placement; it goes back shown.
+        if placement.showCmd == SW_HIDE.0 as u32 {
+            placement.showCmd = SW_SHOWNORMAL.0 as u32;
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -24459,45 +24575,7 @@ fn switch_borderless(hwnd: HWND) {
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let m = monitor.rcMonitor;
-        // Only trim 1px off borderless height when the swap chain exceeds the monitor's
-        // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
-        // keeping full monitor height for normal native-resolution / G-SYNC setups
-        // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
-        // Never under Wine, where the trim stops the window counting as full-screen
-        // ([`Borderless::stays_short`]); the three switches are then ignored.
-        let env_on = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        };
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("LARP_NO_TEARING")
-            || env_on("LARP_BORDERLESS_COMPOSED");
-        let short = Borderless {
-            exact: env_on("LARP_BORDERLESS_EXACT"),
-            composed,
-            wine: on_wine(),
-        }
-        .stays_short();
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
-        } else {
-            m.bottom - m.top
-        };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
-        // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
-        let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
-        let _ = SetWindowPos(
-            hwnd,
-            Some(z_after),
-            m.left,
-            m.top,
-            m.right - m.left,
-            borderless_h,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
+        let short = cover(hwnd, m);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
             hwnd: hwnd.0 as usize,
             style,
@@ -24505,13 +24583,139 @@ fn switch_borderless(hwnd: HWND) {
             placement,
             topmost: short,
         });
-        tracing::debug!(
+        tracing::info!(
             left = m.left,
             top = m.top,
             width = m.right - m.left,
             height = m.bottom - m.top,
             "Alt+Enter: the window covers its monitor, without a frame"
         );
+    }
+}
+
+/// The rectangle of `hwnd`'s monitor, in physical pixels when the caller is
+/// per-monitor aware ([`PerMonitorDpiAwareness`]).
+fn monitor_of(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries about a live window.
+    unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() }
+        .then_some(monitor.rcMonitor)
+}
+
+/// Puts the frameless `hwnd` over `m`, its monitor: all of it, or a pixel
+/// short and topmost where DWM must keep composing it ([`Borderless`]).
+/// True if it was left short.
+fn cover(hwnd: HWND, m: RECT) -> bool {
+    // Only trim 1px off borderless height when the swap chain exceeds the monitor's
+    // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
+    // keeping full monitor height for normal native-resolution / G-SYNC setups
+    // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
+    // Never under Wine, where the trim stops the window counting as full-screen
+    // ([`Borderless::stays_short`]); the three switches are then ignored.
+    let env_on = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    };
+    let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
+        || env_on("LARP_NO_TEARING")
+        || env_on("LARP_BORDERLESS_COMPOSED");
+    let short = Borderless {
+        exact: env_on("LARP_BORDERLESS_EXACT"),
+        composed,
+        wine: on_wine(),
+    }
+    .stays_short();
+    let borderless_h = if short {
+        (m.bottom - m.top).saturating_sub(1)
+    } else {
+        m.bottom - m.top
+    };
+    // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
+    // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
+    // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
+    let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
+    // SAFETY: the window on its own thread.
+    let _ = unsafe {
+        SetWindowPos(hwnd, Some(z_after), m.left, m.top, m.right - m.left, borderless_h, SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
+    };
+    dwm_edges(hwnd, true);
+    short
+}
+
+/// Windows 11's own edges of a window: rounded corners and the accent
+/// border DWM draws round a window that does not cover its monitor (as a
+/// borderless window a pixel short does, [`Borderless::stays_short`]):
+/// a line along the picture's edge and its corners cut. Off while borderless, the
+/// system's default again when the frame is back. Microsoft's "Apply rounded
+/// corners in desktop apps for Windows 11": `DWMWA_WINDOW_CORNER_PREFERENCE`
+/// with `DWMWCP_DONOTROUND`, and `DWMWA_BORDER_COLOR` with
+/// `DWMWA_COLOR_NONE`. Earlier Windows refuses both, which changes nothing.
+fn dwm_edges(hwnd: HWND, borderless: bool) {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const std::ffi::c_void, size: u32) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DEFAULT: u32 = 0;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    let corners = if borderless { DWMWCP_DONOTROUND } else { DWMWCP_DEFAULT };
+    let border = if borderless { DWMWA_COLOR_NONE } else { DWMWA_COLOR_DEFAULT };
+    // SAFETY: a live window and 4-byte values that outlive the calls.
+    unsafe {
+        DwmSetWindowAttribute(hwnd.0 as isize, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corners).cast(), 4);
+        DwmSetWindowAttribute(hwnd.0 as isize, DWMWA_BORDER_COLOR, (&raw const border).cast(), 4);
+    }
+}
+
+/// Fits the borderless `hwnd` over its monitor again (the swap chain made
+/// since it was made borderless may need it a pixel short), on its thread.
+fn refit_borderless(hwnd: HWND) {
+    let _dpi = PerMonitorDpiAwareness::enter();
+    let Some(m) = monitor_of(hwnd) else { return };
+    let short = cover(hwnd, m);
+    if let Some(w) = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
+        w.topmost = short;
+    }
+}
+
+/// Whether the start's display mode is borderless (`LARP_DISPLAY_MODE`, or
+/// `DARNER_DISPLAY_MODE`: `borderless`, `borderless-fullscreen`,
+/// `borderless_fullscreen`, `fullscreen` or `exclusive`).
+pub fn starts_borderless() -> bool {
+    let mode = std::env::var("LARP_DISPLAY_MODE")
+        .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(mode.as_str(), "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive")
+}
+
+/// Makes the title's window, just created on this thread and not shown yet
+/// (`larp-hle`'s `CreateWindowExW`), borderless over its monitor, then shows
+/// it if `show`. Through 1.3.43 a borderless start showed the window framed
+/// and fitted to the work area first, and made it borderless only once the
+/// swap chain was made and the title's thread next read its messages: the
+/// frame showed as a strip round the picture for a while. The window keeps
+/// how it was made for Alt+Enter's way back (shown, with its frame).
+pub fn borderless_at_creation(hwnd: *mut std::ffi::c_void, show: bool) {
+    let hwnd = HWND(hwnd);
+    if hwnd.0.is_null() || WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
+    switch_borderless(hwnd);
+    if let Some(w) = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
+        w.style |= WS_VISIBLE.0 as isize;
+    }
+    if show {
+        // SAFETY: the window this thread just made.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
     }
 }
 
@@ -25236,6 +25440,25 @@ mod initialized_host_tests {
             "Enhanced Barrier must bound the in-flight DRED window: {text}"
         );
     }
+
+    #[test]
+    fn in_flight_at_a_barrier_pair_names_the_work_it_waits_for() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH, D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER,
+        };
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, // 0
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,        // 1 (waited for)
+            D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT, // 2 (waited for)
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, // 3
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, // 4 (stopped here)
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,        // 5
+        ];
+        let text = super::in_flight(&history, &[], 4);
+        assert!(text.contains("commands 1..5 between its barriers"), "{text}");
+        assert!(text.contains("command 1 ") && text.contains("command 2 "), "{text}");
+    }
 }
 
 #[cfg(test)]
@@ -25453,6 +25676,7 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            title_unordered: std::sync::atomic::AtomicBool::new(true),
             barrier_epoch: std::sync::atomic::AtomicU64::new(0),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),

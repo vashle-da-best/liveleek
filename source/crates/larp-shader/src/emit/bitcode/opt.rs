@@ -4776,10 +4776,38 @@ impl Module {
         ok
     }
 
-    /// [`REUSE`]: hoists pure loop-invariant instructions (handles, annotations,
-    /// cbuffer/immutable-table loads, invariant address arithmetic) out of
-    /// natural loops into their single unconditional preheader.
-    fn hoist_loop_invariant(&mut self) -> bool {
+    /// The loop of header `h` (its back edges from `tails`) whose blocks the hoist may take
+    /// from: `None` unless every edge into `h` from outside the loop comes from `preheader`.
+    fn loop_of(tree: &Tree, n: usize, h: usize, tails: &[usize], preheader: usize) -> Option<Vec<bool>> {
+        let mut in_loop = vec![false; n];
+        in_loop[h] = true;
+        let mut work = Vec::new();
+        for &t in tails {
+            if !in_loop[t] {
+                in_loop[t] = true;
+                work.push(t);
+            }
+        }
+        while let Some(b) = work.pop() {
+            for &p in &tree.preds[b] {
+                if p < n && !in_loop[p] {
+                    in_loop[p] = true;
+                    work.push(p);
+                }
+            }
+        }
+        tree.preds[h].iter().all(|&p| in_loop[p] || p == preheader).then_some(in_loop)
+    }
+
+    /// Part of [`REUSE`] (1.3.45, Darner #927 by Jesper-A): a loop entered from a conditional
+    /// branch has no preheader for [`Module::hoist_loop_invariant`] to move invariant reads to
+    /// (a ray march that reads constant buffer rows every step stays as it is; Darner measured
+    /// 2.8 ms of an RTX 2080 Ti's frame on one). Where the loop's only entry from outside is one
+    /// side of a conditional branch and the loop holds something the hoist would move, that
+    /// edge is split into a block of its own that branches to the header (the header's phis
+    /// then name it). Only then: an empty block would be merged back by `simplify_cfg` and the
+    /// two would undo each other each round.
+    fn split_conditional_preheaders(&mut self) -> bool {
         let n = self.blocks.len();
         if n == 0 {
             return false;
@@ -4796,6 +4824,82 @@ impl Module {
         }
         if headers.is_empty() {
             return false;
+        }
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in blk.phis.iter().chain(&blk.body) {
+                def_block[p as usize] = b;
+            }
+        }
+        let mut splits = Vec::new();
+        for &h in &tree.order {
+            let Some(tails) = headers.get(&h) else { continue };
+            let pre = tree.idom[h];
+            if pre == h || pre >= n || h == 0 {
+                continue;
+            }
+            match self.blocks[pre].term {
+                Some(Term::CondBr(_, t, f)) if (t == h) != (f == h) => {}
+                _ => continue,
+            }
+            if tree.preds[h].iter().filter(|&&p| p == pre).count() != 1 {
+                continue;
+            }
+            let Some(in_loop) = Self::loop_of(&tree, n, h, tails, pre) else { continue };
+            let movable = (0..n).filter(|&b| in_loop[b]).any(|b| {
+                self.blocks[b].body.iter().any(|&id| {
+                    self.is_hoistable_pure(&effects, id, b == h)
+                        && self.operands_outside_loop(&def_block, &in_loop, &self.insts[id as usize].op)
+                })
+            });
+            if movable {
+                splits.push((pre, h));
+            }
+        }
+        for &(pre, h) in &splits {
+            let ph = self.new_block();
+            self.blocks[ph].term = Some(Term::Br(h));
+            if let Some(Term::CondBr(c, t, f)) = self.blocks[pre].term {
+                let t = if t == h { ph } else { t };
+                let f = if f == h { ph } else { f };
+                self.blocks[pre].term = Some(Term::CondBr(c, t, f));
+            }
+            for k in 0..self.blocks[h].phis.len() {
+                let p = self.blocks[h].phis[k];
+                if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == pre {
+                            *from = ph;
+                        }
+                    }
+                }
+            }
+        }
+        !splits.is_empty()
+    }
+
+    /// [`REUSE`]: hoists pure loop-invariant instructions (handles, annotations,
+    /// cbuffer/immutable-table loads, invariant address arithmetic) out of
+    /// natural loops into their single unconditional preheader (made first where
+    /// the loop is entered from a conditional branch, [`Module::split_conditional_preheaders`]).
+    fn hoist_loop_invariant(&mut self) -> bool {
+        let split = self.split_conditional_preheaders();
+        let n = self.blocks.len();
+        if n == 0 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let mut headers: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for &h in &tree.order {
+            for &p in &tree.preds[h] {
+                if Self::dominates(&tree.idom, h, p) {
+                    headers.entry(h).or_default().push(p);
+                }
+            }
+        }
+        if headers.is_empty() {
+            return split;
         }
         let mut def_block = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
@@ -4875,7 +4979,7 @@ impl Module {
                 break;
             }
         }
-        any_changed
+        any_changed || split
     }
 
     fn narrow_guarded_selects(&mut self) -> bool {
@@ -8629,6 +8733,90 @@ mod tests {
             .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32"))
             .count();
         assert_eq!(hdr_loads, 1);
+    }
+
+    #[test]
+    fn a_loop_entered_conditionally_gets_a_preheader_for_its_constant_rows() {
+        // Darner #927: a ray march entered under a condition re-read its constant buffer
+        // rows in a block that runs on some rounds only. The entry edge is split and the
+        // row moves to the new block; the header's phi names it in place of `entry`.
+        let Kit { mut m, b: entry, writes, .. } = kit();
+        let i32t = m.int(32);
+        let cbuf_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k3 = m.i32(3);
+        let k8 = m.i32(8);
+        let bfalse = m.bool(false);
+        let hdr = m.new_block();
+        let body = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let h = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[k0, bfalse, bfalse]);
+        let enter = m.cmp(entry, pred::IULT, tid, k8);
+        m.terminate(entry, Term::CondBr(enter, hdr, exit));
+
+        let iv = m.phi(hdr, i32t);
+        let odd = m.bin(hdr, Bin::And, iv, k1);
+        let some = m.cmp(hdr, pred::EQ, odd, k1);
+        m.terminate(hdr, Term::CondBr(some, body, latch));
+
+        let cb = m.emit_dx_op(body, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ty, 59, &[h, k3]);
+        let row = m.extract(body, cb, 0);
+        m.call(body, writes, vec![row, iv]);
+        m.terminate(body, Term::Br(latch));
+
+        let next = m.bin(latch, Bin::Add, iv, k1);
+        m.set_phi(iv, vec![(k0, entry), (next, latch)]);
+        let more = m.cmp(latch, pred::IULT, next, k8);
+        m.terminate(latch, Term::CondBr(more, hdr, exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(REUSE);
+
+        let row_at = (0..m.blocks.len())
+            .find(|&b| {
+                m.blocks[b].body.iter().any(|&id| {
+                    matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy"))
+                })
+            })
+            .expect("the row is still read");
+        assert!(![hdr, body, latch].contains(&row_at), "the row left the loop (now in block {row_at})");
+        assert!(matches!(m.blocks[row_at].term, Some(Term::Br(t)) if t == hdr), "it sits in the preheader");
+        assert!(matches!(m.blocks[entry].term, Some(Term::CondBr(_, t, f)) if t == row_at && f == exit));
+        let Op::Phi(incoming) = &m.insts[match iv { V::Inst(i) => i as usize, _ => unreachable!() }].op else {
+            panic!("the counter is a phi")
+        };
+        let froms: Vec<usize> = incoming.iter().map(|&(_, b)| b).collect();
+        assert!(froms.contains(&row_at) && froms.contains(&latch) && !froms.contains(&entry));
+    }
+
+    #[test]
+    fn a_loop_entered_conditionally_with_nothing_to_move_is_left_as_it_is() {
+        let Kit { mut m, b: entry, writes, .. } = kit();
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k8 = m.i32(8);
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let enter = m.cmp(entry, pred::IULT, tid, k8);
+        m.terminate(entry, Term::CondBr(enter, hdr, exit));
+        let iv = m.phi(hdr, i32t);
+        m.call(hdr, writes, vec![iv, k0]);
+        let next = m.bin(hdr, Bin::Add, iv, k1);
+        m.set_phi(iv, vec![(k0, entry), (next, hdr)]);
+        let more = m.cmp(hdr, pred::IULT, next, k8);
+        m.terminate(hdr, Term::CondBr(more, hdr, exit));
+        m.terminate(exit, Term::Ret);
+        let blocks = m.blocks.len();
+        m.optimise(REUSE);
+        assert_eq!(m.blocks.len(), blocks, "no block made for nothing");
+        assert!(matches!(m.blocks[entry].term, Some(Term::CondBr(_, t, _)) if t == hdr));
     }
 
     #[test]

@@ -1086,9 +1086,13 @@ impl Lanes {
         // numbered between that batch's submit and the next ([`Lanes::submit`]),
         // so the first reads' numbers order the lanes' oldest batches.
         let oldest = self.oldest;
+        // On equal service debt the more urgent class goes first (a higher
+        // DirectStorage priority is a higher class): through 1.3.43 the
+        // background class won the tie, so a burst of background reads filled
+        // staging ahead of the road's urgent ones (tequila 93ae8fc6a).
         let key = |l: &Lane, seq: u64| {
             let within = if oldest { seq } else { l.clock };
-            (clock[l.class], l.class, within, seq)
+            (clock[l.class], std::cmp::Reverse(l.class), within, seq)
         };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
@@ -2635,6 +2639,17 @@ mod queue_tests {
     }
 
     #[test]
+    fn equal_service_prefers_urgent_reads_first() {
+        let mut lanes = test_lanes(16 << 20);
+        for (id, priority) in [(1, -1), (2, 1), (3, 2)] {
+            lanes.lanes.insert(id, Lane::new(priority, 32));
+            push_read(&mut lanes, id, 1 << 20);
+        }
+        let first = lanes.start().expect("a read");
+        assert_eq!(first.lane, 3, "the realtime lane wins the tie");
+    }
+
+    #[test]
     fn queue_priority_preserves_all_four_console_classes() {
         let classes = [-1, 0, 1, 2].map(|priority| Lane::new(priority, 8).class);
         assert_eq!(classes, [0, 1, 2, 3]);
@@ -2652,16 +2667,17 @@ mod queue_tests {
         push_read(&mut lanes, 2, 1 << 20);
         push_read(&mut lanes, 3, 1 << 20);
 
-        // The first high-priority request ties at virtual time zero and starts
-        // before real-time. Once high advances its class clock, real-time must
-        // win before another high lane; the old three-class clamp merged them.
-        let high = lanes.start().expect("high-priority request starts");
-        assert_eq!(high.lane, 1);
-        lanes.finish(&high, Ok(()));
-
-        let realtime = lanes.start().expect("real-time request starts next");
+        // All tie at virtual time zero and real-time, the more urgent class,
+        // starts first (1.3.44: urgent wins ties). Once real-time advances its
+        // own class clock, high must win before real-time again; the old
+        // three-class clamp merged the two classes' clocks.
+        let realtime = lanes.start().expect("real-time request starts");
         assert_eq!(realtime.lane, 3);
         lanes.finish(&realtime, Ok(()));
+
+        let high = lanes.start().expect("high-priority request starts next");
+        assert_eq!(high.lane, 1);
+        lanes.finish(&high, Ok(()));
     }
 
     #[test]

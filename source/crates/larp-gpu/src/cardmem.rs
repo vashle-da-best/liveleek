@@ -261,7 +261,10 @@ impl Figures {
     /// Every gate that goes by the target moves with it: growth, trims,
     /// reclaims, the texture pressure's stages, the RT scratch reserve.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub(margin_for(self.budget, margin_asked()))
+        // (Read either way: it says the margin in the log, once.)
+        let asked = margin_asked();
+        let margin = if small_margin() { small_margin_for(self.budget) } else { margin_for(self.budget, asked) };
+        self.budget.saturating_sub(margin)
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -349,6 +352,48 @@ pub(crate) fn margin_asked() -> u64 {
     })
 }
 
+/// 1.3.51: `LARP_VRAM_MARGIN_MB=small` (the launcher's "Use more VRAM"): the margin is VODKA's
+/// and LarpCity #5691's, a thirty-second of the budget and at least 160 MB (about 330 MB on a
+/// 12 GB card in place of 1,536). Off unless asked: with 660 MB, 1.3.28 went over the budget in
+/// 10 of 294 samples, with a hitch at each. So the first look over the budget puts the usual
+/// margin back until the game closes ([`leave_small_margin`]), which VODKA's does not do.
+fn small_margin() -> bool {
+    small_margin_asked() && !SMALL_MARGIN_LEFT.load(Relaxed)
+}
+
+static SMALL_MARGIN_LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn small_margin_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = is_small_margin(std::env::var("LARP_VRAM_MARGIN_MB").ok().as_deref());
+        if on {
+            tracing::info!("card memory: the small margin is on (a thirty-second of the budget) until the use first passes the budget");
+        }
+        on
+    })
+}
+
+fn is_small_margin(set: Option<&str>) -> bool {
+    set.is_some_and(|v| v.trim().eq_ignore_ascii_case("small"))
+}
+
+fn small_margin_for(budget: u64) -> u64 {
+    (budget / 32).max(160 << 20).min(budget / 2)
+}
+
+/// At a fresh look: the use is over the budget, so the small margin is given up for this run.
+fn leave_small_margin(f: Figures) {
+    if is_over_budget(f) && small_margin_asked() && !SMALL_MARGIN_LEFT.swap(true, Relaxed) {
+        tracing::warn!(
+            used_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            margin_mb = margin_for(f.budget, margin_asked()) >> 20,
+            "card memory: over the budget with the small margin; the usual margin is back until the game closes"
+        );
+    }
+}
+
 /// [`margin_asked`] from the variable's value and the card's own memory.
 fn margin_default(set: Option<&str>, physical: u64) -> u64 {
     match set.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
@@ -377,6 +422,12 @@ fn the_margin_is_at_least_what_is_asked_and_never_half_the_budget() {
     // Never past half the budget; never under the old floor.
     assert_eq!(margin_for(mb(4000), mb(8192)), mb(2000));
     assert_eq!(margin_for(mb(2000), 0), MARGIN_LEAST);
+    // The small one: only when asked by name, and what is left once it is given up is the
+    // card's usual margin.
+    assert!(is_small_margin(Some(" Small ")) && !is_small_margin(Some("1536")) && !is_small_margin(None));
+    assert_eq!(small_margin_for(mb(10579)), mb(10579) / 32);
+    assert_eq!(small_margin_for(mb(4000)), mb(160));
+    assert_eq!(margin_default(Some("small"), mb(12227)), mb(1536));
 }
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
@@ -546,6 +597,9 @@ fn look() -> (Option<Figures>, u64) {
         (figures, heaps)
     });
     add(LOOKS, 1);
+    if let Some(f) = l.figures {
+        leave_small_margin(f);
+    }
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
@@ -626,6 +680,39 @@ fn parse_pressure_mode(value: Option<&str>) -> PressureMode {
         Some("0" | "off" | "false" | "no") => PressureMode::Off,
         _ => PressureMode::Auto,
     }
+}
+
+/// What [`PressureMode::Auto`] comes to on this card: the low VRAM
+/// profile's relief on cards of 8 GB or less (`low_vram`), the card's own
+/// use against its budget ([`PressureMode::On`]) on other discrete NVIDIA
+/// cards with a budget under 16 GiB (`nvidia_under_16`), else nothing.
+///
+/// Through 1.3.43 `Auto` did nothing on a 12 GB card, where `On` was made
+/// for (1.3.4.kangaroo: 12 GB cards 0.3-0.7 GB over budget for the rest of a
+/// session). In the 1.3.44 data run (RTX 5070, nothing set) the use sat
+/// within 40 MB of the budget or over it from 19:01 to the end with
+/// "texture pressure stage 0" throughout, and the over-budget reclaim found
+/// 40-80 MB to give back. Microsoft's residency guidance and NVIDIA's
+/// ("Advanced API Performance: Memory and Resources") both say to keep
+/// under the budget rather than leave Windows to demote. The launcher's
+/// switch still sets `on` or `off` outright.
+fn effective_pressure(mode: PressureMode, low_vram: bool, nvidia_under_16: bool) -> Option<PressureMode> {
+    match mode {
+        PressureMode::Off => None,
+        PressureMode::On => Some(PressureMode::On),
+        PressureMode::Auto if low_vram => Some(PressureMode::Auto),
+        PressureMode::Auto if nvidia_under_16 => Some(PressureMode::On),
+        PressureMode::Auto => None,
+    }
+}
+
+#[test]
+fn auto_pressure_covers_12_gb_nvidia_cards() {
+    assert_eq!(effective_pressure(PressureMode::Auto, false, true), Some(PressureMode::On));
+    assert_eq!(effective_pressure(PressureMode::Auto, true, true), Some(PressureMode::Auto));
+    assert_eq!(effective_pressure(PressureMode::Auto, false, false), None);
+    assert_eq!(effective_pressure(PressureMode::Off, false, true), None);
+    assert_eq!(effective_pressure(PressureMode::On, false, false), Some(PressureMode::On));
 }
 
 fn pressure_mode() -> PressureMode {
@@ -832,11 +919,11 @@ pub(crate) fn stream_pressure_tick() {
         return;
     }
     let Some(host) = crate::host::host_if_initialized() else { return };
-    let mode = pressure_mode();
-    if mode == PressureMode::Off || (mode == PressureMode::Auto && !low_vram_profile(host)) {
-        return;
-    }
     let Some(f) = figures() else { return };
+    let Some(mode) = effective_pressure(pressure_mode(), low_vram_profile(host), host.is_discrete_nvidia() && f.budget < 16 << 30)
+    else {
+        return;
+    };
     let stage = if mode == PressureMode::On {
         static CARD: std::sync::LazyLock<Mutex<CardPressure>> =
             std::sync::LazyLock::new(|| Mutex::new(CardPressure::default()));
@@ -1303,20 +1390,31 @@ pub(crate) fn shared_pool_by_need(sharing: AliasSharing) {
     }
 }
 
-/// LarpCity #6272 used a quarter of the budget. Use the existing working
-/// target so the headroom reserved for streaming is excluded from this
-/// decision. Retain the native NVIDIA gate and the 16 GiB budget boundary.
-fn shares_by_need(by_need: bool, budget: u64, target: u64, own: u64) -> bool {
-    by_need && budget < 16 << 30 && target > 0 && own > target / 4
+/// Whether the pool is shared by need: on a budget under 16 GiB, whenever
+/// there is a working target, whatever the pool's own size. The layout's
+/// savings gate ([`AliasSharing::accepts`]: at least a sixteenth of the
+/// independent size, and 64 MiB) decides whether sharing is worth it.
+///
+/// 1.3.29 to 1.3.43 also asked for the pool's own size to pass a quarter of
+/// the target (LarpCity #6272's rule). The decision is made at the pool's
+/// layout, while the card is still nearly empty, and the 1.3.44 data run
+/// (RTX 5070, 3440x1440) came in under it: 2,326 MiB against a quarter of
+/// 9,639, so the pool stayed unshared for the whole session and the card sat
+/// over its budget from minute 12 on (peak 11,249 of 10,478 MB). 1.3.28's
+/// fixed sharing held the same pool in 1,534 of 2,366 MB.
+fn shares_by_need(by_need: bool, budget: u64, target: u64, _own: u64) -> bool {
+    by_need && budget < 16 << 30 && target > 0
 }
 
 #[test]
 fn alias_sharing_admits_the_observed_ultrawide_pool_with_headroom() {
     let mib = |n: u64| n << 20;
-    assert!(!shares_by_need(true, mib(10579), mib(10579), mib(2366)));
+    assert!(shares_by_need(true, mib(10579), mib(10579), mib(2366)));
     assert!(shares_by_need(true, mib(10579), mib(9043), mib(2366)));
     assert!(shares_by_need(true, mib(11323), mib(9787), mib(3400)));
-    assert!(!shares_by_need(true, mib(10579), mib(9043), mib(1800)));
+    assert!(shares_by_need(true, mib(10579), mib(9043), mib(1800)));
+    // The 1.3.44 data run: under a quarter of the target, shared all the same.
+    assert!(shares_by_need(true, mib(11175), mib(9639), mib(2326)));
     assert!(!shares_by_need(true, mib(16384), mib(14848), mib(5855)));
     assert!(!shares_by_need(false, mib(10579), mib(9043), mib(2366)));
     assert!(!shares_by_need(true, mib(10579), 0, mib(2366)));
@@ -1443,7 +1541,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         } else {
             "the store emptied: LARP_TRIM_V2=0".to_owned()
         },
-    )
+    ) + &crate::mips::cause::line()
 }
 
 #[cfg(test)]

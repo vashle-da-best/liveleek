@@ -98,6 +98,18 @@ unsafe extern "C" {
         len: *mut u64,
         fuller: *mut i32,
     ) -> i32;
+    fn larp_d3d12ma_title_texture(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        layout: i32,
+        grow: i32,
+        small_candidate: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+    ) -> HRESULT;
     #[cfg(test)]
     fn larp_d3d12ma_destroy(heaps: *mut c_void);
 }
@@ -289,30 +301,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
             let block = block_size(host);
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    // The heaps' counts only with the packer (`LARP_TEX_COMPACT=1`).
-                    let compact = crate::mips::packer_on().into();
-                    let residency_priority = i32::from(crate::residency::enabled());
-                    larp_d3d12ma_create(
-                        host.device.as_raw(),
-                        adapter.as_raw(),
-                        block,
-                        compact,
-                        residency_priority,
-                        larp_core::switch::on("LARP_TEXTURE_ALLOC_INFO_CACHE").into(),
-                        &mut allocator,
-                    )
-                    .ok()?;
-                    Ok(Allocator(allocator))
-                })()
-            };
-            match made {
+            // The heaps' counts only with the packer (`LARP_TEX_COMPACT=1`).
+            match make_allocator(host, block, crate::mips::packer_on()) {
                 Ok(allocator) => {
                     let [med, top, tiny, ..] = pool_blocks(block);
                     tracing::info!(
@@ -334,6 +324,129 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             }
         })
         .as_ref()
+}
+
+/// A D3D12 Memory Allocator of the shim's, with its pools of `block`-byte
+/// heaps; the heaps counted for the packer with `compact`.
+fn make_allocator(host: &crate::host::Host, block: u64, compact: bool) -> windows::core::Result<Allocator> {
+    // SAFETY: plain queries and object creation; the allocator holds the
+    // device and the adapter it is given.
+    unsafe {
+        let adapter: IDXGIAdapter =
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+        let mut allocator = std::ptr::null_mut();
+        let residency_priority = i32::from(crate::residency::enabled());
+        larp_d3d12ma_create(
+            host.device.as_raw(),
+            adapter.as_raw(),
+            block,
+            compact.into(),
+            residency_priority,
+            larp_core::switch::on("LARP_TEXTURE_ALLOC_INFO_CACHE").into(),
+            &mut allocator,
+        )
+        .ok()?;
+        Ok(Allocator(allocator))
+    }
+}
+
+/// The allocator of the title's own read-only textures ([`title_texture`]),
+/// apart from [`ALLOCATOR`]'s so the packer, which moves only the layer's
+/// textures, keeps those heaps emptiable.
+static TITLE_ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+
+fn title_allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    TITLE_ALLOCATOR
+        .get_or_init(|| match make_allocator(host, block_size(host), false) {
+            Ok(a) => {
+                tracing::info!(
+                    "title textures: the title's read-only texture objects placed in heaps that stay, not committed \
+                     one by one (LARP_TITLE_TEXTURES_PLACED=0 to turn off)"
+                );
+                Some(a)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "title textures: no allocator for them: committed as before");
+                None
+            }
+        })
+        .as_ref()
+}
+
+/// `LARP_TITLE_TEXTURES_PLACED` (default on, `0` off): the title's own
+/// read-only texture objects placed in heaps that stay ([`title_texture`]).
+pub(crate) fn title_placed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_TITLE_TEXTURES_PLACED").is_none_or(|_| larp_core::switch::on("LARP_TITLE_TEXTURES_PLACED")))
+}
+
+/// Whether a title texture of `desc` with `clear` and `casts` may be placed
+/// ([`title_texture`]): no target, depth or unordered-access flag, one
+/// sample, no castable formats, no clear value (vodka #4800's rules).
+pub(crate) fn title_placeable(desc: &D3D12_RESOURCE_DESC, has_clear: bool, has_casts: bool) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    const WRITABLE: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
+        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0;
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && desc.Flags.0 & WRITABLE == 0
+        && desc.SampleDesc.Count <= 1
+        && !has_clear
+        && !has_casts
+}
+
+/// The title's own read-only texture of `desc` in barrier `layout`, placed in
+/// a piece of a heap of its allocator ([`TITLE_ALLOCATOR`]). Made committed,
+/// each was an allocation of the graphics kernel's, paged in by itself: in
+/// vodka #4800's kernel trace those page-ins held the NVIDIA driver's lock
+/// for 40-50 ms while the title streamed, and the present waited behind it
+/// (driving: 4.4 hitches a minute down to 0.4 with this). `None`: committed
+/// as before (a refusal said once).
+pub(crate) fn title_texture(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, layout: i32) -> Option<ID3D12Resource> {
+    let allocator = title_allocator(host)?;
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let grow: i32 = crate::cardmem::may_grow(block_size(host)).into();
+    // SAFETY: the allocator and the device are live; `desc` is whole; the
+    // out pointers are ours.
+    let made = unsafe {
+        larp_d3d12ma_title_texture(
+            allocator.0,
+            host.device.as_raw(),
+            desc,
+            layout,
+            grow,
+            small_candidate(desc).into(),
+            &mut texture,
+            &mut bytes,
+            &mut how,
+            &mut saved,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %windows::core::Error::from(made),
+                bytes,
+                "title textures: one could not be placed in a heap: committed instead (said once)"
+            );
+        });
+        return None;
+    }
+    if how & 1 != 0 {
+        crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
+    }
+    if how & 2 != 0 {
+        crate::cardmem::add(crate::cardmem::OWN_HEAP, 1);
+    }
+    crate::made::at("title texture placed in a heap", bytes);
+    // SAFETY: a reference the call gave us.
+    Some(unsafe { ID3D12Resource::from_raw(texture) })
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -415,6 +528,34 @@ fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {
 }
 
 #[test]
+fn only_read_only_single_sample_plain_textures_are_title_placeable() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let plain = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    assert!(title_placeable(&plain, false, false));
+    assert!(!title_placeable(&plain, true, false), "a clear value");
+    assert!(!title_placeable(&plain, false, true), "castable formats");
+    let mut d = plain;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    assert!(!title_placeable(&d, false, false));
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    assert!(!title_placeable(&d, false, false));
+    let mut d = plain;
+    d.SampleDesc.Count = 4;
+    assert!(!title_placeable(&d, false, false));
+    let mut d = plain;
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    assert!(!title_placeable(&d, false, false));
+}
+
+#[test]
 fn small_alignment_counts_one_slice_not_the_array() {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
     let mut desc = D3D12_RESOURCE_DESC { Width: 128, Height: 128, DepthOrArraySize: 100,
@@ -433,7 +574,27 @@ fn small_alignment_counts_one_slice_not_the_array() {
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let layer = layer_bytes();
+    let title = title_bytes();
+    if layer.is_none() && title.is_none() {
+        return None;
+    }
+    let [a, b] = layer.unwrap_or_default();
+    let [c, d] = title.unwrap_or_default();
+    Some([a + c, b + d])
+}
+
+/// [`bytes`] of the layer's own allocator alone (the packer's heaps).
+pub(crate) fn layer_bytes() -> Option<[u64; 2]> {
+    allocator_bytes(ALLOCATOR.get()?.as_ref()?)
+}
+
+/// [`bytes`] of the title textures' allocator alone ([`title_texture`]).
+pub(crate) fn title_bytes() -> Option<[u64; 2]> {
+    allocator_bytes(TITLE_ALLOCATOR.get()?.as_ref()?)
+}
+
+fn allocator_bytes(allocator: &Allocator) -> Option<[u64; 2]> {
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
@@ -442,11 +603,15 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 
 /// Releases empty GPU-local texture heaps and returns their count and bytes.
 pub(crate) fn trim_empty() -> (u64, u64) {
-    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return (0, 0) };
-    let (mut count, mut bytes) = (0, 0);
-    // SAFETY: the allocator lives for the run, and the shim locks each pool.
-    unsafe { larp_d3d12ma_trim_empty(allocator.0, &mut count, &mut bytes) };
-    (count, bytes)
+    let (mut all_count, mut all_bytes) = (0, 0);
+    for allocator in [ALLOCATOR.get(), TITLE_ALLOCATOR.get()].into_iter().flatten().flatten() {
+        let (mut count, mut bytes) = (0, 0);
+        // SAFETY: the allocator lives for the run, and the shim locks each pool.
+        unsafe { larp_d3d12ma_trim_empty(allocator.0, &mut count, &mut bytes) };
+        all_count += count;
+        all_bytes += bytes;
+    }
+    (all_count, all_bytes)
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the

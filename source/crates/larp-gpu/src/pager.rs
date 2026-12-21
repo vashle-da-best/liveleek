@@ -91,7 +91,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -299,6 +299,7 @@ fn lower_categories() {
     // the resolved counters and ten categories are live title memory.
     let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
     *BASE.lock().unwrap_or_else(|e| e.into_inner()) = Some(categories.map(|c| c[1]));
+    let _ = OWN.set(categories.map(|c| c[0]));
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
@@ -322,24 +323,43 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
     if asked == 0 || own == 0 || asked >= own {
         return None;
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+    // SAFETY: the title's ten budgets, eight bytes each, in its mapped
+    // image; its init thread is in the pager's init and nothing reads
+    // them before a hand-out.
+    let titles: [u64; CATEGORIES] = std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() });
+    let lowered = category_budgets(titles, asked, own);
+    write_budgets(t, &lowered);
+    Some(std::array::from_fn(|i| [titles[i], lowered[i]]))
+}
+
+/// The largest of the title's category budgets that is left at the title's
+/// size. Categories 5 to 8 (16, 8, 16 and 1 MiB on Series S; 64, 8, 64 and 1
+/// MiB on Series X) are what the map and the interface stream; the world's
+/// five are 80 MiB and more on both.
+const SMALL_CATEGORY: u64 = 64 << 20;
+
+/// The title's category budgets (`title`) lowered in the ratio `asked` to
+/// `own`, each a multiple of 64 KiB (1.3.50, LarpCity #417, 6d2d5b59: small
+/// ones lowered with the rest left the map on its loading screen). A small
+/// category ([`SMALL_CATEGORY`]) keeps the title's budget; the large ones are
+/// lowered further where that and the small ones would pass `asked`. Where
+/// the small ones alone would, all are lowered.
+fn category_budgets(title: [u64; CATEGORIES], asked: u64, own: u64) -> [u64; CATEGORIES] {
+    let ratio = |c: u64, to: u64, from: u64| (u128::from(c) * u128::from(to) / u128::from(from.max(1))) as u64 & !0xFFFF;
+    let sum = |small: bool| title.iter().filter(|&&c| (c <= SMALL_CATEGORY) == small).fold(0u64, |s, &c| s.saturating_add(c));
+    let (kept, large) = (sum(true), sum(false));
+    if kept >= asked {
+        return title.map(|c| ratio(c, asked, own));
     }
-    Some(categories)
+    let (to, from) = if ratio(large, asked, own) <= asked - kept { (asked, own) } else { (asked - kept, large) };
+    title.map(|c| if c <= SMALL_CATEGORY { c } else { ratio(c, to, from) })
 }
 
 /// The category budgets the squeeze scales from ([`squeeze`]): those
 /// [`lower_categories`] set, or the title's own read at the first squeeze.
 static BASE: Mutex<Option<[u64; CATEGORIES]>> = Mutex::new(None);
+/// The title's own category budgets, where [`lower_categories`] lowered them.
+static OWN: OnceLock<[u64; CATEGORIES]> = OnceLock::new();
 /// The squeeze's level now, 0 none ([`SQUEEZE_PERCENT`]).
 static SQUEEZE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The share of [`BASE`] each squeeze level leaves the title.
@@ -352,10 +372,11 @@ pub(crate) fn squeeze_level() -> u8 {
     SQUEEZE.load(Relaxed)
 }
 
-/// The budgets of level `level` from `base`, each on 64 KiB.
+/// The budgets of level `level` from `base`, each on 64 KiB; a small
+/// category's as it is ([`category_budgets`]).
 fn squeezed(base: &[u64; CATEGORIES], level: u8) -> [u64; CATEGORIES] {
     let pct = SQUEEZE_PERCENT[usize::from(level.min(SQUEEZE_MOST))];
-    base.map(|b| ((u128::from(b) * u128::from(pct) / 100) as u64) & !0xFFFF)
+    base.map(|b| if b <= SMALL_CATEGORY { b & !0xFFFF } else { ((u128::from(b) * u128::from(pct) / 100) as u64) & !0xFFFF })
 }
 
 /// Sets the title's category budgets to level `level` of [`BASE`]
@@ -373,16 +394,9 @@ pub(crate) fn squeeze(level: u8, f: crate::cardmem::Figures) {
     if t.categories == 0 {
         return;
     }
-    let mut base = BASE.lock().unwrap_or_else(|e| e.into_inner());
-    let base = *base.get_or_insert_with(|| {
-        // SAFETY: the title's ten budgets, eight bytes each, in its image.
-        std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() })
-    });
+    let base = base_budgets(t);
     let to = squeezed(&base, level);
-    for (i, v) in to.iter().enumerate() {
-        // SAFETY: as above; an aligned eight-byte store, never seen torn.
-        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*v) };
-    }
+    write_budgets(t, &to);
     SQUEEZE.store(level.min(SQUEEZE_MOST), Relaxed);
     let mb = |v: &[u64; CATEGORIES]| v.iter().map(|b| format!("{:.0}", *b as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
@@ -395,6 +409,126 @@ pub(crate) fn squeeze(level: u8, f: crate::cardmem::Figures) {
         mb(&to),
         mb(&base)
     );
+}
+
+/// `LARP_STREAM_BUDGET_TEST=<seconds>` (1.3.49, off by default): in one run,
+/// the title's own category budgets and the lowered ones ([`lower_categories`])
+/// by turns of that many seconds, each turn's streaming said at its end.
+///
+/// Lowering them on a card of 10-14 GB is this layer's alone (LarpCity lowers
+/// them under 10 GB only). In the 1.3.48 drive the title showed about 1,225 MB
+/// of textures against a budget lowered from 1,855 to 653 MB, and asked again
+/// within seconds for most of what it let go. Whether the one makes the other
+/// is what the turns are to show: runs apart differ in their scenes.
+///
+/// The 1.3.49 drive (one turn of the title's own, at 8.5k draws; three of the
+/// lowered at 5-7.5k): 68 asks a frame with the title's own, 27-34 with the
+/// lowered; the same frame times at the same draws. The title's own budgets did
+/// not calm it, so the lowered ones stay; one turn does not settle by how much.
+///
+/// The title's own turn is not begun over the target, and ends where the use
+/// passes the middle of the margin over it, or with a squeeze.
+fn budget_test_turn() -> Option<Duration> {
+    static TURN: OnceLock<Option<Duration>> = OnceLock::new();
+    *TURN.get_or_init(|| {
+        let turn = parse_budget_test(std::env::var("LARP_STREAM_BUDGET_TEST").ok().as_deref());
+        if let Some(turn) = turn {
+            tracing::info!(seconds = turn.as_secs(), "streaming budget test: the title's own category budgets and the lowered ones by turns (LARP_STREAM_BUDGET_TEST)");
+        }
+        turn
+    })
+}
+
+fn parse_budget_test(value: Option<&str>) -> Option<Duration> {
+    let seconds: u64 = value?.trim().parse().ok()?;
+    (seconds != 0).then(|| Duration::from_secs(seconds.clamp(40, 900)))
+}
+
+/// What a turn leaves out at its start: the title moving to the new budgets.
+const TURN_SETTLES: Duration = Duration::from_secs(15);
+
+/// Whether the title's own budgets may be `begun` or (not `begun`) go on with
+/// the card at `f`.
+fn own_budgets_fit(f: crate::cardmem::Figures, begun: bool) -> bool {
+    let target = f.target();
+    f.budget > 0 && if begun { f.used <= target + (f.budget - target) / 2 } else { f.used <= target }
+}
+
+/// The turn that runs: its budgets, its start, and from when it has settled
+/// the counts, the frame and the most used.
+struct Turn {
+    own: bool,
+    began: Instant,
+    measured: Option<(Instant, u64, crate::mips::cause::Counts)>,
+    most_used: u64,
+}
+
+/// Once a frame, beside the texture pressure (`crate::frame`).
+pub(crate) fn budget_test_tick() {
+    static NOW: Mutex<Option<Turn>> = Mutex::new(None);
+    let Some(length) = budget_test_turn() else { return };
+    let (Some(t), Some(own), Some(f)) = (TITLE.get(), OWN.get(), crate::cardmem::figures()) else { return };
+    let Ok(mut now) = NOW.try_lock() else { return };
+    let at = Instant::now();
+    let fresh = |own| Turn { own, began: at, measured: None, most_used: 0 };
+    let turn = now.get_or_insert_with(|| fresh(false));
+    // A squeeze set the budgets itself: the turns begin again after it.
+    if squeeze_level() != 0 {
+        *turn = fresh(false);
+        return;
+    }
+    if turn.measured.is_none() && at.duration_since(turn.began) >= TURN_SETTLES {
+        turn.measured = Some((at, crate::frame::current(), crate::mips::cause::Counts::now()));
+    }
+    turn.most_used = turn.most_used.max(f.used);
+    let cut = turn.own && !own_budgets_fit(f, true);
+    if !cut && at.duration_since(turn.began) < length {
+        return;
+    }
+    if let Some((from, frame, counts)) = turn.measured {
+        let c = crate::mips::cause::Counts::now().since(&counts);
+        let frames = crate::frame::current().saturating_sub(frame).max(1) as f64;
+        let [asked, made] = c.totals();
+        tracing::info!(
+            "streaming budget test: {} budgets (textures {} MB){}: {:.0} s, {:.0} frames, {:.1} ms/frame; per frame {:.1} \
+             named mip textures asked for, {:.1} made, {:.1} let go under 20 s before; the most used {} MB, the target {}; {}",
+            if turn.own { "the title's own" } else { "the lowered" },
+            (if turn.own { own[0] } else { base_budgets(t)[0] }) >> 20,
+            if cut { ", cut short for the card's memory" } else { "" },
+            at.duration_since(from).as_secs_f64(),
+            frames,
+            at.duration_since(from).as_secs_f64() * 1e3 / frames,
+            asked as f64 / frames,
+            made as f64 / frames,
+            c.back_soon() as f64 / frames,
+            turn.most_used >> 20,
+            f.target() >> 20,
+            c.said()
+        );
+    }
+    let next = !turn.own && own_budgets_fit(f, false);
+    if next != turn.own {
+        write_budgets(t, &if next { *own } else { base_budgets(t) });
+    }
+    *turn = fresh(next);
+}
+
+/// The budgets the squeeze scales from ([`BASE`]).
+fn base_budgets(t: &Title) -> [u64; CATEGORIES] {
+    *BASE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| {
+        // SAFETY: the title's ten budgets, eight bytes each, in its image.
+        std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() })
+    })
+}
+
+/// Writes the title's ten category budgets ([`squeeze`] says why that is
+/// safe as it runs).
+fn write_budgets(t: &Title, to: &[u64; CATEGORIES]) {
+    for (i, v) in to.iter().enumerate() {
+        // SAFETY: the title's ten budgets in its image; an aligned
+        // eight-byte store, never seen torn.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*v) };
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -2075,7 +2209,8 @@ mod tests {
             let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
             assert_eq!(categories, [
                 678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
+                // The map's and the interface's as the title set them.
+                16 * MIB, 8 * MIB, 16 * MIB, MIB, 0,
             ]);
             assert_eq!(changed[0], [1029 * MIB, categories[0]]);
             assert_eq!(t.budget(), 3977 * MIB);
@@ -2083,6 +2218,37 @@ mod tests {
             // reduced category targets. Its required loads must still fit.
             assert!(t.allows(3799 * MIB));
         });
+    }
+
+    #[test]
+    fn small_categories_keep_the_titles_budget_and_all_fit_the_target() {
+        const MIB: u64 = 1 << 20;
+        // This card's 1.3.49 launch: Series X, 6236 MB to 2194 MB.
+        let title = [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0].map(|mb| mb * MIB);
+        let got = category_budgets(title, 2194 * MIB, 6236 * MIB);
+        assert_eq!(got[5..], title[5..]);
+        assert_eq!(got[0] >> 20, 652);
+        for asked in (138..6236).step_by(37) {
+            let got = category_budgets(title, asked * MIB, 6236 * MIB);
+            assert!(got.iter().sum::<u64>() <= asked * MIB, "{asked}");
+            assert!(got.iter().zip(title).all(|(&g, c)| g <= c && g & 0xFFFF == 0), "{asked}");
+        }
+        // Less than the small ones alone: all in the ratio.
+        assert!(category_budgets(title, 100 * MIB, 6236 * MIB)[5] < 64 * MIB);
+    }
+
+    #[test]
+    fn the_budget_test_is_off_unless_asked_and_stays_off_the_budget() {
+        assert_eq!(parse_budget_test(None), None);
+        assert_eq!(parse_budget_test(Some("0")), None);
+        assert_eq!(parse_budget_test(Some("yes")), None);
+        assert_eq!(parse_budget_test(Some("5")), Some(Duration::from_secs(40)));
+        assert_eq!(parse_budget_test(Some("120")), Some(Duration::from_secs(120)));
+        let f = |used: u64| crate::cardmem::Figures { budget: 10_475 << 20, system: 10_475 << 20, used: used << 20, small: true };
+        let (target, budget) = (f(0).target() >> 20, 10_475);
+        assert!(own_budgets_fit(f(target), false) && !own_budgets_fit(f(target + 1), false));
+        let middle = target + (budget - target) / 2;
+        assert!(own_budgets_fit(f(middle - 1), true) && !own_budgets_fit(f(middle + 1), true));
     }
 
     #[test]

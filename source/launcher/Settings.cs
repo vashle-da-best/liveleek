@@ -8,7 +8,13 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 
-#if BUNNY1343
+#if BUNNY1352
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.52.bunny")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.52.0")]
+#elif BUNNY1344
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.44.bunny")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.44.0")]
+#elif BUNNY1343
 [assembly: System.Reflection.AssemblyInformationalVersion("1.3.43.bunny")]
 [assembly: System.Reflection.AssemblyFileVersion("1.3.43.0")]
 #elif WALLABY1328
@@ -243,7 +249,11 @@ using System.Xml;
 
 namespace Liveleek {
     internal static class BuildIdentity {
-#if BUNNY1343
+#if BUNNY1352
+        internal const string Version="1.3.52.bunny";
+#elif BUNNY1344
+        internal const string Version="1.3.44.bunny";
+#elif BUNNY1343
         internal const string Version="1.3.43.bunny";
 #elif WALLABY1328
         internal const string Version="1.3.42.bunny";
@@ -452,6 +462,21 @@ namespace Liveleek {
         /// answers the upscaler in place of DLSS Super Resolution, fed from the title's G-buffer.
         /// Off by default; the runtime falls back to Super Resolution if NGX refuses it.
         public bool RayReconstruction { get; set; }
+        /// Diagnostic mode (1.3.45): LARP_D3D12_DRED=1 (device-removed data names the command the
+        /// card stopped at; Microsoft puts its breadcrumbs at 2-5% of a frame) and LARP_HITCH_LOG=1
+        /// (every slow frame logged with what it waited on). Off by default; off leaves both to the
+        /// Advanced switches.
+        public bool DiagnosticMode { get; set; }
+        /// Use more VRAM (1.3.51): LARP_VRAM_MARGIN_MB=small, a thirty-second of the budget kept
+        /// free in place of 1,536 MB on cards under 14 GB. The runtime goes back to the usual
+        /// margin the first time the use passes the budget. Off by default; off leaves the
+        /// margin to the Advanced switch.
+        public bool SmallVramMargin { get; set; }
+        /// The Mods switch (1.3.52): off, the runtime loads no mods from anywhere (LARP_NO_MODS=1).
+        public bool ModsEnabled { get; set; }
+        /// The mod profile in use, a folder in mods\profiles (ModStore); empty for none, and then
+        /// the runtime looks in its own mods folders as before.
+        public string ModProfile { get; set; }
         public Dictionary<string,string> Advanced { get; set; }
         /// The newest set of [`Profile.AddedDefaults`] this profile has had added (0: none):
         /// `Settings.Read` adds a newer set's switches the profile does not name, once.
@@ -476,7 +501,8 @@ namespace Liveleek {
             CheckUpdates = true; SkippedUpdate = "";
             StreamBudget = "Profile default"; CardBudget = "Automatic";
             Warmup = "Selective"; MipEviction = "Least recently used";
-            TexturePressure = false; DlssPreset = "M"; RayReconstruction = false;
+            TexturePressure = true; DlssPreset = "M"; RayReconstruction = false;
+            ModsEnabled = true; ModProfile = "";
             Advanced = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase) {
                 {"LARP_KEEP_USED","1"}, {"LARP_QUAD_NO_WAIT","1"},
                 {"LARP_XMA_PRIORITY","2"}
@@ -519,7 +545,29 @@ namespace Liveleek {
         internal static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
         internal readonly string Root;
         internal string Bin { get { return Path.Combine(Root,"bin"); } }
-        internal string Runtime { get { return Path.Combine(Bin,"larp.exe"); } }
+        internal string Runtime { get { return RuntimeFor(Bin,CpuRunsOptimized()); } }
+        /// bin/larp-compat.exe: a runtime built for any x86-64 CPU, run where the CPU lacks what
+        /// bin/larp.exe is built for (x86-64-v3, as every runtime since 1.3.37; the compat build ships
+        /// from 1.3.45: the launchers before 1.3.44 refuse an update with a file they do not know). Without that file, bin/larp.exe as always. Its process is named larp-compat.
+        internal const string CompatRuntimeName="larp-compat.exe";
+        internal static string RuntimeFor(string bin,bool optimized) {
+            string compat=Path.Combine(bin,CompatRuntimeName);
+            return !optimized && File.Exists(compat) ? compat : Path.Combine(bin,"larp.exe");
+        }
+        /// Whether this CPU (and Windows, for the AVX state) runs code built for x86-64-v3: AVX2,
+        /// FMA, BMI1, BMI2, LZCNT and POPCNT by .NET's own checks (which include the OS saving the
+        /// AVX state), and MOVBE and F16C by CPUID leaf 1 (ECX bits 22 and 29), which .NET does not check.
+        internal static bool CpuRunsOptimized() {
+            if(!(System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported
+                && System.Runtime.Intrinsics.X86.Bmi1.IsSupported && System.Runtime.Intrinsics.X86.Bmi2.IsSupported
+                && System.Runtime.Intrinsics.X86.Lzcnt.IsSupported && System.Runtime.Intrinsics.X86.Popcnt.IsSupported))
+                return false;
+            if(!System.Runtime.Intrinsics.X86.X86Base.IsSupported) return false;
+            int ecx=System.Runtime.Intrinsics.X86.X86Base.CpuId(1,0).Ecx;
+            return (ecx & (1<<22))!=0 && (ecx & (1<<29))!=0;
+        }
+        /// The runtime's process names, either build.
+        internal static readonly string[] RuntimeProcesses={"larp","larp-compat"};
         internal string Saved { get { return Path.Combine(Root,"liveleek.json"); } }
         internal string Shaders { get { return Path.Combine(Bin,"shader-replace"); } }
         internal readonly List<Field> GameFields = new List<Field>();
@@ -530,7 +578,8 @@ namespace Liveleek {
             "LARP_HOST_FRAME_RATE", "LARP_NO_RT", "LARP_RESOLUTION", "LARP_FRAME_RATE",
             "LARP_UPSCALER", "LARP_UPSCALER_SCALE", "LARP_FRAME_GENERATION", "LARP_FRAME_GENERATOR",
             "LARP_DISPLAY_MODE", "LARP_CONTROLS_INI", "LARP_WARM", "LARP_KEPT_ORDER",
-            "LARP_TEXTURE_PRESSURE", "LARP_DLSS_PRESET", "LARP_RAY_RECONSTRUCTION"
+            "LARP_TEXTURE_PRESSURE", "LARP_DLSS_PRESET", "LARP_RAY_RECONSTRUCTION",
+            "LARP_MOD_PROFILE"
         }, StringComparer.OrdinalIgnoreCase);
 
         internal Install(string root) {
@@ -691,6 +740,11 @@ namespace Liveleek {
             Set(start,"LARP_TEXTURE_PRESSURE",p.TexturePressure ? "on" : "off");
             Set(start,"LARP_DLSS_PRESET",String.IsNullOrWhiteSpace(p.DlssPreset) ? "M" : p.DlssPreset.Trim());
             Set(start,"LARP_RAY_RECONSTRUCTION",p.RayReconstruction ? "1" : "0");
+            if (p.DiagnosticMode) { Set(start,"LARP_D3D12_DRED","1"); Set(start,"LARP_HITCH_LOG","1"); }
+            if (p.SmallVramMargin) Set(start,"LARP_VRAM_MARGIN_MB","small");
+            string mods = new ModStore(Root).LiveFor(p.ModProfile);
+            Set(start,"LARP_MOD_PROFILE",p.ModsEnabled ? mods : null);
+            if (!p.ModsEnabled) Set(start,"LARP_NO_MODS","1"); else if (mods != null) Set(start,"LARP_NO_MODS",null);
             if (!start.EnvironmentVariables.ContainsKey("LARP_LOG") || String.IsNullOrWhiteSpace(start.EnvironmentVariables["LARP_LOG"])) Set(start,"LARP_LOG","info");
             Set(start,"TEMP",Temp(p)); Set(start,"TMP",Temp(p));
             return start;

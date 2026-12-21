@@ -406,7 +406,6 @@ impl Instruction {
                     saddr: (self.encoding != Encoding::Flat)
                         .then(|| scalar(saddr, 1 + u8::from(self.encoding == Encoding::Global))),
                     offset: match self.encoding {
-                        Encoding::Flat => (w0 & 0x7FF) as i16,
                         _ => ((w0 << 4) as i16) >> 4,
                     },
                     lds: bit(w0, 13),
@@ -543,9 +542,10 @@ impl Instruction {
                 let field = |i: u32| w1 >> (9 * i) & 0x1FF;
                 let count = match self.opcode {
                     _ if self.encoding == Encoding::Vop3p => {
-                        if name.starts_with("v_pk_")
+                        if (name.starts_with("v_pk_")
                             && !name.contains("_fma_")
-                            && !name.contains("_mad_")
+                            && !name.contains("_mad_"))
+                            || name.starts_with("v_dot")
                         {
                             2
                         } else {

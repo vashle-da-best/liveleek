@@ -392,6 +392,35 @@ static HRESULT take(Heaps* heaps, int pool, const D3D12_RESOURCE_ALLOCATION_INFO
     return heaps->allocator->AllocateMemory(&in, info, piece);
 }
 
+// A texture of `desc` made in `piece`: in the legacy `state`, or, with `layout` 0 or more, through
+// ID3D12Device10 in that barrier layout, as the title's own textures are made
+// (`larp_d3d12ma_title_texture`; vodka #4800).
+static HRESULT create_placed(ID3D12Device* device, D3D12MA::Allocation* piece, const D3D12_RESOURCE_DESC* desc,
+                             D3D12_RESOURCE_STATES state, INT32 layout, ID3D12Resource** texture) noexcept {
+    if (layout < 0)
+        return device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr,
+                                            IID_PPV_ARGS(texture));
+    ID3D12Device10* device10 = nullptr;
+    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&device10));
+    if (FAILED(hr)) return hr;
+    D3D12_RESOURCE_DESC1 desc1 = {};
+    desc1.Dimension = desc->Dimension;
+    desc1.Alignment = desc->Alignment;
+    desc1.Width = desc->Width;
+    desc1.Height = desc->Height;
+    desc1.DepthOrArraySize = desc->DepthOrArraySize;
+    desc1.MipLevels = desc->MipLevels;
+    desc1.Format = desc->Format;
+    desc1.SampleDesc = desc->SampleDesc;
+    desc1.Layout = desc->Layout;
+    desc1.Flags = desc->Flags;
+    hr = device10->CreatePlacedResource2(piece->GetHeap(), piece->GetOffset(), &desc1,
+                                         static_cast<D3D12_BARRIER_LAYOUT>(layout), nullptr, 0, nullptr,
+                                         IID_PPV_ARGS(texture));
+    device10->Release();
+    return hr;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; in a transient
 // pool with `transient` (`transient_of`); `grow`, `away`, `more_than` and `how` as
@@ -399,7 +428,7 @@ static HRESULT take(Heaps* heaps, int pool, const D3D12_RESOURCE_ALLOCATION_INFO
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, bool transient,
                      D3D12_RESOURCE_STATES state, int grow, UINT64 away, UINT64 more_than, ID3D12Resource** texture,
-                     UINT32* how) noexcept {
+                     UINT32* how, INT32 layout = -1) noexcept {
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
@@ -478,7 +507,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         piece->Release();
         return NOT_FULLER;
     }
-    hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    hr = create_placed(device, piece, desc, state, layout, texture);
     if (FAILED(hr)) {
         piece->Release();
         return hr;
@@ -567,6 +596,46 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     }
     *bytes = whole.SizeInBytes;
     return place(heaps, device, &desc, &whole, false, transient != 0, state, grow, away, more_than, texture, how);
+}
+
+// A title's own read-only texture in barrier `layout`, placed as `larp_d3d12ma_texture` places one
+// with `grow` 0 or 1 (`bytes`, `how`, `saved` as its), in an allocator of its own (the packer moves
+// only the layer's textures). Made committed, each such texture was an allocation of the graphics
+// kernel's, paged in on its own: vodka #4800 traced those page-ins holding the card driver's lock
+// for 40-50 ms while the title streamed, with the present waiting behind it.
+extern "C" HRESULT larp_d3d12ma_title_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                                 INT32 layout, int grow, BOOL smallCandidate, ID3D12Resource** texture,
+                                                 UINT64* bytes, UINT32* how, UINT64* saved) noexcept {
+    *texture = nullptr;
+    *how = 0;
+    *saved = 0;
+    *bytes = 0;
+    if (layout < 0 || grow == 2) return E_INVALIDARG;
+    try {
+        D3D12_RESOURCE_DESC desc = *asked;
+        const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
+        if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
+        D3D12_RESOURCE_ALLOCATION_INFO info = whole;
+        if (smallCandidate && on_4k(heaps, device, &desc, &info)) {
+            *bytes = info.SizeInBytes;
+            if (SUCCEEDED(place(heaps, device, &desc, &info, true, false, D3D12_RESOURCE_STATE_COMMON, grow, 0, 0,
+                                texture, how, layout))) {
+                *how += 4;
+                *saved = whole.SizeInBytes - info.SizeInBytes;
+                return S_OK;
+            }
+            desc.Alignment = 0;
+        }
+        *bytes = whole.SizeInBytes;
+        return place(heaps, device, &desc, &whole, false, false, D3D12_RESOURCE_STATE_COMMON, grow, 0, 0, texture, how,
+                     layout);
+    } catch (...) {
+        if (*texture) {
+            (*texture)->Release();
+            *texture = nullptr;
+        }
+        return E_FAIL;
+    }
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the

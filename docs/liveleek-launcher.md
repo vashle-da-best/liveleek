@@ -18,7 +18,7 @@ Choose Xbox Series X or Xbox Series S in the profile selector. Check the readine
 - Fresh installs start with upscaling, frame generation, adaptive texture pressure and Ray Reconstruction disabled. To use DLSS, add the supported production DLLs under the DLSS folder, select DLSS, then restart the game. To try Ray Reconstruction, enable RT and DLSS first, add `nvngx_dlssd.dll`, then enable the Ray Reconstruction option. If NGX rejects it, check **Activity** for the fallback reason.
 - Updating keeps saved settings and Advanced overrides. If you previously enabled an experiment, turn it off in the launcher or remove its entry under **Advanced** to return to the release defaults.
 
-With adaptive texture pressure enabled, 1.3.12 can temporarily lower streaming targets during sustained VRAM pressure. Set `LARP_STREAM_SQUEEZE=0` in **Advanced** to disable that response while keeping texture pressure enabled. The bounded hitch recorder is on by default and can be turned off with `LARP_HITCH_LOG=0`.
+With adaptive texture pressure enabled, 1.3.12 can temporarily lower streaming targets during sustained VRAM pressure. Set `LARP_STREAM_SQUEEZE=0` in **Advanced** to disable that response while keeping texture pressure enabled. Hitch recording is off by default. Enable it with `LARP_HITCH_LOG=1` when needed.
 
 ## Setup and Game files
 
@@ -42,3 +42,7 @@ The launcher checks the latest GitHub release for up to four seconds on startup.
 3. Earlier Photino versions with **Verify checksum** only can extract the separate **UPDATER** ZIP. The included `Install-Update.ps1` starts the matching updater after the game and launcher close. See the README inside that ZIP for the command and arguments.
    - Or run **Install-Liveleek.exe** (Setup 2.0) from the latest release and point it at your install. It downloads the newest release and updates the install in place, keeping your settings, saves and caches. Use Setup if your build predates automatic updates, if the launcher cannot update itself, or if it opens in its classic window because WebView2 is missing. Setup installs WebView2 and the Visual C++ runtime when they are missing.
 4. If something regresses, close the game and launcher and restore the backed-up package files from the `liveleek-update-backup-*` directory, or extract the earlier full ZIP to a separate folder and point it to your game and data. Keep the chosen save, cache, and optional DLL directories intact.
+
+## Mods
+
+Open **Mods** to discover entries, manage installed versions and switch profiles. The global switch starts on with no profile selected. Close the game before changing the switch or active profile. See the [Mods guide](mods.md) for sharing and repair.

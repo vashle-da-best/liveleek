@@ -2,66 +2,50 @@
 
 <p align="center"><img src="Liveleek-logo.png" alt="Liveleek" width="560"></p>
 
-Liveleek is a Windows x64 launcher and NVIDIA-focused build of the [LarpCity Xbox Series compatibility layer](https://github.com/larpcity/larp). Choose a Series X or Series S profile, run the built-in **Hardware Optimization Wizard** to auto-tune settings for your GPU, CPU, and RAM, and keep saves and shader caches on the drives you choose. The latest release is **1.3.43.bunny**.
+Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.52.bunny**.
 
-[Download the release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Patch notes and known issues](RELEASE-NOTES-1.3.43.bunny.md) · [Runtime options](docs/environment-variables.md)
+[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.52.bunny.md) · [Runtime options](docs/environment-variables.md)
 
-## Join the fluxer: https://fluxer.gg/OA2xEDKf
+Join the [Fluxer community](https://fluxer.gg/OA2xEDKf).
 
-> [!NOTE]
-> **1.3.43.bunny is the latest release.** The update ZIP preserves existing settings, saves, caches, logs and optional GPU DLLs. Because this release ships the **D2 DXIL shader optimizer**, **Hardware Early-Z recovery**, and **4 new/updated compute replacement shaders**, expect a one-time shader cache re-warm on first launch. All debug/diagnostic flags (including `LARP_D3D12_DRED` and `LARP_PREP_ZONES`) are **off by default**. See the [1.3.43.bunny release notes](RELEASE-NOTES-1.3.43.bunny.md) for the full changelog and test results.
+## What's new
 
-## What's new since 1.3.32.wallaby
-
-- **Hardware Auto-Detect & Optimization Wizard (Setup 2.1 + Launcher).** Automatically detects your GPU (RTX 50/40/30/20, GTX 16/10, AMD RX, Intel Arc), VRAM, ReBAR, CPU, RAM, display resolution/Hz, and Windows Developer Mode. Applies tailored advanced optimizations for RTX 20-series+ / modern GPUs, warns and applies low-end RT-off fallbacks for GTX 10-series/legacy cards, offers hypothetical base FPS presets (**without Frame Generation**, showing both 60 FPS and 30 FPS choices on capable hardware), configures Frame Generation, and offers one-click Windows Developer Mode enablement.
-- **NVIDIA Ada / Blackwell Hardware OMM (`LARP_RT_OMM_REPLACE=1`) & Static BLAS Compaction (`LARP_RT_OWN_COMPACTION`).** Uses DXR 1.2 Opacity Micromaps on RTX 40/50 and compacts static prebuilt BLASes (~40–50% smaller static BVH footprint, higher RT/L2 cache hit rate) on discrete NVIDIA GPUs.
-- **D2 DXIL Shader Optimizer (`LARP_SHADER_D2`) & Hardware Early-Z Recovery (`LARP_EARLY_DEPTH_RECOVER`).** Adds 5 DXIL compiler passes (barrier pruning, LDS bounds elimination, wave-uniform simplification, loop-invariant + dominating G-buffer descriptor/CBV CSE, memory fence coalescing), pixel discard deduplication, and `ForceEarlyDepthStencil` recovery.
-- **4 Compute Replacement Shaders (`bin/shader-replace/`).** WaveMatch ray-binning (`6d7fe7745ab9c6d8`), optimized `FinalGather` (`2dc364df5d3278b8`, `940c2635dc1312f4`), and Wave32 `TemporalGI` (`34fb51b8a0312e82`) for higher GPU driving FPS.
-- **RT Hang Fixes & RTX 50xx Stability.** Fixes missing `TRIANGLES` UAV barriers, restores title BLAS build order with full WAW/WAR/RAW hazard tracking, splits >65,535-group direct and indirect compute dispatches, fixes NPC fade flicker under DLSS FG, disables Windows 11 EcoQoS throttling, and disables D3D12 background driver shader work when Windows Developer Mode is active.
-- **CPU, Memory & VRAM Hardening.** Root Signature 1.1 constant-cache promotion, lock-free draw pipeline lookup, O(1) `Sent` bitmasks, commit-pressure guard + pressure-gated texture page decommit, file-backed >512 MiB pipeline library streaming, cold PSO LRU eviction, and LLVM Profile-Guided Optimization (`-Ctarget-cpu=x86-64-v3`).
-- **Miami Vice Warmup Screen & 4th F9 Full/Dev Stats Overlay.** Aspect-ratio-aware warmup backdrop with bouncing color-cycling XII logo, Press-A hold after warmup, and an expanded developer telemetry overlay.
-
-The full breakdown across all 11 iterations (`1.3.33`–`1.3.43.bunny`) is in the [1.3.43.bunny patch notes](RELEASE-NOTES-1.3.43.bunny.md).
+- **Mods page.** Discover catalog entries, inspect versions and player reports, manage enabled mods, update or repair files and share profiles with codes. See the [Mods guide](docs/mods.md).
+- **Separate mod profiles.** Create and duplicate sets for different play sessions. The global Mods switch can disable loading while keeping profiles intact.
+- **Runtime and launcher improvements.** This release carries forward the ray tracing, shader, streaming, frame generation and memory work since 1.3.43. See the [release notes](RELEASE-NOTES-1.3.52.bunny.md) for defaults and limits.
 
 ## First run
 
-1. Download **Install-Liveleek.exe** (Setup 2.1) from the [latest release](https://github.com/vashle-da-best/liveleek/releases/latest) and run it. You can also use the **FULL** ZIP, which includes Setup. Setup checks GitHub for the newest release, downloads it, and installs it only after it matches the published SHA-256.
-2. On **Welcome**, confirm that you will use **your own rip of the game, made from a copy you own**. Liveleek does not include, download or link to game files. On **Folders**, choose your game folder and a Liveleek destination.
-3. On **Optimize**, Setup detects your GPU, CPU, RAM, monitor, and Windows Developer Mode status, shows hypothetical base FPS estimates (without Frame Generation), lets you choose a target base framerate (60 FPS or 30 FPS where supported, or low-end RT-off optimizations with a warning on GTX 10-series / non-RT cards), choose Frame Generation, and optionally enable Windows Developer Mode for steadier D3D12 performance.
-4. On **Extras**, Setup pre-selects the NVIDIA DLSS / Frame Generation / Ray Reconstruction DLLs matching your Optimize choices, and always installs the Microsoft Edge WebView2 Runtime and the Visual C++ x64 runtime when missing (you accept Microsoft's license terms there). Downloads are verified before use. [WebView2 license](https://developer.microsoft.com/microsoft-edge/api/eula/webview2) · [Visual C++ runtime license](https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/)
-5. Select **Install**, then **Open Liveleek**. You can re-run the guided wizard anytime inside the launcher under **Setup → Hardware Wizard**, or fine-tune individual switches under **Settings**.
+1. Download **Install-Liveleek.exe** or the **FULL** ZIP from the latest release. Extract the ZIP before running Setup. Supply your own game files from a copy you own.
+2. In Setup, choose the game and installation folders. Review the Hardware Wizard's suggestions and choose the settings you want. Setup installs required Windows runtimes when missing and offers optional GPU components.
+3. Open Liveleek, check **Play**, choose Series X or Series S and select **Play Game**. Use **Settings** for display, rendering, performance and controls.
+4. For mods, open **Mods → Discover**, review the author's information and install into a profile. See the [Mods guide](docs/mods.md).
 
-## Rendering and optional DLLs
+## Defaults and rendering
 
-A fresh launcher profile created without the wizard starts with DLSS and frame generation off; the **Hardware Optimization Wizard** automatically configures them for your GPU and pre-selects the required DLLs during Setup. NGX is the standard NVIDIA backend when DLSS is enabled. All debug and diagnostic flags (`LARP_D3D12_DRED`, `LARP_HITCH_LOG`, `LARP_PERF_TRACE`, `LARP_PREP_ZONES`, Streamline verbose logs) are off by default. Existing saved settings carry forward on updates.
+Fresh profiles use Series X, RT on, borderless display, a 60 FPS title cap and automatic card budget. Upscaling, frame generation, Ray Reconstruction, diagnostics and **Use more VRAM** start off. The Hardware Wizard can change rendering choices. Existing saved settings carry forward on updates.
+
+The Mods switch starts on with no profile selected. Turning it off skips mod loading and retains your profiles. Existing mod folders remain available when no profile is selected.
 
 | Feature | Optional Windows x64 DLL | Default folder |
 | --- | --- | --- |
 | DLSS Super Resolution | `nvngx_dlss.dll` | `bin/dlss/` |
 | DLSS Frame Generation | `nvngx_dlssg.dll` | `bin/dlss/` |
 | DLSS Ray Reconstruction | `nvngx_dlssd.dll` alongside the Super Resolution DLL | `bin/dlss/` |
-| FSR | `amd_fidelityfx_loader_dx12.dll` from a compatible runtime | `bin/fsr/` |
-| Streamline | The production DLLs in the [Streamline guide](docs/streamline-runtime.md) | `bin/streamline/` |
+| FSR | `amd_fidelityfx_loader_dx12.dll` | `bin/fsr/` |
+| Streamline | See the [Streamline guide](docs/streamline-runtime.md) | `bin/streamline/` |
 
-Use production binaries from the vendor and choose a different DLL folder in **Game files** if needed. Setup can fetch NVIDIA's pinned production DLLs, or retain your existing files. RTX 20/30 series support DLSS Super Resolution; RTX 40 series adds DLSS Frame Generation (2×) and Hardware OMM; RTX 50 Blackwell adds 3×/4× Multi Frame Generation. [NVIDIA DLSS releases](https://github.com/NVIDIA/DLSS/releases) · [NVIDIA DLSS feature and hardware guide](https://www.nvidia.com/en-us/geforce/technologies/dlss/)
+Use vendor production binaries. NGX is the standard NVIDIA backend. RTX 20 and 30 series support DLSS Super Resolution, RTX 40 adds frame generation, and RTX 50 supports multi frame generation. Available options depend on hardware.
 
-## Updating Liveleek
+## Updating
 
-Liveleek checks for a newer GitHub release at startup. Choose whether to install, skip the version, or defer. The updater verifies the ZIP against the published SHA-256 and GitHub's asset digest before applying it, then reopens the launcher. Set **Updates → Check at start** to Off to disable the startup check.
-
-To update manually, close the game and use **Updates → Apply update** with the **UPDATE** ZIP and its published SHA-256. See the [launcher guide](docs/liveleek-launcher.md#update-or-roll-back).
-
-**Setup can also update an existing install.** Run **Install-Liveleek.exe** and point it at your install; it updates the files in place (leaving your existing `liveleek.json` untouched unless you explicitly toggle on re-optimizing in the Optimize step). Earlier Photino builds can also use the separate **UPDATER** ZIP.
-
-**If GitHub is down**, Setup can install from a signed `liveleek-release.json` published elsewhere. Choose **Use a release file…** on the Welcome step. Setup accepts it only when the Liveleek developer's key signed it. See [installer/RELEASE-FILE.md](installer/RELEASE-FILE.md). Forks that publish their own builds can sign with their own key: see [installer/SIGNING.md](installer/SIGNING.md).
+Close the game and use **Updates → Apply update** with the UPDATE ZIP and its SHA-256. The launcher can also check for releases at startup. Setup can update an existing installation and preserve settings, saves, caches and optional GPU files. See the [launcher guide](docs/liveleek-launcher.md#update-or-roll-back).
 
 ## Source and credits
 
-Liveleek is based on LarpCity, descended from VIctory and CNF's larp. This release adapts and builds upon community improvements from `funk-larp`, `larp-rtx`, `vodka`, `tequila`, and `clancy-larp`, tailored and validated for NVIDIA D3D12/DXR hardware. See the [source audit](docs/vodka-source-audit.md), [upstream notes](README-LarpCity.md), [source identity](SOURCE-COMMIT.txt), and [license](LICENSE).
+Liveleek is based on LarpCity, descended from VIctory and CNF's larp. See [source identity](SOURCE-COMMIT.txt), [upstream notes](README-LarpCity.md), [source audit](docs/vodka-source-audit.md) and [license](LICENSE). The source is under `source/`.
 
-The runtime uses Rust 1.98.1 on Windows x64 with Visual Studio C++ Build Tools and the Windows SDK (for `dxc.exe` replacement shader compilation). From the repository root, set `$env:LARP_BUILD = '1.3.43.bunny'` and run `cargo build --release -p larp`. The runtime output is `target/release/larp.exe`, and compiled replacement shaders are emitted to `target/shader-replace/`. To publish the launcher from source, install the .NET 10 SDK and run `./launcher/Build.ps1 -OutputDirectory ./launcher-build` (runs both `--self-test` and `--web-self-test`).
-
-To build Setup 2.1, run `./installer/Build.ps1 -OutputDirectory ./installer-build` (runs `--self-test` including Hardware Wizard and release-file signing verification). Pass a FULL ZIP and the resulting executable to `./installer/Package.ps1` to place Setup beside the packaged Liveleek folder and refresh the checksum.
+For a Windows build, install Rust 1.98.1, Visual Studio C++ Build Tools and the Windows SDK. Set `$env:LARP_BUILD = '1.3.52.bunny'` and run `cargo build --release -p larp` from the Rust workspace. The launcher and Setup use the .NET SDK. See `source/launcher/Build.ps1` and `source/installer/Build.ps1`.
 
 ## Research credits
 

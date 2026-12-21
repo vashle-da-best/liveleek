@@ -6185,6 +6185,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        list.note_title_work();
         match group_base(&p) {
             Some((param, dword)) if [x, y, z].iter().any(|&d| d > crate::indirect::PART) => {
                 // More than the host runs in a dimension (65,535 groups): in parts
@@ -9052,6 +9053,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            list.note_title_work();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -9383,6 +9385,7 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            list.note_title_work();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -9617,6 +9620,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        list.note_title_work();
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         if let Some((param, dword)) = parts {

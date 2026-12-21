@@ -54,7 +54,7 @@ namespace Liveleek {
 
         static readonly HashSet<string> PackageFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "Liveleek.exe", "BUILD.txt", "README.md", "controls.example.ini", "SystemSetup.ps1",
-            "bin/larp.exe", "bin/SDL3.dll", "bin/msvcp140.dll", "bin/vcruntime140.dll", "bin/vcruntime140_1.dll"
+            "bin/larp.exe", "bin/larp-compat.exe", "bin/SDL3.dll", "bin/msvcp140.dll", "bin/vcruntime140.dll", "bin/vcruntime140_1.dll"
         };
         static readonly string[] PackageFolders = {
             "source/", "licenses/", "bin/shader-replace/", "bin/D3D12/", "assets/"

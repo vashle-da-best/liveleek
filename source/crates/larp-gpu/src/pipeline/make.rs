@@ -3184,11 +3184,18 @@ fn next(worker: usize, admission: &mut BulkAdmission, needs_purge: &mut bool) ->
 /// count, of which those past the first leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// How many workers stay alive once world loading has finished
-/// (`PHASES_DONE`). Keeping at most two `BELOW_NORMAL` compiler threads
-/// during active gameplay avoids an 8-12 thread `nvgpucomp64.dll` CPU and
-/// memory storm when newly encountered city pipelines compile in play.
-fn in_play_workers_for(steady: usize) -> usize {
-    steady.min(2)
+/// (`PHASES_DONE`). A few `BELOW_NORMAL` compiler threads during active
+/// gameplay, not the whole set: 8-12 of them at once made an
+/// `nvgpucomp64.dll` CPU and memory storm when newly encountered city
+/// pipelines compiled in play.
+///
+/// Two, as through 1.3.43, below 16 logical processors; four from 16.
+/// With two, a burst of new pipelines on entering a new part of the city
+/// queued behind them, and the draw that needed one made it itself: in the
+/// 1.3.44 data run (16 threads) 17 draws waited 10.7 s in all, the longest
+/// 1,440 ms, half of that session's freezes. Four is a third of the storm.
+fn in_play_workers_for(steady: usize, logical: usize) -> usize {
+    steady.min(if logical >= 16 { 4 } else { 2 })
 }
 
 /// How many workers make pipelines: `(steady, while_held, in_play)`.
@@ -3212,7 +3219,7 @@ fn worker_count() -> (usize, usize, usize) {
     };
     let (workers, while_held, in_play) = match asked {
         Some(n) => (n, n, n),
-        None => (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default)),
+        None => (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default, logical)),
     };
     tracing::info!(workers, while_held, in_play, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held, in_play)
@@ -4342,9 +4349,11 @@ mod tests {
 
     #[test]
     fn in_play_worker_cap_retires_extra_workers_only_after_phases_done() {
-        assert_eq!(in_play_workers_for(1), 1);
-        assert_eq!(in_play_workers_for(2), 2);
-        assert_eq!(in_play_workers_for(9), 2);
+        assert_eq!(in_play_workers_for(1, 8), 1);
+        assert_eq!(in_play_workers_for(2, 8), 2);
+        assert_eq!(in_play_workers_for(9, 12), 2);
+        assert_eq!(in_play_workers_for(11, 16), 4);
+        assert_eq!(in_play_workers_for(3, 32), 3);
         // While holding: all workers stay.
         assert!(!leaves_for_phase(11, 9, 2, true, false));
         assert!(!leaves_for_phase(11, 9, 2, true, true));

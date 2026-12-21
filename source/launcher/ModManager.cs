@@ -1,0 +1,332 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Liveleek {
+    /// What the Mods page does and shows: the catalog, the library and the profiles together.
+    /// Anything that downloads or unpacks runs one at a time on a worker; the page asks for
+    /// View() and never waits.
+    internal sealed class ModManager {
+        internal readonly ModStore Store;
+        internal readonly ModCatalog Catalog;
+        readonly Install install;
+        readonly Func<Profile> settings;
+        readonly Action save;
+        /// Whether the game is running: its profile's folder is left alone until it closes.
+        readonly Func<bool> running;
+        readonly object gate=new object();
+        // The worker's job, as the page shows it.
+        string jobText, jobMod; int jobPercent=-1; CancellationTokenSource jobStop; bool busy;
+        // One message for the page; its number tells a new one from one already shown.
+        string said; bool failed; int saidNumber;
+        // What the page is looking at.
+        string search="", category="all", sort="popular"; bool everyBuild; int limit=24;
+        string open; bool openLoading; string openProblem, openReadme; List<ModRelease> openReleases;
+        SharedProfile code; string shareText;
+        bool refreshing; string refreshProblem;
+        string planKey; ModStore.Plan plan;
+
+        internal ModManager(Install install,Func<Profile> settings,Action save,Func<bool> running) {
+            this.install=install; this.settings=settings; this.save=save; this.running=running;
+            Store=new ModStore(install.Root); Catalog=new ModCatalog(Path.Combine(Store.Root,"catalog"));
+        }
+        internal bool Busy { get { lock(gate) return busy; } }
+        internal ModProfile Active { get { string id=settings().ModProfile; return String.IsNullOrEmpty(id) ? null : Store.Profiles().FirstOrDefault(x=>x.Id==id); } }
+        void Tell(string text,bool failure=false) { lock(gate) { said=text; failed=failure; saidNumber++; } }
+        void Progress(string text,int percent) { lock(gate) { jobText=text; jobPercent=percent; } }
+        void Activate(string id) { settings().ModProfile=id; save(); }
+
+        /// Runs `work` on the worker; one at a time.
+        internal Task Run(string text,string mod,Action<CancellationToken> work) {
+            CancellationTokenSource stop;
+            lock(gate) {
+                if(busy) throw new InvalidOperationException("Wait for the mod that is installing now.");
+                busy=true; jobText=text; jobMod=mod; jobPercent=-1; jobStop=stop=new CancellationTokenSource();
+            }
+            return Task.Run(()=>{
+                try { work(stop.Token); }
+                catch(OperationCanceledException) { Tell("Stopped."); }
+                catch(Exception e) when(ModCatalog.Ordinary(e)) { Tell(e.Message,true); }
+                finally { lock(gate) { busy=false; jobText=null; jobMod=null; jobStop=null; planKey=null; } stop.Dispose(); }
+            });
+        }
+
+        // ---- Versions -------------------------------------------------------------------------
+
+        static int[] Numbers(string version) {
+            return Regex.Matches(version??"",@"\d+").Take(6).Select(x=>Int32.TryParse(x.Value,out int n)?n:Int32.MaxValue).ToArray();
+        }
+        /// Below 0 when `a` is an earlier version than `b`, by the numbers in their names.
+        internal static int Compare(string a,string b) {
+            int[] x=Numbers(a), y=Numbers(b);
+            for(int i=0;i<Math.Max(x.Length,y.Length);i++) { int c=(i<x.Length?x[i]:0).CompareTo(i<y.Length?y[i]:0); if(c!=0) return c; }
+            return 0;
+        }
+        /// The version to offer someone who has `current`; null when there is none newer.
+        internal static string UpdateFor(CatalogMod mod,string current) {
+            if(mod==null || String.IsNullOrEmpty(mod.Latest) || mod.Latest==current) return null;
+            return mod.Branch==null && Compare(mod.Latest,current)<0 ? null : mod.Latest;
+        }
+        /// What "Install" takes: the version PortWatch gives as the latest, else the newest full
+        /// release, else the newest of any kind.
+        internal static ModRelease Newest(CatalogMod mod,List<ModRelease> releases) {
+            return releases.FirstOrDefault(x=>x.Tag==mod.Latest) ?? releases.FirstOrDefault(x=>!x.Pre) ?? releases.FirstOrDefault();
+        }
+
+        // ---- Installing -----------------------------------------------------------------------
+
+        ModProfile Target() {
+            var p=Active; if(p!=null) return p;
+            p=Store.Profiles().FirstOrDefault() ?? Store.Create("My mods"); Activate(p.Id); return p;
+        }
+        LibraryMod Get(string id,string version,CancellationToken stop) {
+            var mod=Catalog.Find(id) ?? throw new InvalidDataException(id+" is no longer listed on PortWatch.");
+            Progress("Looking up "+mod.Name,-1);
+            if(version!=null) { var have=Store.Library(id,version); if(have!=null) return have; }
+            var releases=Catalog.Releases(mod);
+            if(version!=null && releases.All(x=>x.Tag!=version) || version==null && mod.Latest.Length>0 && releases.All(x=>x.Tag!=mod.Latest)) releases=Catalog.Releases(mod,true);
+            var release=version==null ? Newest(mod,releases) : releases.FirstOrDefault(x=>x.Tag==version);
+            if(release==null) throw new InvalidDataException(version==null ? mod.Name+" has no release to download yet." : mod.Name+" "+version+" is no longer offered by its author.");
+            return Store.Fetch(mod,release,Catalog.Recipe(id),false,Progress,stop);
+        }
+        static void Put(ModProfile p,LibraryMod mod,bool auto) {
+            var have=p.Find(mod.Id);
+            if(have==null) p.Mods.Add(new ProfileMod { Id=mod.Id, Name=mod.Name, Version=mod.Version, Enabled=true, Auto=auto });
+            else {
+                if(have.Version!=mod.Version) { have.Previous=have.Version; have.Version=mod.Version; }
+                have.Name=mod.Name; if(!auto) have.Auto=false;
+            }
+        }
+        /// Installs or turns on what the profile's mods need, and what that needs.
+        void Needs(string profile,CancellationToken stop) {
+            for(int round=0;round<5;round++) {
+                var missing=Store.Make(Store.Profile(profile)).Missing; if(missing.Count==0) return;
+                foreach(var need in missing) {
+                    if(Store.Profile(profile).Find(need.Key)!=null) { Store.Change(profile,p=>p.Find(need.Key).Enabled=true); continue; }
+                    LibraryMod mod;
+                    try { mod=Get(need.Key,null,stop); }
+                    catch(Exception e) when(ModCatalog.Ordinary(e) && !(e is OperationCanceledException)) { throw new InvalidDataException(String.Join(", ",need.Value)+" needs "+NameOf(need.Key)+", which could not be installed. "+e.Message); }
+                    Store.Change(profile,p=>Put(p,mod,true));
+                }
+            }
+        }
+        string NameOf(string id) { var mod=Catalog.Find(id); return mod==null ? id : mod.Name; }
+        void Place(string profile) {
+            if(running()) return; // Launch does it for the next session.
+            Progress("Preparing the profile",-1);
+            Store.Sync(Store.Profile(profile)); Store.Tidy();
+        }
+        internal Task Install(string id,string version) {
+            var mod=Catalog.Find(id) ?? throw new ArgumentException("That mod is no longer listed.");
+            string profile=Target().Id;
+            return Run("Installing "+mod.Name,id,stop=>{
+                var got=Get(id,version,stop);
+                var before=Store.Profile(profile).Find(id); string was=before==null ? null : before.Version;
+                Store.Change(profile,p=>Put(p,got,false));
+                Needs(profile,stop); Place(profile);
+                Tell(mod.Name+" "+got.Version+(was==null?" is installed.":was==got.Version?" is already installed.":" replaced "+was+".")+(running()?" It loads the next time you play.":""));
+            });
+        }
+        internal Task UpdateAll() {
+            var p=Active ?? throw new InvalidOperationException("Choose a profile first.");
+            var list=p.Mods.Where(x=>UpdateFor(Catalog.Find(x.Id),x.Version)!=null).ToList();
+            if(list.Count==0) throw new InvalidOperationException("Every mod is up to date.");
+            return Run("Updating mods",null,stop=>{
+                var problems=new List<string>(); int done=0;
+                foreach(var mod in list) {
+                    lock(gate) jobMod=mod.Id;
+                    try { var got=Get(mod.Id,Catalog.Find(mod.Id).Latest,stop); Store.Change(p.Id,x=>{ if(x.Find(mod.Id)!=null) Put(x,got,x.Find(mod.Id).Auto); }); done++; }
+                    catch(Exception e) when(ModCatalog.Ordinary(e) && !(e is OperationCanceledException)) { problems.Add(e.Message); }
+                }
+                Needs(p.Id,stop); Place(p.Id);
+                Tell((done==1?"1 mod was updated.":done+" mods were updated.")+(problems.Count>0?" "+String.Join(" ",problems):""),problems.Count>0);
+            });
+        }
+        internal Task Toggle(string id,bool on) {
+            var p=Active ?? throw new InvalidOperationException("Choose a profile first.");
+            if(p.Find(id)==null) throw new ArgumentException("That mod is not in this profile.");
+            return Run((on?"Turning on ":"Turning off ")+p.Find(id).Name,id,stop=>{
+                Store.Change(p.Id,x=>{ var m=x.Find(id); if(m!=null) m.Enabled=on; });
+                if(on) { var m=Store.Profile(p.Id).Find(id); if(m!=null && Store.Library(id,m.Version)==null) Get(id,m.Version,stop); Needs(p.Id,stop); }
+                Place(p.Id);
+            });
+        }
+        /// Out of this profile, with what was only there for it. Its changed settings stay in the profile's stash.
+        internal Task Remove(string id) {
+            var p=Active ?? throw new InvalidOperationException("Choose a profile first.");
+            var mod=p.Find(id) ?? throw new ArgumentException("That mod is not in this profile.");
+            return Run("Removing "+mod.Name,id,stop=>{
+                Store.Change(p.Id,x=>{ x.Mods.RemoveAll(m=>m.Id==id); Unneeded(x); });
+                Place(p.Id); Tell(mod.Name+" was removed from "+p.Name+".");
+            });
+        }
+        void Unneeded(ModProfile p) {
+            for(bool again=true;again;) {
+                again=false;
+                foreach(var auto in p.Mods.Where(x=>x.Auto).ToList()) {
+                    var rest=new ModProfile { Id=p.Id, Mods=p.Mods.Where(x=>x!=auto).Select(x=>new ProfileMod { Id=x.Id, Name=x.Name, Version=x.Version, Enabled=true }).ToList() };
+                    if(!Store.Make(rest).Missing.ContainsKey(auto.Id)) { p.Mods.Remove(auto); again=true; }
+                }
+            }
+        }
+        /// Gets what the profile lacks: files gone from this PC and mods its mods need.
+        internal Task Repair() {
+            var p=Active ?? throw new InvalidOperationException("Choose a profile first.");
+            return Run("Repairing "+p.Name,null,stop=>{
+                foreach(var mod in Store.Make(p).Absent) Get(mod.Id,mod.Version,stop);
+                Needs(p.Id,stop); Place(p.Id); Tell(p.Name+" is ready.");
+            });
+        }
+
+        // ---- Share codes ----------------------------------------------------------------------
+
+        internal string Share() {
+            var p=Active ?? throw new InvalidOperationException("Choose a profile first.");
+            if(p.Mods.Count==0) throw new InvalidOperationException("This profile has no mods to share yet.");
+            var shared=new SharedProfile { Name=p.Name };
+            foreach(var mod in p.Mods) {
+                var have=Store.Library(mod.Id,mod.Version) ?? throw new InvalidOperationException(mod.Name+"'s files are not on this PC. Repair the profile first.");
+                shared.Mods.Add(new SharedMod { Id=mod.Id, Version=mod.Version, Enabled=mod.Enabled, Assets=have.Assets });
+            }
+            lock(gate) return shareText=ModCode.Write(shared);
+        }
+        internal void ReadCode(string text) { var read=ModCode.Read(text); lock(gate) code=read; }
+        internal Task UseCode() {
+            SharedProfile shared; lock(gate) shared=code; if(shared==null) throw new InvalidOperationException("Paste a code first.");
+            return Run("Installing "+shared.Name,null,stop=>{
+                if(Catalog.All.Count==0) Catalog.Refresh(true);
+                var p=Store.Create(shared.Name); var problems=new List<string>();
+                foreach(var want in shared.Mods) {
+                    var mod=Catalog.Find(want.Id);
+                    try {
+                        if(mod==null) throw new InvalidDataException(want.Id+" is no longer listed on PortWatch, so it was left out.");
+                        lock(gate) jobMod=mod.Id;
+                        Progress("Looking up "+mod.Name,-1);
+                        var release=Catalog.Exact(mod,want.Version,want.Assets);
+                        // The hashes are the code's, wherever the addresses came from.
+                        var pinned=new ModRelease { Tag=release.Tag, Assets=want.Assets.Select(x=>new ModAsset { Name=x.Name, Sha256=x.Sha256,
+                            Url=(release.Assets.FirstOrDefault(a=>a.Name==x.Name) ?? throw new InvalidDataException(mod.Name+" "+want.Version+" no longer has "+x.Name+".")).Url }).ToList() };
+                        var got=Store.Fetch(mod,pinned,Catalog.Recipe(mod.Id),true,Progress,stop);
+                        Store.Change(p.Id,x=>{ Put(x,got,false); x.Find(got.Id).Enabled=want.Enabled; });
+                    } catch(Exception e) when(ModCatalog.Ordinary(e) && !(e is OperationCanceledException)) { problems.Add(e.Message); }
+                }
+                try { Needs(p.Id,stop); } catch(InvalidDataException e) { problems.Add(e.Message); }
+                Activate(p.Id); Place(p.Id); lock(gate) code=null;
+                Tell(p.Name+" is installed and chosen."+(problems.Count>0?" "+String.Join(" ",problems):""),problems.Count>0);
+            });
+        }
+
+        // ---- Looking --------------------------------------------------------------------------
+
+        /// Reads the list again when it is old, off the page's thread. Also looks up the newest
+        /// version of installed mods PortWatch gives none for.
+        internal void Refresh(bool force) {
+            lock(gate) { if(refreshing || (!force && DateTime.UtcNow-Catalog.Read<TimeSpan.FromMinutes(10))) return; refreshing=true; refreshProblem=null; }
+            Task.Run(()=>{
+                string problem=null;
+                try {
+                    Catalog.Refresh(force);
+                    foreach(string id in Store.Profiles().SelectMany(x=>x.Mods).Select(x=>x.Id).Distinct()) {
+                        var mod=Catalog.Find(id); if(mod==null || mod.Latest.Length>0) continue;
+                        try { var newest=Newest(mod,Catalog.Releases(mod)); if(newest!=null) mod.Latest=newest.Tag; } catch(Exception e) when(ModCatalog.Ordinary(e)) { }
+                    }
+                } catch(Exception e) when(ModCatalog.Ordinary(e)) { problem="PortWatch could not be reached. "+(Catalog.All.Count>3?"This is the list from "+Catalog.Read.ToLocalTime().ToString("d MMM HH:mm")+".":e.Message); }
+                // Asked again in a minute after a failure, not on every look.
+                lock(gate) { refreshing=false; refreshProblem=problem; }
+            });
+        }
+        internal void Look(string text,string kind,string order,bool all,int count) {
+            lock(gate) { search=(text??"").Trim(); if(search.Length>80) search=search.Substring(0,80); category=kind??"all"; sort=order??"popular"; everyBuild=all; limit=Math.Clamp(count,24,2000); }
+        }
+        internal void Open(string id) {
+            var mod=Catalog.Find(id);
+            lock(gate) { open=id; openProblem=null; openReadme=null; openReleases=null; openLoading=mod!=null; }
+            if(mod==null) return;
+            Task.Run(()=>{
+                string problem=null, readme=""; List<ModRelease> releases=null;
+                try { releases=Catalog.Releases(mod); } catch(Exception e) when(ModCatalog.Ordinary(e)) { problem=e.Message; }
+                try { readme=Catalog.Readme(mod); } catch(Exception e) when(ModCatalog.Ordinary(e)) { }
+                lock(gate) if(open==id) { openLoading=false; openProblem=problem; openReleases=releases; openReadme=readme; }
+            });
+        }
+        internal void Close() { lock(gate) { open=null; code=null; shareText=null; } }
+        internal void Stop() { lock(gate) jobStop?.Cancel(); }
+
+        internal static bool FitsHere(CatalogMod mod) { return mod.Forge=="reshade" || mod.Branch!=null || mod.Id==ModLayout.Vise || mod.WorksOn("cnf") || mod.WorksOn("vodka"); }
+        static object[] Reports(CatalogMod mod) {
+            return mod.Works.Where(x=>x.Build=="cnf" || x.Build=="vodka").OrderBy(x=>x.Build).Select(x=>(object)new { name=x.Name, yes=x.Yes, of=x.Reports }).ToArray();
+        }
+        object Card(CatalogMod mod,ModProfile p) {
+            var have=p==null ? null : p.Find(mod.Id); var recipe=Catalog.Recipe(mod.Id);
+            return new { id=mod.Id, name=mod.Name, by=mod.Repo.Split('/')[0], about=mod.Description.Length>0?mod.Description:mod.Lead, category=mod.Category, likes=mod.Likes, latest=mod.Latest, date=mod.LatestAt,
+                picture=mod.Image.Length>0||mod.Avatar.Length>0, works=Reports(mod), fits=FitsHere(mod), blocked=recipe==null?null:recipe.Blocked,
+                version=have==null?null:have.Version, on=have!=null && have.Enabled, update=have==null?null:UpdateFor(mod,have.Version) };
+        }
+        /// The picture of a mod, or its author's, as a data: address; null while it is on its way or without one.
+        internal string Picture(string id,bool large) {
+            var mod=Catalog.Find(id); if(mod==null) return null;
+            int w=large?960:384, h=large?400:160;
+            return Catalog.Picture(mod.Image,w,h,out bool none) ?? (none || mod.Image.Length==0 ? Catalog.Picture(mod.Avatar,160,160,out _) : null);
+        }
+
+        internal object View() {
+            var s=settings(); var profiles=Store.Profiles(); var p=profiles.FirstOrDefault(x=>x.Id==s.ModProfile);
+            ModStore.Plan now=null;
+            if(p!=null) {
+                string key=p.Id+"|"+String.Join(",",p.Mods.Select(x=>x.Id+x.Version+x.Enabled));
+                bool stale; lock(gate) stale=planKey!=key && !busy;
+                if(stale) { var made=Store.Make(p); lock(gate) { plan=made; planKey=key; } }
+                lock(gate) now=planKey==key ? plan : null;
+            }
+            string text, kind, order, showing; bool every; int most;
+            lock(gate) { text=search; kind=category; order=sort; every=everyBuild; most=limit; showing=open; }
+            var all=Catalog.All; var fitting=every ? all : all.Where(FitsHere).ToList();
+            var words=text.Split(' ',StringSplitOptions.RemoveEmptyEntries);
+            var found=fitting.Where(x=>(kind=="all" || x.Category==kind || x.Also.Contains(kind)) &&
+                words.All(w=>(x.Name+" "+x.Id+" "+x.Repo+" "+x.Description+" "+String.Join(" ",x.Topics)).Contains(w,StringComparison.OrdinalIgnoreCase)));
+            switch(order) {
+                case "new": found=found.OrderByDescending(x=>x.Listed,StringComparer.Ordinal); break;
+                case "updated": found=found.OrderByDescending(x=>DateTimeOffset.TryParse(x.LatestAt,System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out var at)?at:DateTimeOffset.MinValue); break;
+                case "name": found=found.OrderBy(x=>x.Name,StringComparer.CurrentCultureIgnoreCase); break;
+                case "trending": found=found.OrderByDescending(x=>x.Trending).ThenByDescending(x=>x.Likes); break;
+                default: found=found.OrderByDescending(x=>x.Likes).ThenByDescending(x=>x.Trending); break;
+            }
+            var results=found.ToList();
+            object detail=showing==null ? null : Detail(showing,p);
+            var problems=p==null ? new List<(string File,string Mod,string Problem)>() : Store.LoadProblems(p.Id);
+            lock(gate) return new {
+                enabled=s.ModsEnabled, profile=p==null?null:p.Id,
+                profiles=profiles.Select(x=>new { id=x.Id, name=x.Name, count=x.Mods.Count, on=x.Mods.Count(m=>m.Enabled) }).ToArray(),
+                installed=p==null ? new object[0] : p.Mods.Select(m=>{ var c=Catalog.Find(m.Id); return (object)new { id=m.Id, name=m.Name, version=m.Version, on=m.Enabled, auto=m.Auto, previous=m.Previous, update=UpdateFor(c,m.Version),
+                    listed=c!=null, about=c==null?"":c.Description, picture=c!=null && (c.Image.Length>0||c.Avatar.Length>0), absent=now!=null && now.Absent.Any(a=>a.Id==m.Id),
+                    problem=problems.Where(x=>x.Mod==m.Id).Select(x=>x.File+": "+x.Problem).FirstOrDefault() }; }).ToArray(),
+                missing=now==null ? new object[0] : now.Missing.Select(x=>(object)new { id=x.Key, name=NameOf(x.Key), by=x.Value }).ToArray(),
+                clashes=now==null ? new object[0] : now.Clashes.Take(20).Select(x=>(object)new { file=x.Place, used=x.Used, other=x.Other }).ToArray(),
+                categories=fitting.GroupBy(x=>x.Category).OrderByDescending(x=>x.Count()).Select(x=>new { id=x.Key, count=x.Count() }).ToArray(),
+                query=new { text, category=kind, sort=order, all=every }, total=fitting.Count, matches=results.Count,
+                cards=results.Take(most).Select(x=>Card(x,p)).ToArray(),
+                refreshing, listProblem=refreshProblem, read=Catalog.Read==default?null:Catalog.Read.ToString("o"),
+                job=busy ? new { text=jobText, percent=jobPercent, mod=jobMod } : null,
+                say=said==null ? null : new { text=said, failed, number=saidNumber },
+                detail, share=shareText,
+                code=code==null ? null : new { name=code.Name, mods=code.Mods.Select(x=>{ var c=Catalog.Find(x.Id); return new { id=x.Id, name=c==null?x.Id:c.Name, by=c==null?"":c.Repo.Split('/')[0], version=x.Version, on=x.Enabled, listed=c!=null }; }).ToArray() }
+            };
+        }
+        object Detail(string id,ModProfile p) {
+            var mod=Catalog.Find(id); var have=p==null ? null : p.Find(id); var got=have==null ? null : Store.Library(id,have.Version);
+            bool loading; string problem, readme; List<ModRelease> releases;
+            lock(gate) { loading=openLoading; problem=openProblem; readme=openReadme; releases=openReleases; }
+            return new {
+                card=mod!=null ? Card(mod,p) : new { id, name=have==null?id:have.Name, by="", about="No longer listed on PortWatch.", category="", version=have?.Version, on=have!=null && have.Enabled, works=new object[0], fits=true },
+                lead=mod==null || mod.Lead==mod.Description ? "" : mod.Lead, licence=mod?.Licence, stars=mod?.Stars, archived=mod!=null && mod.Archived, page=mod?.Page, loading, problem, readme, profile=p?.Name, previous=have?.Previous, auto=have!=null && have.Auto,
+                needs=got==null ? new string[0] : got.Needs.Select(NameOf).ToArray(), files=got==null ? 0 : got.Files.Count, left=got==null ? new List<string>() : got.LeftOut.Take(8).ToList(),
+                sha=got==null ? new object[0] : got.Assets.Select(x=>(object)new { name=x.Name, sha256=x.Sha256, size=ModStore.Size(x.Size) }).ToArray(),
+                releases=releases==null ? null : releases.Take(30).Select(x=>new { tag=x.Tag, at=x.At, pre=x.Pre, notes=x.Notes.Length>6000?x.Notes.Substring(0,6000)+"…":x.Notes, size=x.Assets.Sum(a=>a.Size)>0?ModStore.Size(x.Assets.Max(a=>a.Size)):"" }).ToArray()
+            };
+        }
+    }
+}

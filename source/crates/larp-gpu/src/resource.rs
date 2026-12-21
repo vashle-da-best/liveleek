@@ -3788,6 +3788,20 @@ fn host_texture(
                 );
             });
         }
+        // The title's own read-only textures: in heaps that stay, not
+        // committed one by one (`crate::texheap::title_texture`, vodka #4800).
+        if in_pool.is_none()
+            && crate::texheap::title_placed_on()
+            && crate::texheap::title_placeable(&plain, clear_value.is_some(), !casts.is_empty())
+        {
+            let _zone = larp_tracy::zone!("host texture: title texture placed in a heap");
+            if let Some(t) = crate::texheap::title_texture(host, &plain, state as i32) {
+                // Counted with its allocator's heaps (`crate::texheap::bytes`),
+                // and a placed texture takes no residency priority of its own.
+                pooled.set(true);
+                return Ok(Some(t));
+            }
+        }
         if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
             let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
             let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
@@ -3834,7 +3848,8 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
+            // (One placed in the alias pool's heap, or in a title texture
+            // heap, is counted with the heap.)
             if !pooled.get() {
                 // (One placed in a heap of its own: the heap is its memory,
                 // freed with it, and takes its residency priority.)

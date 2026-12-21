@@ -55,6 +55,11 @@ fn main() {
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
+        // A mod profile's own `dxgi.dll` (ReShade) or `xinput1_4.dll` (VISE) is
+        // loaded from its folder first (`src/mod_profile.rs`); bound while Windows
+        // starts the process, ours would already be the system's.
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:dxgi.dll");
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:xinput1_4.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
         icon();
     }

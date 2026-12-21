@@ -36,6 +36,7 @@ namespace Liveleek {
         internal object WebDispatch(JsonElement request) {
             string kind=request.GetProperty("kind").GetString();
             if(kind=="pad") return new { kind="pad", buttons=WebPad() };
+            if(kind=="pictures") return WebPictures(request);
             switch(kind) {
                 case "ready": case "poll": break;
                 case "navigate":
@@ -52,6 +53,7 @@ namespace Liveleek {
                     Apply(()=>{ profile.Console=console=="Xbox Series S"?"series-s":"series-x"; Save(); }); break;
                 case "set":
                     ChangeWebControl(request.GetProperty("id").GetInt32(),request.GetProperty("value")); break;
+                case "mods": WebMods(request); break;
                 case "click":
                     var target=FindWebControl(request.GetProperty("id").GetInt32());
                     if(!(target is PillButton button)) throw new InvalidOperationException("Not a button.");
@@ -113,7 +115,8 @@ namespace Liveleek {
                 reason=running?"Session active":failure??"Game files checked",
                 fix=running?null:FixingTab(failure), console=ConsoleName(profile.Console),
                 resolution=output, pacing=pace, rendering=(profile.Upscaler??"off").ToUpperInvariant()+" / "+(profile.FrameGen=="off"?"Off":profile.FrameGen),
-                tree=page=="Play"?null:DescribeWeb(main)
+                mods=page=="Mods"?Mods.View():page=="Play"?ModsLine():null,
+                tree=page=="Play" || page=="Mods"?null:DescribeWeb(main)
             };
         }
         object DescribeWeb(Control c) {

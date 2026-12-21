@@ -207,6 +207,7 @@ fn stats() -> &'static Mutex<Stats> {
 /// The sampler the title made, with the switch's offset on its bias. Off (the
 /// default): `desc` as it came, at the cost of one `OnceLock` read.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = aniso(desc, aniso_asked());
     let mode = mode();
     if mode == Mode::Off {
         return desc;
@@ -234,6 +235,75 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         tracing::info!("{}", stats.summary());
     }
     out
+}
+
+/// Says the summary of the title's own biases if it is due and not said
+/// yet: from a line that comes once a minute (`crate::shadow`). The 1.3.44
+/// data run made fewer than 256 samplers and none after the first 30 s, so
+/// the summary, said only when a sampler is made, never came.
+pub(crate) fn summarise_if_due() {
+    if SUMMARISED.load(Relaxed) || mode() == Mode::Off {
+        return;
+    }
+    let mut stats = stats().lock().unwrap_or_else(|e| e.into_inner());
+    if stats.summarised || stats.total == 0 || stats.first.is_none_or(|f| f.elapsed() < SUMMARY_AFTER) {
+        return;
+    }
+    stats.summarised = true;
+    SUMMARISED.store(true, Relaxed);
+    tracing::info!("{}", stats.summary());
+}
+
+/// `LARP_ANISO=<2|4|8|16>`: the least anisotropy of the title's own
+/// anisotropic samplers, as a driver's "application-controlled" override
+/// would set it, but only where the title asked for anisotropic filtering
+/// (filter 0x55, or 0xD5 comparison) already: a trilinear or point sampler
+/// stays as it is, so nothing the title meant to be sharp or flat changes.
+/// Unset or anything else: the title's own (`MaxAnisotropy` as asked).
+fn aniso_asked() -> u32 {
+    static ASKED: OnceLock<u32> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let v = std::env::var("LARP_ANISO").ok().and_then(|v| v.trim().parse::<u32>().ok());
+        let n = match v {
+            Some(n @ (2 | 4 | 8 | 16)) => n,
+            _ => 0,
+        };
+        if n != 0 {
+            tracing::info!(least = n, "LARP_ANISO: the title's anisotropic samplers filter at least this much");
+        }
+        n
+    })
+}
+
+/// `desc` with its anisotropy raised to `least` if it is anisotropic (D3D12's
+/// anisotropic filter bit, 0x40, with min, mag and mip linear) and asks
+/// for less.
+fn aniso(mut desc: D3D12_SAMPLER_DESC, least: u32) -> D3D12_SAMPLER_DESC {
+    let filter = desc.Filter.0;
+    let reduction = (filter >> 7) & 3;
+    if least != 0 && filter & 0x40 != 0 && reduction != 2 && reduction != 3 && desc.MaxAnisotropy < least {
+        desc.MaxAnisotropy = least.min(D3D12_MAX_MAXANISOTROPY);
+    }
+    desc
+}
+
+#[cfg(test)]
+mod aniso_tests {
+    use super::*;
+
+    fn with(filter: i32, max: u32) -> D3D12_SAMPLER_DESC {
+        D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(filter), MaxAnisotropy: max, ..Default::default() }
+    }
+
+    #[test]
+    fn raises_only_anisotropic_samplers_that_ask_for_less() {
+        assert_eq!(aniso(with(D3D12_FILTER_ANISOTROPIC.0, 4), 16).MaxAnisotropy, 16);
+        assert_eq!(aniso(with(D3D12_FILTER_COMPARISON_ANISOTROPIC.0, 2), 8).MaxAnisotropy, 8);
+        assert_eq!(aniso(with(D3D12_FILTER_ANISOTROPIC.0, 16), 8).MaxAnisotropy, 16);
+        assert_eq!(aniso(with(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0, 1), 16).MaxAnisotropy, 1);
+        assert_eq!(aniso(with(D3D12_FILTER_MIN_MAG_MIP_POINT.0, 1), 16).MaxAnisotropy, 1);
+        assert_eq!(aniso(with(D3D12_FILTER_ANISOTROPIC.0, 4), 0).MaxAnisotropy, 4);
+    }
 }
 
 #[cfg(test)]

@@ -21,7 +21,10 @@ namespace Liveleek {
             string root=Path.Combine(Path.GetTempPath(),"liveleek-bridge-test-"+Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(root);
             try {
+                ModTests.Run(root);
                 var install=new Install(root);
+                // A list of its own, just read: the page asks no server for one.
+                Install.Write(Path.Combine(root,"mods","catalog","mods.json"),"{\"mods\":[{\"id\":\"a-mod\",\"name\":\"<b>A mod</b>\",\"repo\":\"a/b\",\"category\":\"fun\"}]}");
                 using(var host=new Launcher(install,new Profile(),"Test",true)) {
                     JsonElement Dispatch(object request)=>JsonSerializer.SerializeToElement(host.WebDispatch(JsonSerializer.SerializeToElement(request)));
                     JsonElement Navigate(string page)=>Dispatch(new {kind="navigate",page});
@@ -47,6 +50,14 @@ namespace Liveleek {
                         var result=Navigate(page);
                         Require(Nodes(result.GetProperty("tree")).Any(n=>n.GetProperty("type").GetString()=="button"),"Empty page: "+page);
                     }
+                    var modsPage=Navigate("Mods").GetProperty("mods");
+                    Require(modsPage.GetProperty("enabled").GetBoolean() && modsPage.GetProperty("profile").ValueKind==JsonValueKind.Null && modsPage.GetProperty("cards").GetArrayLength()==3,"The Mods page is wrong for a fresh install.");
+                    modsPage=Dispatch(new {kind="mods",action="look",text="A MOD",category="fun",sort="name",all=true,limit=24}).GetProperty("mods");
+                    Require(modsPage.GetProperty("cards").GetArrayLength()==1 && modsPage.GetProperty("cards")[0].GetProperty("id").GetString()=="a-mod","The mod search is wrong.");
+                    modsPage=Dispatch(new {kind="mods",action="profile-new",name="Night drive"}).GetProperty("mods");
+                    Require(install.Read().ModProfile=="night-drive" && modsPage.GetProperty("profiles")[0].GetProperty("name").GetString()=="Night drive","A new mod profile was not chosen and saved.");
+                    Dispatch(new {kind="mods",action="switch",value=false});
+                    Require(!install.Read().ModsEnabled,"The Mods switch did not save.");
                     // Verify Hardware Wizard tab navigation & preset recommendations across GPU tiers.
                     var setupPage=Navigate("Setup");
                     var setupNodes=Nodes(setupPage.GetProperty("tree")).ToList();
@@ -93,7 +104,7 @@ namespace Liveleek {
                     try { Dispatch(new {kind="click",id}); } catch(InvalidOperationException) { rejected=true; }
                     Require(rejected,"A stale control ID was accepted.");
                 }
-                File.WriteAllText(report,"PASS: hidden C# bridge, settings persistence, settings tabs, page schemas, hardware wizard tiers, JSON round-trip, and stale-control rejection.");
+                File.WriteAllText(report,"PASS: mods (layouts, install, update, profiles, share codes, refusals), hidden C# bridge, settings persistence, settings tabs, page schemas, hardware wizard tiers, JSON round-trip, and stale-control rejection.");
             } finally { Directory.Delete(root,true); }
         }
     }

@@ -2413,6 +2413,8 @@ pub(crate) fn memory_line() {
         numbered[5] >> 20,
     );
     copies_census();
+    crate::mip_bias::summarise_if_due();
+    crate::rt::narrow_summary();
 }
 
 /// Evicts cached `Shadow` buffers whose title memory range falls inside a

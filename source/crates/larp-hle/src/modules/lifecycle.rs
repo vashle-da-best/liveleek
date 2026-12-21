@@ -168,15 +168,35 @@ pub extern "system" fn CreateWindowExW(
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // A top-level window is named Liveleek, not the title's own name.
     let name = if top_level(parent, style) { LIVELEEK_WIDE.as_ptr() } else { name };
+    let borderless = borderless_now(parent, style, ex_style);
+    let made_style = if borderless { style & !wm::WS_VISIBLE } else { style };
     // SAFETY: the title's own arguments, forwarded (the size fitted, a
-    // top-level window's name ours, which lives for the process).
+    // top-level window's name ours, which lives for the process; the main
+    // window of a borderless start not shown until it is borderless).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, name, made_style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
+    if borderless {
+        larp_gpu::borderless_at_creation(hwnd as _, style & wm::WS_VISIBLE != 0);
+    }
     hwnd
+}
+
+/// Whether a window about to be made is the title's main window of a
+/// borderless start (`LARP_DISPLAY_MODE`, [`larp_gpu::starts_borderless`]):
+/// the first top-level window with a caption that is no tool window. It is
+/// made hidden and shown borderless over its monitor
+/// ([`larp_gpu::borderless_at_creation`]), so its frame never shows.
+fn borderless_now(parent: HWND, style: u32, ex_style: u32) -> bool {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    top_level(parent, style)
+        && style & wm::WS_CAPTION == wm::WS_CAPTION
+        && ex_style & wm::WS_EX_TOOLWINDOW == 0
+        && larp_gpu::starts_borderless()
+        && !DONE.swap(true, Ordering::AcqRel)
 }
 
 /// See [`CreateWindowExW`].
@@ -197,13 +217,18 @@ pub extern "system" fn CreateWindowExA(
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // See [`CreateWindowExW`].
     let name = if top_level(parent, style) { LIVELEEK_ANSI.as_ptr() } else { name };
+    let borderless = borderless_now(parent, style, ex_style);
+    let made_style = if borderless { style & !wm::WS_VISIBLE } else { style };
     // SAFETY: as [`CreateWindowExW`].
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, name, made_style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
+    if borderless {
+        larp_gpu::borderless_at_creation(hwnd as _, style & wm::WS_VISIBLE != 0);
+    }
     hwnd
 }
 

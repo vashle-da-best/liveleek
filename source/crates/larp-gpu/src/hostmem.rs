@@ -541,17 +541,18 @@ fn attribution() {
     // 1.3.14.kangaroo: where the buffer heaps' free space lies, so a run
     // shows whether it is held by copies of title memory or by the
     // short-lived (`crate::heaps::Kind::CardCopies`).
-    let [general, copies, tiles, fixed] = crate::heaps::card_occupancy();
+    let [general, copies, tiles, fixed, lasting] = crate::heaps::card_occupancy();
     let [pieces, own_pieces, resting] = crate::pieces::held();
     let [moved, moved_bytes] = crate::sparse::moved();
     tracing::info!(
-        "card buffer heaps, MB: for what comes and goes (ray tracing's scratch, indirect arguments, copy buffers) \
+        "card buffer heaps, MB: for what comes and goes (ray tracing's scratch and inputs, copy buffers) \
          {} heaps, {} held, {} free ({} heaps under a quarter held, {} free in them); for copies of title memory {} \
          heaps, {} held, {} free ({} under a quarter held, {} free in them); for streamed geometry's chunks {} heaps, \
          {} held, {} free ({} under a quarter held, {} free in them; chunks with memory {} for pieces {} live, {} \
          resting and {} in buffers of their own; {} chunks moved into fuller heaps since the start, {} MB); for ray \
          tracing's chunks (positions, structures) {} heaps, {} held, {} free ({} under a quarter held, {} free in \
-         them)",
+         them); for what lasts (prebuilt ray tracing structures, indirect arguments) {} heaps, {} held, {} free ({} \
+         under a quarter held, {} free in them)",
         general[0],
         mb(general[1]),
         mb(general[2]),
@@ -578,6 +579,11 @@ fn attribution() {
         mb(fixed[2]),
         fixed[3],
         mb(fixed[4]),
+        lasting[0],
+        mb(lasting[1]),
+        mb(lasting[2]),
+        lasting[3],
+        mb(lasting[4]),
     );
 }
 

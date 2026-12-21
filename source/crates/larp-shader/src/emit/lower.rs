@@ -4633,6 +4633,8 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The narrowest wave the host GPU runs (0: not known); see [`set_host_min_wave`].
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host GPU is NVIDIA: its graphics stages add the
@@ -4726,6 +4728,31 @@ fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's `WaveLaneCountMin` (D3D12_FEATURE_DATA_D3D12_OPTIONS1): below its
+/// `WaveLaneCountMax` the driver picks a program's width unless the program declares one
+/// (`[WaveSize]`, SM 6.6), as AMD (32 or 64) and Intel (8, 16 or 32) do; NVIDIA's are 32 and 32.
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's `WaveLaneCountMin` (`0` when unknown).
+pub fn host_min_wave() -> u32 {
+    HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a compute program that reads first lanes (`v_readfirstlane_b32`) declares the
+/// console's wave width (1.3.45, mothercore `6a585cff7`). The value is the first live lane of the
+/// console's wave, so a host that may run the program wider or narrower (`min < max`) changes
+/// which lane that is. A host of a single width (NVIDIA: 32 and 32) runs it as before and its
+/// translation is unchanged; one at most 32 lanes wide refuses `WaveSize(64)`, so a console wave64
+/// program keeps the host's width there, as before. Unknown widths (0) declare nothing.
+pub(crate) fn pins_first_lane_width(first_lane_reads: bool, wave: u32, host_min: u32, host_max: u32) -> bool {
+    first_lane_reads
+        && host_min != 0
+        && host_min < host_max
+        && (host_min..=host_max).contains(&wave)
 }
 
 /// The host GPU's `WaveLaneCountMax` (`0` when unknown).
@@ -5470,7 +5497,11 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += extra;
                 }
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            let first_lane_reads = insts().any(|i| i.name() == "v_readfirstlane_b32");
+            if console_lanes
+                || one_wave && s.lds_dwords > 0
+                || pins_first_lane_width(first_lane_reads, wave, host_min_wave(), host_max_wave())
+            {
                 s.wave_size = Some(wave);
             }
         }
@@ -7477,7 +7508,12 @@ impl<'a> Lower<'a> {
                         .s
                         .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
                     self.s.flags |= flags::WAVE_OPS;
-                    let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+                    // (a host wave of at most 32 lanes has no upper ballot word: 0)
+                    let mut xy = if self.wave_max_32() {
+                        (self.s.m.extract(at, r, 0), self.s.m.i32(0))
+                    } else {
+                        (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1))
+                    };
                     if self.exchange.is_some() {
                         // a host wave's ballot is its half's 32 bits: the halves exchange them
                         if self.local && !self.local_ok && !self.local_any {
@@ -10018,6 +10054,12 @@ impl<'a> Lower<'a> {
         self.helper_reads_own_pixel(own, first)
     }
 
+    /// Whether this program's host waves have at most 32 lanes, with no lane pairs or
+    /// exchange between halves: a ballot's upper word is 0 there (tequila 9c7bb0883).
+    fn wave_max_32(&self) -> bool {
+        !LANE_PAIRS.get() && self.exchange.is_none() && (self.s.wave_size == Some(32) || host_max_wave() == 32)
+    }
+
     /// `x` in the first lane of this host wave where `guard` holds, whether it has such a
     /// lane, and (when `guard` is `Some`) the low 32-bit ballot dword of `guard` in this
     /// host wave: the console reads the first lane of EXEC, and a lane that got here with
@@ -10033,16 +10075,23 @@ impl<'a> Lower<'a> {
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
-        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let lo = self.s.m.extract(c, r, 0);
+        let z = self.s.m.i32(0);
         // FirstbitLo (dx.op 32): the lowest set bit
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
-        let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
-        let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
         let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
-        let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
-        let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
-        let lane = self.s.m.select(c, in_lo, flo, fhi);
+        let (lane, any) = if self.wave_max_32() {
+            // (no upper ballot word in a host wave of at most 32 lanes; tequila 9c7bb0883)
+            (flo, in_lo)
+        } else {
+            let hi = self.s.m.extract(c, r, 1);
+            let k32 = self.s.m.i32(32);
+            let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
+            (self.s.m.select(c, in_lo, flo, fhi), any)
+        };
         // no lane in EXEC: read this lane (one that is here); the read is not used
         // (lane pairs: lane 0, which is here as every lane is, so that the lane read is one
         // value for the wave)
@@ -11440,13 +11489,35 @@ impl<'a> Lower<'a> {
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                let r = if bit_native::native_bit_ops_on() {
+                // 1.3.45 (tequila 9c7bb0883): a constant field that is empty reads 0, and one
+                // that reaches bit 31 is the shift alone (the mask then clears no bit the shift
+                // left, and a signed field's top bit is the source's sign bit, copied down).
+                let folded = self.s.m.int_k(b).and_then(|(_, k)| {
+                    let (off, w) = ((k & 31) as u32, ((k >> 16) & 0x7F) as u32);
+                    if w == 0 {
+                        return Some(self.s.m.i32(0));
+                    }
+                    if off + w < 32 {
+                        return None;
+                    }
+                    if off == 0 {
+                        return Some(a);
+                    }
+                    let sh = self.s.m.i32(off);
+                    Some(self.s.m.bin(c, if name == "s_bfe_i32" { Bin::AShr } else { Bin::LShr }, a, sh))
+                });
+                let r = if let Some(r) = folded {
+                    r
+                } else if bit_native::native_bit_ops_on() {
+                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
+                    let w = self.s.m.bin(c, Bin::And, w, k127);
                     let width_lt32 = self.s.m.int_k(w).is_some_and(|(_, k)| (k as u32) < 32);
                     self.bfe_native(a, b, w, name == "s_bfe_i32", width_lt32)
                 } else {
+                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
+                    let w = self.s.m.bin(c, Bin::And, w, k127);
                     self.bfe(a, b, w, name == "s_bfe_i32")
                 };
                 (r, None)
@@ -12149,6 +12220,19 @@ impl<'a> Lower<'a> {
     /// The dword at a computed byte address of a constant buffer.
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         let c = self.cur;
+        if let Some(k) = self.s.m.int_value(a) {
+            let byte = k as u32;
+            let ri = self.s.m.i32(byte >> 4);
+            let r = self.s.op(
+                c,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                self.s.t.cbuf_ret,
+                59,
+                &[h, ri],
+            );
+            return self.s.m.extract(c, r, (byte >> 2) & 3);
+        }
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
         let r = self.s.op(
@@ -13570,11 +13654,7 @@ impl<'a> Lower<'a> {
         let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let byte = self.slot_byte(slot);
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
         // `slot <= SLOT_STRIDES_COUNT - 1` (`0x1f_ffff`), so `byte <= 0x7f_fffc <= 0x7fff_ffc0`.
         let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
@@ -13708,17 +13788,29 @@ impl<'a> Lower<'a> {
         res
     }
 
+    /// The byte of heap slot `index`'s dword in a host slot table (strides, shifts), in the
+    /// current block: the slot clamped inside the table (`UMin`), times 4; a constant slot
+    /// folds to its byte (tequila 9c7bb0883).
+    fn slot_byte(&mut self, index: V) -> V {
+        if let Some((_, k)) = self.s.m.int_k(index) {
+            let clamped = u32::try_from(k).unwrap_or(u32::MAX).min(super::shader::SLOT_STRIDES_COUNT - 1);
+            return self.s.m.i32(clamped << 2);
+        }
+        let c = self.cur;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let two = self.s.m.i32(2);
+        self.s.m.bin(c, Bin::Shl, slot, two)
+    }
+
     /// The dword of the host's table of view shifts at heap slot `index`
     /// (`shader.rs` `SLOT_SHIFTS`), in the current block.
     fn shift_at(&mut self, index: V) -> V {
         let c = self.cur;
         // Inside the table whatever the index: a root view has no bounds of
         // its own (the heap's slots all lie below its end).
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-        let two = self.s.m.i32(2);
-        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let byte = self.slot_byte(index);
         let h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
         // `slot <= SLOT_STRIDES_COUNT - 1` (`0x1f_ffff`), so `byte <= 0x7f_fffc <= 0x7fff_ffc0`.
         let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
@@ -13731,6 +13823,10 @@ impl<'a> Lower<'a> {
     /// early (bounded by `shift_max`), in the current block: `off + shift`, or
     /// `off` itself where the sum passes 2^32.
     fn shifted_bounded(&mut self, off: V, shift: V, shift_max: u32) -> V {
+        // (no shift: the offset itself; tequila 9c7bb0883)
+        if self.s.m.int_value(shift) == Some(0) {
+            return off;
+        }
         let c = self.cur;
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         // `off <= u32::MAX - shift_max` guarantees `off + shift <= u32::MAX`
@@ -14789,8 +14885,10 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
                     }
                     let mask = if v.abs >> k & 1 != 0 { 0x7FFF } else { 0xFFFF };
-                    let mask = self.s.m.i32(mask);
-                    x = self.s.m.bin(c, Bin::And, x, mask);
+                    if !(v.opsel >> k & 1 != 0 && mask == 0xFFFF) {
+                        let mask = self.s.m.i32(mask);
+                        x = self.s.m.bin(c, Bin::And, x, mask);
+                    }
                     if v.neg >> k & 1 != 0 {
                         let sign = self.s.m.i32(0x8000);
                         x = self.s.m.bin(c, Bin::Xor, x, sign);
@@ -15347,14 +15445,13 @@ impl<'a> Lower<'a> {
             _ => self.f16_operand(inst, &op)?,
         };
         let c = self.cur;
-        let x = if high {
+        if high {
             let k16 = self.s.m.i32(16);
-            self.s.m.bin(c, Bin::LShr, x, k16)
+            Ok(self.s.m.bin(c, Bin::LShr, x, k16))
         } else {
-            x
-        };
-        let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+            let m = self.s.m.i32(0xFFFF);
+            Ok(self.s.m.bin(c, Bin::And, x, m))
+        }
     }
 
     /// An f16 source as an f32 (exact), with its abs/neg modifiers.
@@ -15547,10 +15644,9 @@ impl<'a> Lower<'a> {
                     let k16 = self.s.m.i32(16);
                     self.s.m.bin(c, Bin::LShr, x, k16)
                 } else {
-                    x
+                    let m = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, x, m)
                 };
-                let m = self.s.m.i32(0xFFFF);
-                let x = self.s.m.bin(c, Bin::And, x, m);
                 self.s
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
             } else {
@@ -15786,14 +15882,13 @@ impl<'a> Lower<'a> {
             self.operand(inst, &op)?
         };
         let c = self.cur;
-        let x = if sel {
+        if sel {
             let k16 = self.s.m.i32(16);
-            self.s.m.bin(c, Bin::LShr, x, k16)
+            Ok(self.s.m.bin(c, Bin::LShr, x, k16))
         } else {
-            x
-        };
-        let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+            let m = self.s.m.i32(0xFFFF);
+            Ok(self.s.m.bin(c, Bin::And, x, m))
+        }
     }
 
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
@@ -15893,8 +15988,12 @@ impl<'a> Lower<'a> {
                     }
                 }
             };
-            let m = self.s.m.i32(0xFFFF);
-            halves.push(self.s.m.bin(c, Bin::And, r, m));
+            if high {
+                halves.push(r);
+            } else {
+                let m = self.s.m.i32(0xFFFF);
+                halves.push(self.s.m.bin(c, Bin::And, r, m));
+            }
         }
         let k16 = self.s.m.i32(16);
         let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
@@ -15984,18 +16083,20 @@ impl<'a> Lower<'a> {
             }
             "v_mul_u32_u24" | "v_mul_i32_i24" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mul_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
+                let (a, b) = if name == "v_mul_u32_u24" {
+                    let mask = k(self, 0x00FF_FFFF);
+                    (
+                        self.s.m.bin(c, Bin::And, a, mask),
+                        self.s.m.bin(c, Bin::And, b, mask),
+                    )
+                } else {
+                    let sh = k(self, 8);
+                    let a = self.s.m.bin(c, Bin::Shl, a, sh);
+                    let a = self.s.m.bin(c, Bin::AShr, a, sh);
+                    let b = self.s.m.bin(c, Bin::Shl, b, sh);
+                    let b = self.s.m.bin(c, Bin::AShr, b, sh);
+                    (a, b)
+                };
                 self.s.m.bin(c, Bin::Mul, a, b)
             }
             "v_bfe_u32" | "v_bfe_i32" => {
@@ -16037,6 +16138,20 @@ impl<'a> Lower<'a> {
             "v_alignbit_b32" | "v_alignbyte_b32" => {
                 // The low dword of {a, b} >> shift.
                 let (a, b, sh) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                if let Some(sv) = self.s.m.int_value(sh) {
+                    let bits = if name == "v_alignbyte_b32" {
+                        ((sv as u32) & 3) << 3
+                    } else {
+                        (sv as u32) & 31
+                    };
+                    if bits == 0 {
+                        return Ok(b);
+                    }
+                    let (rsh, lsh) = (k(self, bits), k(self, 32 - bits));
+                    let lo = self.s.m.bin(c, Bin::LShr, b, rsh);
+                    let hi = self.s.m.bin(c, Bin::Shl, a, lsh);
+                    return Ok(self.s.m.bin(c, Bin::Or, lo, hi));
+                }
                 let sh = if name == "v_alignbyte_b32" {
                     let three = k(self, 3);
                     let t = self.s.m.bin(c, Bin::And, sh, three);
@@ -16214,6 +16329,18 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
+                // 1.3.45 (tequila 9c7bb0883): a console wave32 program in host waves of 32 (declared,
+                // or the host's widest), with no lane pairs or exchange, has lanes 0 to 31 only: no
+                // lane counts bits of a mask's upper word, and a zero mask counts none.
+                let single_wave32 = !LANE_PAIRS.get()
+                    && self.exchange.is_none()
+                    && !self.x.native.wave64
+                    && (self.s.wave_size == Some(32)
+                        || (self.mask_data == MaskData::Host && host_max_wave() == 32));
+                if self.s.m.int_value(a) == Some(0) || (single_wave32 && name == "v_mbcnt_hi_u32_b32") {
+                    return Ok(b);
+                }
+                let mut lane_lt_32 = single_wave32;
                 let mut lane = self.console_lane();
                 if every_lane && !self.x.native.wave64 {
                     // The lane's own number in a wave32 program is 0 to 31, and a
@@ -16229,6 +16356,7 @@ impl<'a> Lower<'a> {
                     // showed bands that flickered. Nothing changes in a host wave
                     // of 32.
                     lane = m31(self, lane);
+                    lane_lt_32 = true;
                 }
                 // Fast path for all-ones mask (`-1` / `0xFFFF_FFFF`): the number of
                 // set bits below this lane is `min(below, 32)`, and a chained
@@ -16296,12 +16424,18 @@ impl<'a> Lower<'a> {
                     self.s.m.select(c, low, z, t)
                 };
                 // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
+                let one = k(self, 1);
+                let m = if lane_lt_32 {
+                    let m = self.s.m.bin(c, Bin::Shl, one, below);
+                    self.s.m.bin(c, Bin::Sub, m, one)
+                } else {
+                    let (k32, ones) = (k(self, 32), k(self, u32::MAX));
+                    let sh = m31(self, below);
+                    let m = self.s.m.bin(c, Bin::Shl, one, sh);
+                    let m = self.s.m.bin(c, Bin::Sub, m, one);
+                    let full = self.s.m.cmp(c, pred::IUGE, below, k32);
+                    self.s.m.select(c, full, ones, m)
+                };
                 let x = self.s.m.bin(c, Bin::And, a, m);
                 let n = self
                     .s
@@ -16883,9 +17017,13 @@ impl<'a> Lower<'a> {
                 return Ok(x);
             }
             let c = l.cur;
-            let (sh, mask) = (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
-            let x = l.s.m.bin(c, Bin::LShr, x, sh);
-            Ok(l.s.m.bin(c, Bin::And, x, mask))
+            if k % 2 == 1 {
+                let sh = l.s.m.i32(16);
+                Ok(l.s.m.bin(c, Bin::LShr, x, sh))
+            } else {
+                let mask = l.s.m.i32(0xFFFF);
+                Ok(l.s.m.bin(c, Bin::And, x, mask))
+            }
         };
         let addr_val = |l: &mut Self, k: usize| -> Result<V, Why> { addr_packed(l, 0, k) };
         let src = self
@@ -17185,9 +17323,13 @@ impl<'a> Lower<'a> {
                     let mut x = raw[if *a16 { k / 2 } else { k }];
                     if *a16 {
                         let c = l.cur;
-                        let (sh, mask) = (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
-                        let t = l.s.m.bin(c, Bin::LShr, x, sh);
-                        x = l.s.m.bin(c, Bin::And, t, mask);
+                        if k % 2 == 1 {
+                            let sh = l.s.m.i32(16);
+                            x = l.s.m.bin(c, Bin::LShr, x, sh);
+                        } else {
+                            let mask = l.s.m.i32(0xFFFF);
+                            x = l.s.m.bin(c, Bin::And, x, mask);
+                        }
                     }
                     *slot = to_float(l, x);
                 }
@@ -18186,8 +18328,11 @@ impl<'a> Lower<'a> {
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
-                    }
-                    if halves {
+                        if halves {
+                            wide.push(x);
+                            continue;
+                        }
+                    } else if halves {
                         let low = self.s.m.i32(0xffff);
                         wide.push(self.s.m.bin(c, Bin::And, x, low));
                         continue;
@@ -18737,16 +18882,25 @@ impl<'a> Lower<'a> {
                     .i32(m.max_vertices.min(self.s.threads.map_or(u32::MAX, |t| t[0])))
             })
         };
+        // (one compare of the largest corner, UMax, in place of three; no shift for corner 0:
+        // tequila 9c7bb0883)
+        let mask = self.s.m.i32(super::corner_index_mask());
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
-                let past = self.s.m.cmp(c, pred::IUGE, i, n);
-                culled = self.s.m.bin(c, Bin::Or, culled, past);
-            }
-            *slot = i;
+            let shifted = if k == 0 {
+                x
+            } else {
+                let shift = self.s.m.i32(10 * k as u32);
+                self.s.m.bin(c, Bin::LShr, x, shift)
+            };
+            *slot = self.s.m.bin(c, Bin::And, shifted, mask);
+        }
+        if let Some(n) = written {
+            let i32t = self.s.t.i32;
+            let m01 = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[indices[0], indices[1]]);
+            let m012 = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[m01, indices[2]]);
+            let past = self.s.m.cmp(c, pred::IUGE, m012, n);
+            culled = self.s.m.bin(c, Bin::Or, culled, past);
         }
         let mut args = vec![flat];
         for i in indices {
@@ -20631,5 +20785,25 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod first_lane_width_tests {
+    use super::pins_first_lane_width;
+
+    #[test]
+    fn first_lane_reads_declare_the_console_width_only_where_the_host_varies() {
+        // NVIDIA (32..32): unchanged translation.
+        assert!(!pins_first_lane_width(true, 32, 32, 32));
+        // AMD RDNA (32..64): wave32 and wave64 console programs both pinned.
+        assert!(pins_first_lane_width(true, 32, 32, 64));
+        assert!(pins_first_lane_width(true, 64, 32, 64));
+        // Intel Arc (8..32 or 16..32): wave32 pinned; wave64 cannot be (refused).
+        assert!(pins_first_lane_width(true, 32, 16, 32));
+        assert!(!pins_first_lane_width(true, 64, 16, 32));
+        // No first-lane reads, or widths not known yet: nothing declared.
+        assert!(!pins_first_lane_width(false, 32, 32, 64));
+        assert!(!pins_first_lane_width(true, 32, 0, 0));
     }
 }

@@ -307,6 +307,7 @@ namespace Liveleek {
                 case "Files": body=Files(); break;
                 case "Activity": body=Activity(); break;
                 case "Updates": body=Updates(); break;
+                case "Mods": body=new Panel(); Mods.Refresh(false); break;
                 default: body=webBackend ? new Panel() : PlayPage(); break;
             }
             body.Dock=DockStyle.Fill; Theme.DarkScrollBars(body); main.Controls.Add(body); main.ResumeLayout();
@@ -333,6 +334,16 @@ namespace Liveleek {
             box.CheckedChanged+=(s,e)=>Apply(()=>{ box.Text=box.Checked?"Enabled":"Disabled"; profile.RayReconstruction=box.Checked; Save(); });
             // Needs NVIDIA's RR model next to the DLSS one.
             box.Enabled=File.Exists(Path.Combine(install.Full(profile.Dlss),"nvngx_dlssd.dll"));
+            return box;
+        }
+        CheckBox DiagnosticMode() {
+            var box=new DarkCheck { Text=profile.DiagnosticMode?"Enabled":"Disabled", AccessibleName="Diagnostic mode: crash data and slow-frame log", Checked=profile.DiagnosticMode, AutoSize=true, Font=Theme.Font(8.75f), SwitchStyle=true };
+            box.CheckedChanged+=(s,e)=>Apply(()=>{ box.Text=box.Checked?"Enabled":"Disabled"; profile.DiagnosticMode=box.Checked; Save(); });
+            return box;
+        }
+        CheckBox SmallVramMargin() {
+            var box=new DarkCheck { Text=profile.SmallVramMargin?"Enabled":"Disabled", AccessibleName="Use more VRAM: keep a smaller safety margin", Checked=profile.SmallVramMargin, AutoSize=true, Font=Theme.Font(8.75f), SwitchStyle=true };
+            box.CheckedChanged+=(s,e)=>Apply(()=>{ box.Text=box.Checked?"Enabled":"Disabled"; profile.SmallVramMargin=box.Checked; Save(); });
             return box;
         }
         CheckBox TexturePressure() {
@@ -510,7 +521,8 @@ namespace Liveleek {
                 new[]{"Selective","Report only","Full warmup"},v=>profile.Warmup=v));
             Row(rows,"Texture eviction",Choice(profile.MipEviction,
                 new[]{"Report only","Title-guided","Title-guided + report","Least recently used"},v=>profile.MipEviction=v));
-            var description=Label("Selective warmup learns from past draws. Report-only eviction compares policies in the session log.",10,false,Theme.Muted);
+            Row(rows,"Diagnostic mode",DiagnosticMode());
+            var description=Label("Selective warmup learns from past draws. Report-only eviction compares policies in the session log. Diagnostic mode records where the GPU stopped if it hangs and logs every slow frame; it costs a few percent, so leave it off for play.",10,false,Theme.Muted);
             description.MaximumSize=new Size(510,0); description.AutoSize=true;
             Row(rows,"How it works",description);
             return Scrolling(rows);
@@ -520,6 +532,7 @@ namespace Liveleek {
             Row(t,"Console profile",ConsoleChoice());
             Row(t,"Ray tracing",RayTracing());
             Row(t,"Lower texture detail when VRAM is full",TexturePressure());
+            Row(t,"Use more VRAM (small safety margin)",SmallVramMargin());
             Row(t,"Output resolution",Choice(profile.Resolution,new[]{"Profile default","1920x1080","2560x1440","2560x1080","3440x1440","3840x2160","5120x1440"},v=>profile.Resolution=v,true));
             Row(t,"Window mode",Choice(profile.Display,new[]{"borderless","windowed"},v=>profile.Display=v));
             Row(t,"Display",Choice(profile.Monitor,new[]{"Primary"}.Concat(Screen.AllScreens.Select(x=>x.DeviceName)),v=>profile.Monitor=v));

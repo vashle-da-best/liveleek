@@ -165,7 +165,7 @@ mod writers;
 pub use host::{
     GpuCaps, gpu_caps,
     WindowMessageHandler, alt_enter, build_name, dispatch_presenter_message, on_alt_enter,
-    on_background_thread, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    on_background_thread, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless, borderless_at_creation, starts_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

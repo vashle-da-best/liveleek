@@ -13,6 +13,8 @@ mod host_name;
 mod hud_virtual;
 mod inspect;
 mod mips;
+mod mod_bridge;
+mod mod_profile;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
@@ -288,6 +290,11 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let own = nvprofile::own_path();
             let host = execute.then(host_name::apply);
+            // A mod profile's proxies (ReShade's `dxgi.dll`, VISE's `xinput1_4.dll`)
+            // come before the driver query below, which can load the DLLs they stand in for.
+            if execute {
+                mod_profile::load_proxies();
+            }
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]

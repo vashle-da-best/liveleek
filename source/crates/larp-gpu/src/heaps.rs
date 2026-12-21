@@ -158,6 +158,7 @@ fn heap_bytes(kind: Kind) -> u64 {
     match kind {
         Kind::CardTiles => TILES_HEAP,
         Kind::CardTilesFixed => TILES_FIXED_HEAP,
+        Kind::CardLasting => LASTING_HEAP,
         _ if kind.on_card() => card_heap_sizes().0,
         _ => HEAP,
     }
@@ -167,6 +168,7 @@ fn most_bytes(kind: Kind) -> u64 {
     match kind {
         Kind::CardTiles => TILES_HEAP,
         Kind::CardTilesFixed => TILES_FIXED_HEAP,
+        Kind::CardLasting => LASTING_HEAP,
         _ if kind.on_card() => card_heap_sizes().1,
         _ => MOST,
     }
@@ -216,12 +218,32 @@ pub(crate) enum Kind {
     /// (64 KiB), in 4 MiB heaps of their own (#5692: 13 x 16 MiB heaps holding 125-145 MB free
     /// became 39 x 4 MiB holding 15-38 MB).
     CardTilesFixed = 8,
+    /// 1.3.48: the card's memory for whole buffers that live for minutes, apart from the
+    /// short-lived of [`Kind::Card`]: ray tracing's prebuilt structures' slabs (`crate::rt`
+    /// `Lease`, 4 MiB), its whole structure buffers and empty top level, and the lists'
+    /// indirect arguments (`Host::indirect_scratch`, kept and grown). In 16 MiB heaps of their
+    /// own ([`LASTING_HEAP`]). In the 1.3.47 drive 4 heaps of `Kind::Card` under a quarter held
+    /// kept 116 MB free minute after minute: one piece that stays holds a heap the frames'
+    /// buffers left, as copies of title memory (1.3.14) and geometry's chunks (1.3.29) did.
+    /// D3D12MA's defragmentation guide gives the same rule: what cannot move goes in a pool
+    /// apart, so the pools of what comes and goes empty and go back.
+    CardLasting = 9,
 }
 
 /// How many kinds there are (`POOLS`, `MAKING`).
-const KINDS: usize = 9;
-const CARD_KINDS: [Kind; 6] =
-    [Kind::Card, Kind::CardCopies, Kind::CardScratch, Kind::CardCopiesTight, Kind::CardTiles, Kind::CardTilesFixed];
+const KINDS: usize = 10;
+const CARD_KINDS: [Kind; 7] = [
+    Kind::Card,
+    Kind::CardCopies,
+    Kind::CardScratch,
+    Kind::CardCopiesTight,
+    Kind::CardTiles,
+    Kind::CardTilesFixed,
+    Kind::CardLasting,
+];
+
+/// The heap and largest piece of [`Kind::CardLasting`]: four prebuilt structures' slabs.
+const LASTING_HEAP: u64 = 16 << 20;
 
 /// The heap and largest piece of the tile kinds ([`Kind::CardTiles`], [`Kind::CardTilesFixed`]).
 const TILES_HEAP: u64 = 16 << 20;
@@ -238,6 +260,7 @@ impl Kind {
                 | Kind::CardCopiesTight
                 | Kind::CardTiles
                 | Kind::CardTilesFixed
+                | Kind::CardLasting
         )
     }
 
@@ -494,7 +517,8 @@ fn create(device: &ID3D12Device, kind: Kind, attempt: Option<u64>) -> Option<(ID
             | Kind::CardScratch
             | Kind::CardCopiesTight
             | Kind::CardTiles
-            | Kind::CardTilesFixed => {
+            | Kind::CardTilesFixed
+            | Kind::CardLasting => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -1333,17 +1357,19 @@ pub(crate) fn trim_idle_card_spare(now_ms: u64) -> u64 {
     total
 }
 
-/// How full the card's heaps of each kind are: for [`Kind::Card`] and
-/// [`Kind::CardCopies`], `[heaps, bytes held in pieces, bytes free, heaps
-/// under a quarter held, bytes free in those]`. The last two are what the
-/// pieces left in them keep from the card: memory no reclaim can give back.
-pub(crate) fn card_occupancy() -> [[u64; 5]; 4] {
-    let mut out = [[0u64; 5]; 4];
+/// How full the card's heaps of each kind are: what comes and goes ([`Kind::Card`],
+/// [`Kind::CardScratch`]), copies, geometry's chunks, ray tracing's chunks and what lasts
+/// ([`Kind::CardLasting`]), each `[heaps, bytes held in pieces, bytes free, heaps under a
+/// quarter held, bytes free in those]`. The last two are what the pieces left in them keep
+/// from the card: memory no reclaim can give back.
+pub(crate) fn card_occupancy() -> [[u64; 5]; 5] {
+    let mut out = [[0u64; 5]; 5];
     for kind in CARD_KINDS {
         let o = &mut out[match kind {
             Kind::CardCopies | Kind::CardCopiesTight => 1,
             Kind::CardTiles => 2,
             Kind::CardTilesFixed => 3,
+            Kind::CardLasting => 4,
             _ => 0,
         }];
         let pool = pool(kind as usize);
@@ -1375,7 +1401,20 @@ fn reserved_buffers_chunks_have_card_heaps_of_their_own() {
     // a fixed one; every heap a whole number of chunks.
     assert!(most_bytes(Kind::CardTiles) >= 4 << 20 && heap_bytes(Kind::CardTiles) % (4 << 20) == 0);
     assert!(most_bytes(Kind::CardTilesFixed) >= 1 << 20 && heap_bytes(Kind::CardTilesFixed) % (1 << 20) == 0);
-    assert_eq!(KINDS, 9);
+    assert_eq!(KINDS, 10);
+}
+
+#[test]
+fn lasting_buffers_have_card_heaps_of_their_own() {
+    // Ray tracing's prebuilt structures' slabs (4 MiB) fit whole, four to a heap, apart from
+    // the short-lived kind's heaps; placed as any card buffer, never tight.
+    let kind = Kind::CardLasting;
+    assert!(kind.on_card() && on_card(kind as usize) && CARD_KINDS.contains(&kind) && !kind.tight());
+    assert!(kind.place() == crate::hostmem::Place::Card);
+    assert_eq!(heap_bytes(kind), 16 << 20);
+    assert_eq!(most_bytes(kind), 16 << 20);
+    assert_eq!(heap_bytes(kind) % (4 << 20), 0);
+    assert_eq!(POOLS.len(), kind as usize + 1);
 }
 
 #[test]
@@ -1440,10 +1479,10 @@ mod trim_tests {
         assert!(on_card(Kind::CardCopies as usize) && !on_card(Kind::Shared as usize));
         assert_eq!(heap_bytes(Kind::CardCopies), heap_bytes(Kind::Card));
         assert_eq!(most_bytes(Kind::CardCopies), most_bytes(Kind::Card));
-        assert_eq!(POOLS.len(), Kind::CardTilesFixed as usize + 1);
+        assert_eq!(POOLS.len(), Kind::CardLasting as usize + 1);
         assert!(Kind::CardScratch.on_card() && on_card(Kind::CardScratch as usize));
         assert_eq!(heap_bytes(Kind::CardScratch), heap_bytes(Kind::Card));
-        assert_eq!(card_occupancy(), [[0; 5]; 4]);
+        assert_eq!(card_occupancy(), [[0; 5]; 5]);
     }
 
     #[test]

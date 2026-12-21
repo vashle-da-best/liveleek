@@ -886,20 +886,30 @@ impl Shader {
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
-            let null = self.m.i32(limit);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            v
+            match self.m.int_value(index) {
+                Some(k) if (k as u32) <= limit => index,
+                Some(_) => self.m.i32(limit),
+                None => {
+                    let null = self.m.i32(limit);
+                    let i32t = self.t.i32;
+                    self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null])
+                }
+            }
         } else if sampler {
             // A sampler heap has at most 2,048 samplers on any host: an
             // index past that (a number read from memory the host has not
             // got yet) stays inside the largest heap there is.
             // shortcut: not the bound heap's own count, which a title
             // heap smaller than 2,048 would need.
-            let last = self.m.i32(2047);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            v
+            match self.m.int_value(index) {
+                Some(k) if (k as u32) <= 2047 => index,
+                Some(_) => self.m.i32(2047),
+                None => {
+                    let last = self.m.i32(2047);
+                    let i32t = self.t.i32;
+                    self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
+                }
+            }
         } else {
             index
         };

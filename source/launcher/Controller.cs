@@ -6,7 +6,7 @@ using System.Windows.Forms;
 
 namespace Liveleek {
     internal sealed partial class Launcher {
-        static readonly string[] LauncherPages={"Play","Settings","Setup","Files","Activity","Updates"};
+        static readonly string[] LauncherPages={"Play","Mods","Settings","Setup","Files","Activity","Updates"};
         readonly Timer controllerTimer=new Timer { Interval=33 };
         const int Up=1, Down=2, PadLeft=4, PadRight=8, Accept=0x1000, Back=0x2000, LB=0x100, RB=0x200;
         const int Directions=Up|Down|PadLeft|PadRight;

@@ -24,10 +24,6 @@ namespace LiveleekSetup {
         public string Id, Title, Detail, Source, Url, BlobSha1, Sha256, Destination, ZipEntry, Arguments;
         public long Size;
         public bool Default, Microsoft;
-        /// Liveleek does not run without it: always installed when missing (no switch), and the
-        /// player accepts its maker's license `Terms` before Setup installs anything.
-        public bool Required;
-        public string Terms;
         /// Shown instead of the switch when nothing needs doing ("Installed", "Included").
         public string Present;
         public bool Selected;
@@ -210,11 +206,12 @@ namespace LiveleekSetup {
             bool wantDlssG = wizard?.FrameGen != null ? wizard.FrameGen.NeedsDlssG : rtx4050;
             bool wantDlssD = wizard != null && wizard.EnableRayReconstruction && (wizard.Preset?.RayTracing ?? false);
             string dlss = IsInstall(target) ? DlssFolder(target) : Path.Combine(target ?? "", "bin", "dlss");
+            bool vcCarried = payload.HasVcRuntime || CarriesVcRuntime(target);
             var list = new List<Component> {
                 new Component {
                     Id = "webview2", Title = "Microsoft Edge WebView2 Runtime",
-                    Detail = "Required · draws the Liveleek launcher window. Windows 11 usually has it already.",
-                    Source = "Microsoft", Size = 2 << 20, Microsoft = true, Required = true, Terms = WebView2Terms,
+                    Detail = "Draws the Liveleek launcher window. Windows 11 usually has it already.",
+                    Source = "Microsoft", Size = 2 << 20, Microsoft = true,
                     Url = "https://go.microsoft.com/fwlink/p/?LinkId=2124703", Arguments = "/silent /install",
                     Present = WebView2Version() is string v ? "Installed · " + v : null, Default = true,
                 },
@@ -250,8 +247,10 @@ namespace LiveleekSetup {
                 },
                 new Component {
                     Id = "vcredist", Title = "Microsoft Visual C++ runtime (x64)",
-                    Detail = "Required · larp.exe runs on it (VCRUNTIME140.dll, MSVCP140.dll).",
-                    Source = "Microsoft", Size = 25 << 20, Microsoft = true, Default = true, Required = true, Terms = VcRuntimeTerms,
+                    Detail = vcCarried
+                        ? "This Liveleek carries the DLLs it needs. Install this only if larp.exe reports a missing DLL."
+                        : "larp.exe needs it (VCRUNTIME140.dll, MSVCP140.dll), and this package does not carry those DLLs.",
+                    Source = "Microsoft", Size = 25 << 20, Microsoft = true, Default = !vcCarried,
                     Url = "https://aka.ms/vs/17/release/vc_redist.x64.exe", Arguments = "/install /passive /norestart",
                     Present = VcRuntimeInstalled() ? "Installed" : null,
                 },
@@ -260,19 +259,9 @@ namespace LiveleekSetup {
                 if (c.Present == null && c.BlobSha1 != null && File.Exists(c.Destination))
                     c.Present = GitBlobSha1(c.Destination) == c.BlobSha1 ? "Installed" : "Your copy is kept";
                 if (c.Present == null && c.Id == "sdl3" && File.Exists(c.Destination)) c.Present = "Installed";
-                c.Selected = c.Present == null && (c.Default || c.Required);
+                c.Selected = c.Present == null && c.Default;
             }
-            // The required runtimes last, together, just above their license terms.
-            return list.OrderBy(c => c.Required).ToList();
-        }
-
-        /// Microsoft's license terms for the two required runtimes, shown before Setup installs them.
-        internal const string WebView2Terms = "https://developer.microsoft.com/microsoft-edge/api/eula/webview2";
-        internal const string VcRuntimeTerms = "https://visualstudio.microsoft.com/license-terms/vs2022-cruntime/";
-
-        /// The required components this plan installs (whose terms the player must accept).
-        internal static List<Component> RequiredToInstall(IEnumerable<Component> catalog) {
-            return catalog.Where(c => c.Required && c.Present == null).ToList();
+            return list;
         }
 
         internal static string WebView2Version() {
@@ -338,8 +327,6 @@ namespace LiveleekSetup {
 
         internal sealed class Report {
             public readonly List<string> Warnings = new List<string>();
-            /// Required components that did not install: Liveleek will not run until they do.
-            public readonly List<string> RequiredFailed = new List<string>();
             public string BackupFolder;
             public bool Updated;
             public string Previous;
@@ -375,11 +362,12 @@ namespace LiveleekSetup {
                     try {
                         Fetch(c, temp, target, (f, line) => progress(start + span * f, line), cancel);
                     } catch (OperationCanceledException) { throw; }
-                    catch (Exception e) { (c.Required ? report.RequiredFailed : report.Warnings).Add(c.Title + ": " + e.GetBaseException().Message); }
+                    catch (Exception e) { report.Warnings.Add(c.Title + ": " + e.GetBaseException().Message); }
                     at = start + span;
                 }
             } finally { try { if (Directory.Exists(temp)) Directory.Delete(temp, true); } catch (Exception) { } }
 
+            // Optional hardware-optimized settings from the Setup Wizard.
             if (plan.ApplyWizardSettings && plan.Wizard?.Preset != null && plan.Hardware != null) {
                 progress(0.975, "Saving hardware-optimized profile…");
                 WriteWizardProfile(target, plan.Game, plan.Wizard, plan.Hardware);
@@ -402,14 +390,17 @@ namespace LiveleekSetup {
             return report;
         }
 
+        /// Queries `payload\bin\larp.exe gpu-caps` when available to obtain exact DXGI adapter name,
+        /// VRAM and Resizable BAR capability for the Setup Optimization Wizard.
         internal static HardwareSnapshot DetectHardware(Payload payload) {
-            string runtime = payload != null && !string.IsNullOrEmpty(payload.Folder)
-                ? Path.Combine(payload.Folder, "bin", "larp.exe") : null;
+            string runtime = payload != null ? Path.Combine(payload.Folder, "bin", "larp.exe") : null;
             if (!string.IsNullOrEmpty(runtime) && File.Exists(runtime)) {
                 try {
                     var psi = new ProcessStartInfo(runtime, "gpu-caps") {
-                        UseShellExecute = false, CreateNoWindow = true,
-                        RedirectStandardOutput = true, RedirectStandardError = true,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
                         WorkingDirectory = Path.GetDirectoryName(runtime)
                     };
                     psi.EnvironmentVariables["LARP_LOG"] = "warn";
@@ -429,7 +420,9 @@ namespace LiveleekSetup {
                                     if (!string.IsNullOrWhiteSpace(adapter))
                                         return HardwareAdvisor.DetectLocal(adapter, vram, gpuUpload, bar1);
                                 }
-                            } else { try { p.Kill(); } catch { } }
+                            } else {
+                                try { p.Kill(); } catch { }
+                            }
                         }
                     }
                 } catch { }
@@ -442,6 +435,8 @@ namespace LiveleekSetup {
             return m.Success && int.TryParse(m.Groups[1].Value, out int v) ? v : 0;
         }
 
+        /// Writes hardware-optimized `liveleek.json` during install, preserving existing folder paths
+        /// and backing up any prior `liveleek.json` to `liveleek.json.bak`.
         internal static void WriteWizardProfile(string target, string gameDir, WizardSelection sel, HardwareSnapshot hw) {
             string path = Path.Combine(target, "liveleek.json");
             string existing = File.Exists(path) ? File.ReadAllText(path) : null;
@@ -466,6 +461,7 @@ namespace LiveleekSetup {
             bool hasDlssD = File.Exists(Path.Combine(dlssFull, "nvngx_dlssd.dll"));
             bool hasFsr = File.Exists(Path.Combine(fsrFull, "amd_fidelityfx_loader_dx12.dll"));
 
+            // Clone preset/FG so we gracefully fall back if the user unchecked or failed a DLL download in Extras.
             var presetCopy = new TargetPreset {
                 Id = sel.Preset.Id, Title = sel.Preset.Title, Badge = sel.Preset.Badge, Description = sel.Preset.Description,
                 EstMinFps = sel.Preset.EstMinFps, EstMaxFps = sel.Preset.EstMaxFps, TargetBaseFps = sel.Preset.TargetBaseFps,

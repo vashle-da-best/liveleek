@@ -106,7 +106,8 @@ namespace Liveleek {
         static string Short(string version) { return Numbers(version).Length==0 ? version : String.Join(".",Numbers(version)); }
 
         static bool GameRunning() {
-            foreach(var p in Process.GetProcessesByName("larp")) using(p) if(!p.HasExited) return true;
+            foreach(string name in Install.RuntimeProcesses)
+                foreach(var p in Process.GetProcessesByName(name)) using(p) if(!p.HasExited) return true;
             return false;
         }
 

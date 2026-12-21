@@ -81,6 +81,8 @@ pub(crate) fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::single_return())]);
         // And the host's max wave width (#3145's wave-uniform passes).
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+        // And its narrowest (1.3.45: first-lane reads declare the console's width below the max).
+        hash.update(&larp_shader::emit::host_min_wave().to_le_bytes());
         // And whether RTZ f32-to-f16 conversions use hardware `legacyF32ToF16`.
         hash.update(&[u8::from(larp_shader::emit::host_uses_hw_f16_rtz())]);
         // (Lane pairing has waves of 64 made on waves of 32: the host's own

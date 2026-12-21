@@ -346,6 +346,27 @@ const FFX_PARAMETER: u32 = 6;
 const CREATE_UPSCALE: u64 = 0x0001_0000;
 const DISPATCH_UPSCALE: u64 = 0x0001_0001;
 const QUERY_PHASE_COUNT: u64 = 0x0001_0004;
+
+/// The jitter phases for `render` pixels wide upscaled to `display`: 8 times
+/// the ratio of pixel areas, rounded up (see [`QUERY_PHASE_COUNT`]'s
+/// answer), at least 1.
+fn phase_count(render: u32, display: u32) -> i32 {
+    let ratio = display as f64 / render.max(1) as f64;
+    // (A hair under a whole number stays that number: 8 x 2^2 is 32, not 33.)
+    ((8.0 * ratio * ratio) - 1e-6).ceil().max(1.0) as i32
+}
+
+#[cfg(test)]
+mod phase_count_tests {
+    #[test]
+    fn rounds_up_to_the_least_sequence_length() {
+        assert_eq!(super::phase_count(1728, 3440), 32);
+        assert_eq!(super::phase_count(1720, 3440), 32);
+        assert_eq!(super::phase_count(1920, 1920), 8);
+        assert_eq!(super::phase_count(1280, 1920), 18);
+        assert_eq!(super::phase_count(1113, 1920), 24);
+    }
+}
 const QUERY_JITTER_OFFSET: u64 = 0x0001_0005;
 const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 /// `FFX_UPSCALE_ENABLE_*` create flags.
@@ -1083,9 +1104,12 @@ pub fn prepare() -> Result<String, String> {
 /// "completely overrides" Super Resolution and needs, at render size, HDR
 /// colour, depth, motion vectors, diffuse and specular albedo, shading
 /// normals and linear roughness, plus specular motion vectors or a specular
-/// hit distance with the camera's matrices. The title's G-buffer is not yet
-/// mapped to those guides (`docs/ray-reconstruction.md`), so for now the
-/// switch only says so and Super Resolution stays.
+/// hit distance with the camera's matrices. The title's G-buffer is unpacked
+/// into those guides each frame (`crate::rrguide`, `docs/ray-reconstruction.md`)
+/// and RR answers the upscaler; Super Resolution stays where no G-buffer is
+/// found. RR changes no title shader: the title's own reflection denoiser and
+/// probe history run as they are (so Darner #1161, which repairs probe history
+/// its RR patch set damaged, has nothing to repair here; 1.3.45 plan V4).
 pub(crate) fn ray_reconstruction_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_RAY_RECONSTRUCTION"))
@@ -1491,8 +1515,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // 8 times the ratio of pixel areas, rounded up: the jitter
+            // sequence's least length (Intel's XeSS guide: 8 x
+            // (target/input width)^2; Darner #949). Truncated, as FSR 2's
+            // own helper does, 3440 from 1728 gave 31 phases against a least
+            // of 31.7, so the sequence repeated before covering a pixel.
+            let count = phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK

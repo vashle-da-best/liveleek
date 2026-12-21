@@ -338,6 +338,7 @@ pub struct TitleSlot {
     pub entries: u32,
 }
 
+pub(crate) mod cause;
 mod keptorder;
 
 pub fn title_slot(index: u16, entries: u32) -> Option<TitleSlot> {
@@ -1014,7 +1015,11 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
-        (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
+        (Some(_), Some(name)) => {
+            // (A record's first change is its handle's hand-out.)
+            let way = store.seen.entry((name.path, name.index)).or_default().asked(first, r.next_change == 0);
+            store.find(name, &r.key, r.range.texinfo, way)
+        }
         _ => None,
     };
     let (hosted, found, found_hashes) = match found {
@@ -1352,6 +1357,11 @@ pub fn release(handle: u64) {
         }
         add(RELEASED, 1);
         if let Ok(r) = record_in(&mut m.slots, handle) {
+            if let Some(c) = r.range.content.filter(|_| !r.range.cpu_read)
+                && let Some(seen) = m.store.seen.get_mut(&(c.path, c.index))
+            {
+                seen.released();
+            }
             let_go(&mut m.store, r, &inputs, &mut evicted, &mut need_retry);
         }
         free(m, handle);
@@ -2382,6 +2392,8 @@ struct Stored {
     /// kept, at `since` in [`Store::kept`], of `bytes`.
     users: u32,
     since: u64,
+    /// When it was last kept ([`clock_ms`], for `cause`).
+    kept_ms: u64,
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
@@ -2436,26 +2448,28 @@ const DROPPED_REMEMBERED: usize = 1 << 17;
 /// distinguish textures re-created after eviction (`crate::cardmem::MADE_AGAIN`).
 #[derive(Default)]
 struct Dropped {
-    at: HashMap<Name, u64>,
+    /// By name, its number and when it had been kept ([`clock_ms`]).
+    at: HashMap<Name, (u64, u64)>,
     order: VecDeque<(u64, Name)>,
     count: u64,
 }
 
 impl Dropped {
-    fn push(&mut self, name: Name) {
+    fn push(&mut self, name: Name, kept_ms: u64) {
         self.count += 1;
-        self.at.insert(name, self.count);
+        self.at.insert(name, (self.count, kept_ms));
         self.order.push_back((self.count, name));
         while self.order.len() > DROPPED_REMEMBERED {
             let Some((count, old)) = self.order.pop_front() else { break };
-            if self.at.get(&old) == Some(&count) {
+            if self.at.get(&old).is_some_and(|&(c, _)| c == count) {
                 self.at.remove(&old);
             }
         }
     }
 
-    fn take(&mut self, name: Name) -> bool {
-        self.at.remove(&name).is_some()
+    /// When `name` had been kept, if it is remembered (once).
+    fn take(&mut self, name: Name) -> Option<u64> {
+        self.at.remove(&name).map(|(_, kept_ms)| kept_ms)
     }
 }
 
@@ -2477,6 +2491,8 @@ struct Store {
     limit: u64,
     /// The names dropped last ([`Dropped`]).
     dropped: Dropped,
+    /// What each content was last asked for at (`cause`), for the counts.
+    seen: HashMap<(u32, u32), cause::Seen>,
 }
 
 impl Store {
@@ -2488,14 +2504,16 @@ impl Store {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
-    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+    fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize, way: cause::Way) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             keptorder::asked(name, false, 0);
             add(NOT_FOUND, 1);
             crate::cardmem::add(crate::cardmem::NOT_FOUND, 1);
-            if self.dropped.take(name) {
+            let kept_ms = self.dropped.take(name);
+            if kept_ms.is_some() {
                 crate::cardmem::add(crate::cardmem::MADE_AGAIN, 1);
             }
+            cause::made(way, kept_ms.map(|ms| clock_ms().saturating_sub(ms)));
             return None;
         };
         if s.key != *key {
@@ -2503,12 +2521,14 @@ impl Store {
             premise(KEPT_OTHER_DESC, || {
                 format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
             });
+            cause::made(way, None);
             keptorder::asked(name, false, 0);
             add(NOT_FOUND, 1);
             crate::cardmem::add(crate::cardmem::NOT_FOUND, 1);
             return None;
         }
         if s.hosted.unmade() {
+            cause::made(way, None);
             keptorder::asked(name, false, 0);
             add(NOT_FOUND, 1);
             crate::cardmem::add(crate::cardmem::NOT_FOUND, 1);
@@ -2519,9 +2539,11 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             keptorder::asked(name, true, s.bytes);
+            cause::kept(way, clock_ms().saturating_sub(s.kept_ms));
             add(FROM_KEPT, 1);
             crate::cardmem::add(crate::cardmem::KEPT_FOUND, 1);
         } else {
+            cause::shown(way);
             add(FROM_SHOWN, 1);
         }
         s.users += 1;
@@ -2558,7 +2580,7 @@ impl Store {
             add(SUPERSEDED, 1);
         }
         if let Some(prev) =
-            self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes, slot })
+            self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, kept_ms: 0, bytes: 0, hashes, slot })
         {
             evicted.push(prev);
         }
@@ -2587,7 +2609,7 @@ impl Store {
             return false;
         };
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        (s.since, s.kept_ms, s.bytes) = (self.tick, clock_ms(), bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         keptorder::kept(name, bytes, s.slot, self.kept_bytes);
@@ -2641,18 +2663,21 @@ impl Store {
             self.sync_flags();
             return false;
         };
-        self.limit = kept_limit_for_headroom(
-            f.target(),
-            f.used,
-            kept_cap(),
-        );
+        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        // Asked only near the target ([`TrimInputs::gather`]); under that the
+        // free space would only raise a ceiling nothing presses on.
+        let free = inputs.texheap.map_or(0, |[heaps, taken]| heaps.saturating_sub(taken)) + going;
+        self.limit =
+            kept_ceiling(ceiling_fixed(), f.target(), f.used, f.reserve(), self.kept_bytes, free, kept_cap());
         self.trim_to_limit(inputs.frame, inputs.started, evicted);
         if should_drain_kept_on_overbudget(crate::cardmem::overbudget_reclaim_enabled(), f) {
             self.drain_all_kept(inputs.frame, inputs.started, evicted);
             self.sync_flags();
             return false;
         }
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
+        if !ceiling_fixed() && kept_cap().is_none() && f.used.saturating_add(f.reserve()) > f.target() {
+            self.drop_stale(clock_ms(), inputs.frame, inputs.started, evicted);
+        }
         let asked = f.trim_asked(crate::cardmem::trim_capped());
         if asked == 0 {
             self.sync_flags();
@@ -2678,6 +2703,28 @@ impl Store {
         }
         self.sync_flags();
         false
+    }
+
+    /// Near the target, kept textures nobody asked for in [`STALE_MS`] go,
+    /// oldest first, [`STALE_A_LOOK`] bytes a look at most.
+    ///
+    /// In the 1.3.49 drive the kept side stood at 1.0-1.47 GB with the use up
+    /// to 304 MB over the target, and of what was asked for again some nine in
+    /// ten had been let go under 20 s before: the older part held card memory
+    /// for a tenth of the finds. The ceiling alone does not see it (the heaps'
+    /// free space counts as room). After funk-larp's age trim (b4447b1c),
+    /// with one age, taken from that drive.
+    fn drop_stale(&mut self, now_ms: u64, frame: u64, started: u64, evicted: &mut Vec<Stored>) -> u64 {
+        let mut dropped = 0;
+        while dropped < STALE_A_LOOK {
+            let Some((&since, name)) = self.kept.first_key_value() else { break };
+            if self.by_name.get(name).is_some_and(|s| now_ms.saturating_sub(s.kept_ms) < STALE_MS) {
+                break;
+            }
+            let Some(bytes) = self.drop_at(since, frame, started, None, evicted) else { break };
+            dropped += bytes;
+        }
+        dropped
     }
 
     fn drain_all_kept(&mut self, frame: u64, started: u64, evicted: &mut Vec<Stored>) -> u64 {
@@ -2752,7 +2799,7 @@ impl Store {
         let s = self.by_name.remove(&name)?;
         let bytes = s.bytes;
         self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
-        self.dropped.push(name);
+        self.dropped.push(name, s.kept_ms);
         self.going.push_back((started, frame, bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, bytes);
@@ -2763,6 +2810,12 @@ impl Store {
         Some(bytes)
     }
 }
+
+/// How long a kept texture stays with nobody asking for it once the use is
+/// near the target ([`Store::drop_stale`]).
+const STALE_MS: u64 = 30_000;
+/// The most stale bytes that go at a look (one a frame).
+const STALE_A_LOOK: u64 = 8 << 20;
 
 /// The free space the trim drops kept textures to (`Store::trim`), with
 /// `free` the heaps' free space, `kept` the kept textures' bytes, `asked` the
@@ -2789,6 +2842,51 @@ pub(crate) fn trim_floor_now(f: &crate::cardmem::Figures) -> u64 {
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
+/// The kept side's ceiling at a look: which of the two is asked for
+/// (`LARP_KEPT_CEILING`, [`ceiling_fixed`]). An explicit `LARP_KEPT_MIPS_MB`
+/// wins over both.
+fn kept_ceiling(fixed: bool, target: u64, used: u64, reserve: u64, kept: u64, free: u64, cap: Option<u64>) -> u64 {
+    if let Some(cap) = cap {
+        return cap;
+    }
+    if fixed { kept_limit_for_headroom(target, used, None) } else { kept_limit_in_budget(target, used, reserve, kept, free) }
+}
+
+/// `LARP_KEPT_CEILING=fixed`: the ceiling of 1.3.47 and before
+/// ([`kept_limit_for_headroom`]) in place of the budget's
+/// ([`kept_limit_in_budget`]).
+fn ceiling_fixed() -> bool {
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| {
+        let fixed = parse_ceiling_fixed(std::env::var("LARP_KEPT_CEILING").ok().as_deref());
+        tracing::info!(fixed, "kept mip levels: the ceiling (LARP_KEPT_CEILING: budget, what the card's target leaves; fixed, as 1.3.47)");
+        fixed
+    })
+}
+
+fn parse_ceiling_fixed(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("fixed"))
+}
+
+/// The kept side as a cache of the budget: what the target leaves once
+/// everything that is not cache, and the reserve, are taken from it. `used`
+/// counts the kept textures and the heaps' `free` space, which are not
+/// others' use, so both are added back. At most a quarter of the target.
+///
+/// Microsoft's residency guidance and NVIDIA's ("Advanced API Performance:
+/// Memory and Resources") both have a cache sized by what the budget leaves
+/// and given back as other use grows. 1.3.48 meant this and did not do it:
+/// its room was `target - reserve - used` held at zero, so with the use past
+/// `target - reserve` the ceiling was whatever was kept, never less, and the
+/// 4 MiB of mid-frame slack ([`Store::trim`]) raised it from frame to frame.
+/// In the 1.3.48 drive the kept side stood at 1.0-1.36 GB with the use 250-320
+/// MB under the target (the reserve is 327 MB), and what other pools then took
+/// put the use over it. Here the ceiling falls by what the others take.
+fn kept_limit_in_budget(target: u64, used: u64, reserve: u64, kept: u64, free: u64) -> u64 {
+    let others = used.saturating_sub(kept).saturating_sub(free);
+    target.saturating_sub(reserve).saturating_sub(others).min(target / 4)
+}
+
 /// Adaptive headroom-aware kept-mip ceiling: expands smoothly up to 768 MiB
 /// when local VRAM sits comfortably below `target` (eliminating texture churn
 /// and 250+ texture recreations/s while VRAM has headroom), and shrinks back to
@@ -2946,7 +3044,48 @@ mod ahead_tests {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, kept_limit_for_headroom, parse_kept_cap};
+    use super::{
+        kept_ceiling, kept_limit, kept_limit_for_headroom, kept_limit_in_budget, parse_ceiling_fixed, parse_kept_cap,
+    };
+
+    /// The figures of the 1.3.48 drive, MB: a target of 8938, a reserve of 327.
+    #[test]
+    fn the_budgets_ceiling_gives_back_what_others_take() {
+        const MB: u64 = 1 << 20;
+        let at = |used: u64, kept: u64, free: u64| kept_limit_in_budget(8938 * MB, used * MB, 327 * MB, kept * MB, free * MB) / MB;
+        // Room under the target: the cache may grow into it, to a quarter.
+        assert_eq!(at(8000, 500, 0), 1111);
+        assert_eq!(at(3000, 500, 0), 8938 / 4);
+        // Past the target less the reserve 1.3.48 held what was kept (1273).
+        assert_eq!(at(8627, 1273, 0), 1257);
+        // As the others take 300 MB more, the cache gives 300 MB back.
+        assert_eq!(at(8927, 1273, 0), 957);
+        // The heaps' free space is not others' use: dropping a texture whose
+        // heap stays does not lower the ceiling again.
+        assert_eq!(at(8927, 973, 300), 957);
+        // Others past the target: nothing is kept.
+        assert_eq!(at(9400, 100, 0), 0);
+        // No step of the ceiling lets the cache grow while the use stands.
+        let mut kept = 1273;
+        for _ in 0..100 {
+            // What the others use stands: 8627 - 1273.
+            kept = at(7354 + kept, kept, 0) + 4;
+        }
+        assert!(kept <= 1261, "{kept}");
+    }
+
+    #[test]
+    fn the_ceiling_is_the_budgets_unless_fixed_or_a_limit_is_asked() {
+        const MB: u64 = 1 << 20;
+        let at = |fixed, cap| kept_ceiling(fixed, 9020 * MB, 8600 * MB, 327 * MB, 400 * MB, 0, cap);
+        assert_eq!(at(false, None), 493 * MB);
+        assert_eq!(at(true, None), kept_limit_for_headroom(9020 * MB, 8600 * MB, None));
+        assert_eq!(at(true, Some(MB)), MB);
+        assert_eq!(at(false, Some(0)), 0);
+        for (value, fixed) in [(None, false), (Some("budget"), false), (Some(""), false), (Some(" Fixed "), true)] {
+            assert_eq!(parse_ceiling_fixed(value), fixed, "{value:?}");
+        }
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -3040,6 +3179,7 @@ mod kept_cap_tests {
                     key,
                     users: 0,
                     since: store.tick,
+                    kept_ms: 0,
                     bytes: 100 << 20,
                     hashes: None,
                     slot: None,
@@ -3089,6 +3229,31 @@ mod kept_cap_tests {
     }
 
     #[test]
+    fn stale_kept_textures_go_oldest_first_and_so_many_bytes_a_look() {
+        use super::{Name, STALE_A_LOOK, STALE_MS, Store, Stored};
+        const MB: u64 = 1 << 20;
+        let mut store = Store::default();
+        // Kept at 0, 1, 2, ... s, 3 MB each.
+        for i in 0..6u32 {
+            let name = Name { path: 0x5A1E, index: i, first: 0 };
+            let since = u64::from(i) + 1;
+            store.kept.insert(since, name);
+            store.kept_bytes += 3 * MB;
+            let hosted = std::sync::Arc::new(crate::texevents::Hosted::for_test(Default::default(), [0; 14]));
+            let entry =
+                Stored { hosted, key: [0; 14], users: 0, since, kept_ms: u64::from(i) * 1000, bytes: 3 * MB, hashes: None, slot: None };
+            store.by_name.insert(name, entry);
+        }
+        let mut evicted = Vec::new();
+        assert_eq!(store.drop_stale(STALE_MS - 1, 1, 1, &mut evicted), 0);
+        assert_eq!(store.drop_stale(STALE_MS + 1000, 2, 1, &mut evicted), 6 * MB, "the two past the age");
+        // All past it: the look's most, to the texture that passes it.
+        assert_eq!(store.drop_stale(STALE_MS * 9, 3, 1, &mut evicted), 9 * MB);
+        assert!(9 * MB >= STALE_A_LOOK);
+        assert_eq!((store.kept.len(), store.kept_bytes, evicted.len()), (1, 3 * MB, 5));
+    }
+
+    #[test]
     fn trim_goal_holds_floor_when_out_of_reach_and_dropped_tracks_recreations() {
         use super::{DROPPED_REMEMBERED, Dropped, Name, trim_floor, trim_goal};
         const MB: u64 = 1 << 20;
@@ -3114,14 +3279,14 @@ mod kept_cap_tests {
         // Dropped ring remembers evicted names once and bounds size.
         let mut dropped = Dropped::default();
         let n0 = Name { path: 1, index: 2, first: 0 };
-        dropped.push(n0);
-        assert!(dropped.take(n0));
-        assert!(!dropped.take(n0));
+        dropped.push(n0, 40);
+        assert_eq!(dropped.take(n0), Some(40));
+        assert_eq!(dropped.take(n0), None);
         for i in 0..(DROPPED_REMEMBERED as u32 + 4) {
-            dropped.push(Name { path: i, index: 0, first: 0 });
+            dropped.push(Name { path: i, index: 0, first: 0 }, 1);
         }
-        assert!(!dropped.take(Name { path: 0, index: 0, first: 0 }));
-        assert!(dropped.take(Name { path: DROPPED_REMEMBERED as u32 + 3, index: 0, first: 0 }));
+        assert_eq!(dropped.take(Name { path: 0, index: 0, first: 0 }), None);
+        assert!(dropped.take(Name { path: DROPPED_REMEMBERED as u32 + 3, index: 0, first: 0 }).is_some());
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
@@ -3172,13 +3337,22 @@ pub(crate) fn moves() -> [u64; 5] {
 /// up the rest. A kept texture of an under-half-full heap is dropped only
 /// when the moves leave its heap with nothing else ([`emptied`]): then the
 /// heap goes.
-pub(crate) fn compact(most: u64) {
+///
+/// `pressed`: the use is at the target or over it. While driving there are
+/// always changes open, and with the quiet rule above the packer moved 288 MB
+/// in the 10 minutes of the 1.3.49 drive while the heaps' free space grew to
+/// 615 MB with the use over the target. Pressed, it stands aside only for a
+/// burst (`BUSY_PRESSED`), and half a second after; how often is counted
+/// ([`STOOD_ASIDE`]).
+pub(crate) fn compact(most: u64, pressed: bool) {
     use crate::texheap::{strict, where_is};
     /// The most candidates a call tries.
     const TRIES: usize = 32;
     /// Changes open at once that mean the title is streaming.
     const BUSY_CHANGES: usize = 4;
-    const QUIET: std::time::Duration = std::time::Duration::from_secs(2);
+    const BUSY_PRESSED: usize = 64;
+    let busy_changes = if pressed { BUSY_PRESSED } else { BUSY_CHANGES };
+    let quiet = std::time::Duration::from_millis(if pressed { 500 } else { 2_000 });
     static BUSY_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     /// Where the last pass stopped in its sorted candidates: the next one
     /// starts after it ([`pass`]).
@@ -3188,14 +3362,15 @@ pub(crate) fn compact(most: u64) {
     let Some((kept, candidates)) = with_mips(|m| {
         let busy = m.slots.iter()
             .filter(|slot| slot.record.as_ref().is_some_and(|r| !r.changes.is_empty()))
-            .nth(BUSY_CHANGES)
+            .nth(busy_changes)
             .is_some();
         {
             let mut at = BUSY_AT.lock().unwrap_or_else(|e| e.into_inner());
             if busy {
                 *at = Some(std::time::Instant::now());
             }
-            if at.is_some_and(|t| t.elapsed() < QUIET) {
+            if at.is_some_and(|t| t.elapsed() < quiet) {
+                STOOD_ASIDE.fetch_add(1, Relaxed);
                 return None;
             }
         }
@@ -3342,6 +3517,86 @@ pub(crate) fn compact(most: u64) {
     drop(evicted);
 }
 
+/// Passes of [`compact`] not made as the title streamed, since the start.
+static STOOD_ASIDE: AtomicU64 = AtomicU64::new(0);
+/// Heaps [`drain_kept_heaps`] emptied since the start, and their bytes taken.
+static DRAINED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Lets go the kept textures of heaps that hold nothing else, the least taken
+/// heaps first, until heaps of `most` bytes are on their way back: a kept
+/// texture dropped alone leaves a hole in a heap that stays, so the least
+/// recently kept order frees space and gives none back. After LarpCity's
+/// #210 (e20f8f16), without its marks in the allocator: a texture placed in
+/// such a heap meanwhile keeps the heap, and costs what the drop would have.
+/// Heaps with a texture kept under [`RESTS_MS`] ago are left (it is likely
+/// asked for again). On the packer's thread; the handles' lock is held for
+/// the two plain scans only.
+fn drain_kept_heaps(most: u64) {
+    let now_ms = clock_ms();
+    let kept: Vec<(u64, Name, Arc<Hosted>)> = with_mips(|m| {
+        let store = &m.store;
+        store
+            .kept
+            .iter()
+            .filter_map(|(&since, &name)| Some((since, name, store.by_name.get(&name)?)))
+            .take_while(|(_, _, s)| now_ms.saturating_sub(s.kept_ms) >= RESTS_MS)
+            .map(|(since, name, s)| (since, name, s.hosted.clone()))
+            .collect()
+    });
+    let placed: Vec<(u64, Name, crate::texheap::Where)> = kept
+        .iter()
+        .filter_map(|(since, name, h)| Some((*since, *name, h.made().and_then(|t| crate::texheap::where_is(t, false))?)))
+        .collect();
+    let pieces: Vec<(u64, u64, u64, u64)> = placed.iter().map(|(_, _, w)| (w.heap, w.len, w.used, w.size)).collect();
+    let heaps = kept_only_heaps(&pieces, most);
+    if heaps.is_empty() {
+        return;
+    }
+    let started = crate::host::started();
+    let mut evicted = Vec::new();
+    with_mips(|m| {
+        let frame = crate::frame::current();
+        for (since, name, w) in placed {
+            // (Still kept, and since the same time: not taken meanwhile.)
+            if heaps.contains(&w.heap) && m.store.kept.get(&since) == Some(&name) {
+                DRAINED[1].fetch_add(w.len, Relaxed);
+                m.store.drop_at(since, frame, started, None, &mut evicted);
+            }
+        }
+        m.store.sync_flags();
+    });
+    DRAINED[0].fetch_add(heaps.len() as u64, Relaxed);
+    drop(evicted);
+    drop(kept);
+}
+
+/// How long a kept texture is left before its heap may be drained.
+const RESTS_MS: u64 = 10_000;
+
+/// The heaps whose taken bytes are all kept textures', the least taken first,
+/// until their sizes come to `most`: `kept` is each kept texture's (heap,
+/// piece, heap's bytes taken, heap's size).
+fn kept_only_heaps(kept: &[(u64, u64, u64, u64)], most: u64) -> BTreeSet<u64> {
+    let mut by_heap: BTreeMap<u64, [u64; 3]> = BTreeMap::new();
+    for &(heap, len, used, size) in kept {
+        let e = by_heap.entry(heap).or_insert([0, used, size]);
+        e[0] += len;
+    }
+    let mut whole: Vec<(u64, u64, u64)> =
+        by_heap.into_iter().filter(|(_, [len, used, _])| len >= used).map(|(heap, [_, used, size])| (used, heap, size)).collect();
+    whole.sort_unstable();
+    let mut back = 0;
+    whole
+        .into_iter()
+        .take_while(|&(_, _, size)| {
+            let more = back < most;
+            back += size;
+            more
+        })
+        .map(|(_, heap, _)| heap)
+        .collect()
+}
+
 /// What a try to move one candidate came to ([`pass`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tried {
@@ -3399,7 +3654,19 @@ fn emptied(kept: &[(u64, u64, u64)], moved_out: &HashMap<u64, u64>) -> BTreeSet<
 
 #[cfg(test)]
 mod packer_tests {
-    use super::{HashMap, Tried, emptied, pass};
+    use super::{HashMap, Tried, emptied, kept_only_heaps, pass};
+
+    #[test]
+    fn only_heaps_of_nothing_but_kept_textures_are_drained_the_thinnest_first() {
+        // Heap 1: 30 of 64 taken, all kept. Heap 2: a texture shown too.
+        // Heap 3: 10 of 64, all kept. Heap 4: full, all kept.
+        let kept = [(1, 20, 30, 64), (2, 20, 50, 64), (1, 10, 30, 64), (3, 10, 10, 64), (4, 64, 64, 64)];
+        let heaps = |most| kept_only_heaps(&kept, most).into_iter().collect::<Vec<_>>();
+        assert_eq!(heaps(0), []);
+        assert_eq!(heaps(1), [3]);
+        assert_eq!(heaps(65), [1, 3]);
+        assert_eq!(heaps(u64::MAX), [1, 3, 4]);
+    }
 
     #[test]
     fn a_pool_with_no_room_does_not_stop_the_pass() {
@@ -3504,29 +3771,48 @@ pub(crate) fn packer() {
         }
         tracing::info!("texture packer: on, pooled textures placed best fit (LARP_TEX_COMPACT=1)");
         let spawned = std::thread::Builder::new().name("larp texture packer".into()).spawn(|| {
-            let mut said = [0u64; 5];
+            let mut said = ([0u64; 5], 0u64);
             for second in 1u64.. {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                // As in Vodka's packer, check pressure before sampling heaps.
+                // As in Vodka's packer, check pressure before sampling heaps. 1.3.48: also
+                // under the target, once the heaps' free space passes the budget's reserve
+                // by a heap ([`packs_under_target`]): in the 1.3.47 drive the use never
+                // reached the target, the packer never ran, and 408 MB stood free in them.
                 if let Some(figures) = crate::cardmem::figures()
-                    && figures.budget > 0 && figures.used >= figures.target()
+                    && figures.budget > 0
                 {
+                    let at_target = figures.used >= figures.target();
                     let over = crate::cardmem::overbudget_reclaim_enabled() && crate::cardmem::is_over_budget(figures);
-                    let (min_free, move_cap) = if over { (96 << 20, 128 << 20) } else { (192 << 20, 64 << 20) };
-                    if crate::texheap::bytes().is_some_and(|[heaps, taken]| heaps.saturating_sub(taken) > min_free) {
-                        compact(move_cap);
+                    let (min_free, move_cap) = if over {
+                        (96 << 20, 128 << 20)
+                    } else if at_target {
+                        (192 << 20, 64 << 20)
+                    } else {
+                        (packs_under_target(figures.reserve()), 32 << 20)
+                    };
+                    if crate::texheap::layer_bytes().is_some_and(|[heaps, taken]| heaps.saturating_sub(taken) > min_free) {
+                        // Over the target: first the heaps only the cache holds,
+                        // as many as the use is past it.
+                        if at_target && !ceiling_fixed() {
+                            drain_kept_heaps(figures.used - figures.target());
+                        }
+                        compact(move_cap, at_target);
                     }
                 }
                 // A line a minute while it moves.
                 let now = moves();
-                if second % 60 == 0 && now != said {
-                    said = now;
+                let aside = STOOD_ASIDE.load(Relaxed);
+                if second % 60 == 0 && (now, aside) != said {
+                    said = (now, aside);
                     tracing::info!(
                         moved = now[0],
                         moved_mb = now[1] >> 20,
                         no_room = now[2],
                         skipped_no_fuller = now[3],
                         thrown_away = now[4],
+                        passes_stood_aside = aside,
+                        kept_only_heaps_emptied = DRAINED[0].load(Relaxed),
+                        kept_only_mb = DRAINED[1].load(Relaxed) >> 20,
                         "texture packer: streamed textures moved out of under-half-full heaps since the start"
                     );
                 }
@@ -3538,6 +3824,14 @@ pub(crate) fn packer() {
     });
 }
 
+
+/// The free space of the streamed textures' heaps past which the packer moves while the use
+/// is under the target (1.3.48): the budget's reserve, which the next textures take with no
+/// heap made, and a heap more (`texheap::BLOCK`), so that it does not move what the next
+/// frames would fill. Half the moves a second of a look at the target.
+fn packs_under_target(reserve: u64) -> u64 {
+    reserve.saturating_add(crate::texheap::BLOCK)
+}
 
 /// Drops all unused kept mip textures immediately (used under over-budget pressure).
 pub(crate) fn drain_kept_now() -> u64 {

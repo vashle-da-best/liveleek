@@ -14,19 +14,15 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <Product>Liveleek Setup</Product>
-    <Version>2.1.0</Version>
+    <Version>1.3.52</Version>
     <Nullable>disable</Nullable>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="System.IO.Compression" />
     <Reference Include="System.IO.Compression.FileSystem" />
     <Reference Include="System.Net.Http" />
-    <!-- JavaScriptSerializer: GitHub's release JSON and the fallback release file. -->
-    <Reference Include="System.Web.Extensions" />
     <EmbeddedResource Include="..\launcher\Resources\Skyline.png" LogicalName="LiveleekSetup.Skyline.png" />
     <EmbeddedResource Include="..\launcher\Resources\HeaderLogo.png" LogicalName="LiveleekSetup.HeaderLogo.png" />
     <EmbeddedResource Include="..\launcher\Resources\Liveleek.ico" LogicalName="LiveleekSetup.Liveleek.ico" />
-    <!-- The public keys whose signed release files Setup accepts (SIGNING.md). -->
-    <EmbeddedResource Include="release-keys.txt" LogicalName="LiveleekSetup.release-keys.txt" />
   </ItemGroup>
 </Project>
