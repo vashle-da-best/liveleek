@@ -17,6 +17,7 @@ namespace Liveleek {
                         if(!existing.HasExited) throw new InvalidOperationException("Close the current LARP session before launching another.");
                     }
                 }
+                install.PlaceCompatRuntime();
                 PrepareMods();
                 var start=install.StartInfo(profile);
                 targetScreen=profile.Monitor; targetBorderless=profile.Display=="borderless"; positioned=false;
@@ -134,6 +135,9 @@ namespace Liveleek {
                     return 0;
                 }
                 var install=new Install(Install.Discover(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\','/')));
+                // The runtime also answers the wizard and the setup page before a game start; a copy
+                // that fails here is tried again, and said, at the start of the game.
+                try { install.PlaceCompatRuntime(); } catch(IOException) { } catch(UnauthorizedAccessException) { }
                 if(args.Length==2 && args[0]=="--self-test") { Test(install,args[1]); return 0; }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -254,7 +258,14 @@ namespace Liveleek {
             if(!String.Equals(Install.RuntimeFor(install.Bin,false),Path.Combine(install.Bin,Install.CompatRuntimeName),StringComparison.OrdinalIgnoreCase) ||
                 !String.Equals(Install.RuntimeFor(install.Bin,true),Path.Combine(install.Bin,"larp.exe"),StringComparison.OrdinalIgnoreCase))
                 throw new Exception("The runtime build is not chosen by the CPU.");
-            File.Delete(Path.Combine(install.Bin,Install.CompatRuntimeName));
+            // 1.3.54.1: it ships in assets/runtime/, which every older updater takes, and goes to bin/
+            // only on such a CPU, over another version's.
+            string shipped=Path.Combine(root,Install.CompatPayload.Replace('/',Path.DirectorySeparatorChar)), placed=Path.Combine(install.Bin,Install.CompatRuntimeName);
+            Directory.CreateDirectory(Path.GetDirectoryName(shipped)); File.WriteAllText(shipped,"inert new version");
+            if(Install.PlaceCompatRuntime(root,true) || File.ReadAllText(placed)!="inert test file") throw new Exception("The compat runtime is replaced on a CPU that does not run it.");
+            if(!Install.PlaceCompatRuntime(root,false) || File.ReadAllText(placed)!="inert new version") throw new Exception("The shipped compat runtime is not put in bin/.");
+            if(Install.PlaceCompatRuntime(root,false)) throw new Exception("The compat runtime is copied again when it is the same.");
+            File.Delete(placed);
             if(!Install.CpuRunsOptimized()) throw new Exception("This PC's CPU is not counted as x86-64-v3 (the build PC has one).");
             var p=new Profile { Game="Game Folder", Upscaler="off", FrameGen="off", Console="series-s", RayTracing=false, Refresh="180" };
             string exe=install.GameExe(p);

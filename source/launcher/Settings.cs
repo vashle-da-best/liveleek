@@ -9,8 +9,8 @@ using System.Text.RegularExpressions;
 using System.Xml;
 
 #if BUNNY1354
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3.54.bunny")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.54.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.54.1.bunny")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.54.1")]
 #elif BUNNY1344
 [assembly: System.Reflection.AssemblyInformationalVersion("1.3.44.bunny")]
 [assembly: System.Reflection.AssemblyFileVersion("1.3.44.0")]
@@ -250,7 +250,7 @@ using System.Xml;
 namespace Liveleek {
     internal static class BuildIdentity {
 #if BUNNY1354
-        internal const string Version="1.3.54.bunny";
+        internal const string Version="1.3.54.1.bunny";
 #elif BUNNY1344
         internal const string Version="1.3.44.bunny";
 #elif BUNNY1343
@@ -547,12 +547,32 @@ namespace Liveleek {
         internal string Bin { get { return Path.Combine(Root,"bin"); } }
         internal string Runtime { get { return RuntimeFor(Bin,CpuRunsOptimized()); } }
         /// bin/larp-compat.exe: a runtime built for any x86-64 CPU, run where the CPU lacks what
-        /// bin/larp.exe is built for (x86-64-v3, as every runtime since 1.3.37; the compat build ships
-        /// from 1.3.45: the launchers before 1.3.44 refuse an update with a file they do not know). Without that file, bin/larp.exe as always. Its process is named larp-compat.
+        /// bin/larp.exe is built for (x86-64-v3, as every runtime since 1.3.37). Without that file,
+        /// bin/larp.exe as always. Its process is named larp-compat.
         internal const string CompatRuntimeName="larp-compat.exe";
         internal static string RuntimeFor(string bin,bool optimized) {
             string compat=Path.Combine(bin,CompatRuntimeName);
             return !optimized && File.Exists(compat) ? compat : Path.Combine(bin,"larp.exe");
+        }
+        /// Where an update carries larp-compat.exe: the launchers up to 1.3.43 refuse a whole update
+        /// with a file in bin/ they do not know, and take any file in assets/. From 1.3.54.1.
+        internal const string CompatPayload="assets/runtime/larp-compat.exe";
+        /// Puts the shipped larp-compat.exe in bin/, next to the libraries it loads, on a CPU that
+        /// needs it and when bin/ has none or another version's. Whether it copied one.
+        internal bool PlaceCompatRuntime() { return PlaceCompatRuntime(Root,CpuRunsOptimized()); }
+        internal static bool PlaceCompatRuntime(string root,bool optimized) {
+            if(optimized) return false;
+            string from=Path.Combine(root,"assets","runtime",CompatRuntimeName), to=Path.Combine(root,"bin",CompatRuntimeName);
+            if(!File.Exists(from) || (File.Exists(to) && SameFile(from,to))) return false;
+            string part=to+"."+Guid.NewGuid().ToString("N")+".tmp";
+            try { File.Copy(from,part); File.Move(part,to,true); }
+            finally { if(File.Exists(part)) File.Delete(part); }
+            return true;
+        }
+        static bool SameFile(string a,string b) {
+            if(new FileInfo(a).Length!=new FileInfo(b).Length) return false;
+            using(var x=File.OpenRead(a)) using(var y=File.OpenRead(b))
+                return PackageUpdate.Hash(x)==PackageUpdate.Hash(y);
         }
         /// Whether this CPU (and Windows, for the AVX state) runs code built for x86-64-v3: AVX2,
         /// FMA, BMI1, BMI2, LZCNT and POPCNT by .NET's own checks (which include the OS saving the

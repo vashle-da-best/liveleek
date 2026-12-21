@@ -2,14 +2,15 @@
 
 <p align="center"><img src="Liveleek-logo.png" alt="Liveleek" width="560"></p>
 
-Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.54.bunny**.
+Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.54.1.bunny**.
 
-[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.54.bunny.md) · [Runtime options](docs/environment-variables.md)
+[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.54.1.bunny.md) · [Runtime options](docs/environment-variables.md)
 
 Join the [Fluxer community](https://fluxer.gg/OA2xEDKf).
 
 ## What's new
 
+- **Update hotfix.** Updating from 1.3.43 and older no longer stops at "Unsupported update entry: bin/larp-compat.exe". Check for updates again, or run `Liveleek-Hotfix-1.3.54.1.exe` from the release. See the [release notes](RELEASE-NOTES-1.3.54.1.bunny.md).
 - **Mod menus and HUD with frame generation on.** What mods draw through VISE, such as an emote wheel, is now visible while DLSS frame generation runs. See the [release notes](RELEASE-NOTES-1.3.54.bunny.md).
 - **Mods page fixes.** Profiles, ReShade and mods with several builds install and save more reliably, and Discover says where its mods are indexed from. See the [Mods guide](docs/mods.md).
 - **Separate mod profiles.** Create, duplicate and share sets of mods with codes. The global Mods switch can disable loading while keeping profiles intact.

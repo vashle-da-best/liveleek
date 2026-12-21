@@ -54,7 +54,7 @@ namespace Liveleek {
 
         static readonly HashSet<string> PackageFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "Liveleek.exe", "BUILD.txt", "README.md", "controls.example.ini", "SystemSetup.ps1",
-            "bin/larp.exe", "bin/larp-compat.exe", "bin/SDL3.dll", "bin/msvcp140.dll", "bin/vcruntime140.dll", "bin/vcruntime140_1.dll"
+            "bin/larp.exe", "bin/SDL3.dll", "bin/msvcp140.dll", "bin/vcruntime140.dll", "bin/vcruntime140_1.dll"
         };
         static readonly string[] PackageFolders = {
             "source/", "licenses/", "bin/shader-replace/", "bin/D3D12/", "assets/"
@@ -104,8 +104,11 @@ namespace Liveleek {
             }
         }
 
+        /// A program or library straight in bin/: a later version may ship one this launcher has
+        /// never heard of (1.3.45's larp-compat.exe stopped every update from 1.3.43 and older).
+        static readonly Regex RuntimeFile = new Regex(@"\Abin/[^/\\]+\.(?:exe|dll)\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         static bool Managed(string path) {
-            return PackageFiles.Contains(path) || PackageFolders.Any(prefix=>path.StartsWith(prefix,StringComparison.OrdinalIgnoreCase));
+            return PackageFiles.Contains(path) || RuntimeFile.IsMatch(path) || PackageFolders.Any(prefix=>path.StartsWith(prefix,StringComparison.OrdinalIgnoreCase));
         }
 
         static ZipArchiveEntry Payload(ZipArchive archive,string path,string after) {
@@ -143,7 +146,7 @@ namespace Liveleek {
                 if(String.IsNullOrWhiteSpace(path) || !names.Add(path) || !Managed(path) ||
                     (entry.Before!=null && !ValidChecksum(entry.Before)) ||
                     (entry.After!=null && !ValidChecksum(entry.After)) || (entry.Before==null && entry.After==null))
-                    throw new InvalidDataException("Unsupported update entry: "+path);
+                    throw new InvalidDataException("This launcher cannot install "+path+" from the update. No files were changed. Run the Liveleek hotfix or Setup from the release page instead.");
                 string destination=CheckedPath(root,path);
                 string before=HashFile(destination);
                 ZipArchiveEntry payload=entry.After==null ? null : Payload(archive,path,entry.After);
@@ -180,7 +183,7 @@ namespace Liveleek {
                 string path=entry.Path;
                 if(String.IsNullOrWhiteSpace(path) || !targets.Add(path) || !Managed(path) ||
                     entry.Before!=null || !ValidChecksum(entry.After))
-                    throw new InvalidDataException("Unsupported update entry: "+path);
+                    throw new InvalidDataException("This launcher cannot install "+path+" from the update. No files were changed. Run the Liveleek hotfix or Setup from the release page instead.");
                 string destination=CheckedPath(root,path);
                 var payload=Payload(archive,path,entry.After);
                 string before=HashFile(destination);

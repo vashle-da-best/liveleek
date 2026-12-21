@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- One file to run: updates an installed Liveleek of any version to the update inside it, with
+       this version's updater code instead of the installed launcher's. .NET Framework 4.8 ships
+       with Windows 10 (1903+) and 11, so nothing has to be installed first. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <AssemblyName>Liveleek Hotfix</AssemblyName>
+    <RootNamespace>LiveleekHotfix</RootNamespace>
+    <ApplicationIcon>..\launcher\Resources\Liveleek.ico</ApplicationIcon>
+    <ApplicationManifest>..\installer\app.manifest</ApplicationManifest>
+    <Product>Liveleek Hotfix</Product>
+    <Version>1.3.54.1</Version>
+    <Nullable>disable</Nullable>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+    <Compile Include="..\launcher\PackageUpdate.cs" Link="PackageUpdate.cs" />
+    <EmbeddedResource Include="$(UpdateZip)" LogicalName="Update.zip" />
+    <EmbeddedResource Include="$(UpdateZip).sha256" LogicalName="Update.sha256" />
+    <EmbeddedResource Include="..\launcher\Resources\Liveleek.ico" LogicalName="Liveleek.ico" />
+  </ItemGroup>
+</Project>
