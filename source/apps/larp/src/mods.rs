@@ -467,6 +467,9 @@ fn mod_folders(disabled: bool, configured: Option<&Path>, dirs: &[PathBuf]) -> V
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
     load_mfg();
+    // (The unlocker may have picked Streamline: VISE reads the setting again
+    // when it is about to draw, long after this.)
+    crate::mod_vise::at_start(larp_hle::slfg::backend_streamline());
     load_winmm(host.shown_as());
     load_mods();
     drop(host);

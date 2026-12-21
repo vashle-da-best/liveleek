@@ -64,7 +64,56 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandList, ID3D12CommandQueue,
+};
+use windows::core::Interface;
+
+type Execute = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+
+/// Direct3D's own `ExecuteCommandLists` ([`note_own`]) and the table it was read from.
+static OWN: OnceLock<(usize, Execute)> = OnceLock::new();
+
+fn execute_of(queue: &ID3D12CommandQueue) -> (usize, Execute) {
+    let table = queue.vtable();
+    (std::ptr::from_ref(table) as usize, table.ExecuteCommandLists)
+}
+
+/// Notes `queue`'s `ExecuteCommandLists` for [`run`], before a mod has had
+/// its chance to replace it. Called only where the window's pictures are
+/// presented from a queue of their own.
+///
+/// Why: a mod's drawing over the game (VISE's, which the emote wheel is drawn
+/// with, and others made the same way) replaces that entry in the table every
+/// queue shares, takes the last direct queue it sees as the one the swap chain
+/// was made on, and draws there at `Present`. The host has three direct
+/// queues, sent to from several threads. Drawn on another one, the drawing is
+/// not ordered with the present: it flickers or is not seen. With [`run`] on
+/// every other queue, the presents' queue is the only one such a mod sees.
+pub(crate) fn note_own(queue: &ID3D12CommandQueue) {
+    let _ = OWN.set(execute_of(queue));
+}
+
+/// `ExecuteCommandLists` for every queue but the presents' ([`note_own`]).
+///
+/// # Safety
+/// As `ID3D12CommandQueue::ExecuteCommandLists`: closed lists, kept with what
+/// they name until they have run.
+pub(crate) unsafe fn run(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    match OWN.get() {
+        // (Another table is another kind of queue, a wrapper's: its own call.)
+        Some(&(table, own)) if table == execute_of(queue).0 => {
+            // SAFETY: the function of this queue's class, given what the
+            // caller promises; an `Option` of an interface is its pointer.
+            unsafe { own(queue.as_raw(), lists.len() as u32, lists.as_ptr().cast()) }
+        }
+        // SAFETY: as the caller promises.
+        _ => unsafe { queue.ExecuteCommandLists(lists) },
+    }
+}
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.

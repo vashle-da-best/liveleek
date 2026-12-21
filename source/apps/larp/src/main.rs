@@ -15,6 +15,7 @@ mod inspect;
 mod mips;
 mod mod_bridge;
 mod mod_profile;
+mod mod_vise;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
@@ -293,6 +294,7 @@ fn main() -> Result<()> {
             // A mod profile's proxies (ReShade's `dxgi.dll`, VISE's `xinput1_4.dll`)
             // come before the driver query below, which can load the DLLs they stand in for.
             if execute {
+                mod_vise::before_proxies();
                 mod_profile::load_proxies();
             }
             #[cfg(windows)]

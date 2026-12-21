@@ -63,18 +63,28 @@ namespace Liveleek {
 
         // ---- Profiles -------------------------------------------------------------------------
 
-        internal List<ModProfile> Profiles() {
-            var list=new List<ModProfile>();
+        /// Held for one read or write of a profile.json: the page reads them while the worker writes.
+        /// Not `gate`, which the worker holds as long as it copies files.
+        readonly object profileFiles=new object();
+        /// The file's text. Another program (a virus scanner, a backup) may have it open for a moment.
+        static string ReadProfile(string file) {
+            for(int again=0;;again++) try { return File.ReadAllText(file); } catch(IOException) when(again<10) { Thread.Sleep(20); }
+        }
+        internal List<ModProfile> Profiles() { return Profiles(out _); }
+        /// `every`: no profile was left out because its file could not be read.
+        List<ModProfile> Profiles(out bool every) {
+            var list=new List<ModProfile>(); every=true;
             if(Directory.Exists(ProfilesRoot)) foreach(string folder in Directory.GetDirectories(ProfilesRoot)) {
                 string file=Path.Combine(folder,"profile.json");
                 if(!SafeName(Path.GetFileName(folder)) || !File.Exists(file)) continue;
                 try {
-                    var p=new JsonCodec().Deserialize<ModProfile>(File.ReadAllText(file));
-                    if(p==null) continue;
+                    string text; lock(profileFiles) text=ReadProfile(file);
+                    var p=new JsonCodec().Deserialize<ModProfile>(text);
+                    if(p==null) { every=false; continue; }
                     p.Id=Path.GetFileName(folder); p.Name=CleanName(p.Name);
                     p.Mods=(p.Mods??new List<ProfileMod>()).Where(x=>x!=null && ModCatalog.SafeId(x.Id) && !String.IsNullOrEmpty(x.Version)).ToList();
                     list.Add(p);
-                } catch(Exception e) when(ModCatalog.Ordinary(e)) { }
+                } catch(Exception e) when(ModCatalog.Ordinary(e)) { every=false; }
             }
             return list.OrderBy(x=>x.Name,StringComparer.CurrentCultureIgnoreCase).ToList();
         }
@@ -84,7 +94,7 @@ namespace Liveleek {
             if(text.Length>40) text=text.Substring(0,40).Trim();
             return text.Length==0 ? "My mods" : text;
         }
-        internal void Save(ModProfile p) { lock(gate) Install.Write(Path.Combine(ProfileFolder(p.Id),"profile.json"),new JsonCodec().Serialize(p)); }
+        internal void Save(ModProfile p) { lock(gate) lock(profileFiles) Install.Write(Path.Combine(ProfileFolder(p.Id),"profile.json"),new JsonCodec().Serialize(p)); }
         /// Changes the profile as it is on disk now, so two changes at once both hold.
         internal ModProfile Change(string id,Action<ModProfile> change) { lock(gate) { var p=Profile(id); change(p); Save(p); return p; } }
         internal ModProfile Create(string name) {
@@ -235,7 +245,9 @@ namespace Liveleek {
         /// Removes library versions no profile names, now or as the one to go back to. They can be downloaded again.
         internal void Tidy() {
             lock(gate) {
-                var used=new HashSet<string>(Profiles().SelectMany(p=>p.Mods).SelectMany(x=>new[]{x.Version,x.Previous}.Where(v=>!String.IsNullOrEmpty(v)).Select(v=>x.Id+"|"+v)),StringComparer.Ordinal);
+                // A profile that cannot be read may still name them: nothing is removed.
+                var profiles=Profiles(out bool every); if(!every) return;
+                var used=new HashSet<string>(profiles.SelectMany(p=>p.Mods).SelectMany(x=>new[]{x.Version,x.Previous}.Where(v=>!String.IsNullOrEmpty(v)).Select(v=>x.Id+"|"+v)),StringComparer.Ordinal);
                 if(Directory.Exists(LibraryRoot)) foreach(string mod in Directory.GetDirectories(LibraryRoot).Select(Path.GetFileName).Where(ModCatalog.SafeId))
                     foreach(string version in Versions(mod)) if(!used.Contains(mod+"|"+version)) { string folder=LibraryFolder(mod,version); read.Remove(folder); Clear(folder); }
             }

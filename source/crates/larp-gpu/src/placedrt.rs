@@ -392,7 +392,7 @@ impl Init {
                 .Reset(&self.allocator, None::<&ID3D12PipelineState>)?;
             record(&self.list);
             self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            crate::queues::run(&self.queue, &[Some(self.list.cast()?)]);
             self.value += 1;
             // A null event: returns once the fence has the value. (A removed
             // device reports u64::MAX.)

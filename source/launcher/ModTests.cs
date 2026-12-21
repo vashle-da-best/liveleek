@@ -38,6 +38,8 @@ namespace Liveleek {
             Require(places(lay("g","vise",new[]{"pack.id/mod.json","pack.id/scripts/x.luau","pack.id/scripts/kit/y.luau"}))=="packages/pack.id/mod.json|packages/pack.id/scripts/kit/y.luau|packages/pack.id/scripts/x.luau","a VISE package");
             Require(places(lay("h","",new[]{"radio/winmm.dll","radio/radio_style.ini"}))=="radio_style.ini|winmm.dll","a stand-in DLL");
             Require(places(lay("i","",new[]{"for-CNF/winmm.dll","for-Darner/mod.dll","source/src/lib.rs"}))=="winmm.dll","one build of several");
+            Require(places(lay("j","",new[]{"a-vodka/winmm.dll","b-larp/winmm.dll","b-larp/x.ini"}))=="winmm.dll|x.ini","this launcher's build is not chosen first");
+            Require(places(lay("k","",new[]{"hid.dll","settings.ini"}))=="hid.dll|settings.ini","a stand-in the runtime loads went elsewhere");
             Require(places(lay(ModLayout.Vise,"",new[]{"VISE/vise_core.dll","VISE/xinput1_4.dll","VISE/vise.ini","VISE/profiles/1.json","VISE/plugins/vise-luau.asi","VISE/README.md"}))=="plugins/vise-luau.asi|profiles/1.json|vise.ini|vise_core.dll|xinput1_4.dll","VISE itself");
             foreach(var refused in new[]{new[]{"Setup.exe","files/x.dll"},new[]{"install.ps1","install.cmd"},new[]{"App/App.exe","App/WebView2Loader.dll"},new[]{"notes.txt"}})
                 Require(ModLayout.Arrange("z",refused,_=>null).Refused!=null,"taken: "+refused[0]);
@@ -145,6 +147,13 @@ namespace Liveleek {
             Require(File.ReadAllText(Path.Combine(mods.Store.Live(copy.Id),"mods","Menu","settings.ini"))=="key=F9 mine" && mods.Store.Profile(copy.Id).Name=="Race night","a duplicate lost settings or its name.");
             File.WriteAllText(at("load-report.json"),"{\"done\":false,\"files\":[{\"file\":\"mods/ViceHook.dll\",\"state\":\"loaded\"},{\"file\":\"mods/Menu.asi\",\"state\":\"loading\"}]}");
             Require(view().GetProperty("installed").EnumerateArray().Single(x=>x.GetProperty("id").GetString()=="menu").GetProperty("problem").GetString().Contains("closed while"),"the mod that ended the game is not named.");
+            // The page reads profiles while the worker writes them, and one that cannot be read keeps its mods' files.
+            var writing=System.Threading.Tasks.Task.Run(()=>{ for(int i=0;i<150;i++) mods.Store.Change(id,x=>x.Find("menu").Previous=i%2==0?"v1.0":null); });
+            while(!writing.IsCompleted) Require(mods.Store.Profiles().Count==4,"a profile vanished while it was saved.");
+            writing.Wait(); string damaged=Path.Combine(mods.Store.ProfileFolder(id),"profile.json"), whole=File.ReadAllText(damaged);
+            foreach(var other in mods.Store.Profiles().Where(x=>x.Id!=id)) mods.Store.Change(other.Id,x=>x.Mods.Clear());
+            File.WriteAllText(damaged,"{"); mods.Store.Tidy(); File.WriteAllText(damaged,whole);
+            Require(mods.Store.Library("menu","v1.1")!=null,"a damaged profile cost its mods' files.");
             // ReShade comes as a setup program with a zip at its end; it is unpacked, never run.
             string setup=Path.Combine(root,"setup.exe"); File.WriteAllBytes(setup,Encoding.ASCII.GetBytes("MZ stub PK\u0003\u0004 not yet ").Concat(Zip(("ReShade32.dll","32"),("ReShade64.dll","64"))).ToArray());
             var reshade=mods.Catalog.Find("reshade"); var inside=ModCatalog.Unpack(setup,Path.Combine(root,"setup"),CancellationToken.None);

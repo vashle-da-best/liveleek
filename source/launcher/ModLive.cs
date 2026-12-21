@@ -72,8 +72,10 @@ namespace Liveleek {
                             }
                         }
                         Directory.CreateDirectory(Path.GetDirectoryName(file));
-                        if(File.Exists(file)) File.Delete(file);
                         bool link=Linked.Contains(Path.GetExtension(pair.Key));
+                        // A settings file made there before the mod shipped one is the player's: kept.
+                        if(old==null && !link && File.Exists(file)) MoveTo(file,kept);
+                        if(File.Exists(file)) File.Delete(file);
                         // A copy when the disk has no hard links (exFAT).
                         if(!(link && CreateHardLinkW(file,from,IntPtr.Zero))) File.Copy(from,file,true);
                         if(!link) File.SetAttributes(file,FileAttributes.Normal);

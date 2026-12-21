@@ -15,3 +15,11 @@ Create separate profiles for different sets of mods. The profile menu lets you r
 Close the game before switching profiles or changing the global Mods switch. A profile's files are prepared at launch. If something fails to load, check the message in **My mods** and the profile's `load-report.json` when available.
 
 Only install mods you trust. Compatibility reports come from players and do not guarantee that a particular combination will work.
+
+## Where the mods come from
+
+The list, its likes and its compatibility reports are indexed from [PortWatch](https://portwatch-vi.xyz/mods/). Launchers are left out, and Liveleek adds ReShade and its standard effects. Files are downloaded straight from each mod's own project page, and ReShade from reshade.me. Liveleek does not make, host or review them.
+
+## Mods that draw over the game
+
+VISE turns its drawing off where it finds a frame generator. Liveleek's own frame generation keeps working, so it sets `frame_gen_compat = off` in the profile's `vise.ini` when the game starts. Write `safe` there yourself if you would rather have no mod drawing.

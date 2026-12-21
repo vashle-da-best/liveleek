@@ -114,7 +114,8 @@ namespace Liveleek {
         internal string Refused;
 
         internal const string Vise="vise", ReShade="reshade";
-        internal static readonly string[] Proxies={"dxgi.dll","version.dll","winmm.dll","dinput8.dll","winhttp.dll","xinput1_4.dll"};
+        /// The names the runtime loads from the profile's folder: PROXIES in apps/larp/src/mod_profile.rs.
+        internal static readonly string[] Proxies={"dxgi.dll","d3d12.dll","d3d11.dll","version.dll","winmm.dll","dinput8.dll","dsound.dll","winhttp.dll","wininet.dll","hid.dll","xinput1_4.dll","xinput1_3.dll","xinput9_1_0.dll"};
         static readonly string[] Anchors={"mods","plugins","scripts","packages","profiles","reshade-shaders"};
         /// Folders of a release that are not the mod: its source, documentation, tools and setup.
         static readonly HashSet<string> NotTheMod=new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
@@ -194,6 +195,13 @@ namespace Liveleek {
             return true;
         }
 
+        /// Which of several builds in one release: 0 for a folder named after this family of
+        /// launchers, 1 for no name, 2 for one named after another launcher.
+        static int Build(string folder) {
+            if(Regex.IsMatch(folder,"(?i)(^|[^a-z])(larp|larpcity|cnf|liveleek)([^a-z]|$)")) return 0;
+            return Regex.IsMatch(folder,"(?i)victory|darner|foxhound|pengvin|kelvaroq|revive|(^|[^a-z])vodka([^a-z]|$)") ? 2 : 1;
+        }
+
         static string CommonTop(List<string> files) {
             string top="";
             while(true) {
@@ -225,7 +233,7 @@ namespace Liveleek {
                 return first=="scripts" || first=="packages" ? e==".luau" : first=="mods" || first=="plugins" ? e==".asi" || e==".dll" : first=="reshade-shaders" && (e==".fx" || e==".fxh");
             };
             var roots=files.Where(carries).Select(AnchorPrefix).Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(x=>x.Length==0 ? 0 : x.Split('/').Length).ThenBy(x=>x,StringComparer.OrdinalIgnoreCase).ToList();
+                .OrderBy(Build).ThenBy(x=>x.Length==0 ? 0 : x.Split('/').Length).ThenBy(x=>x,StringComparer.OrdinalIgnoreCase).ToList();
             if(roots.Count>0) {
                 string root=roots[0];
                 foreach(string file in files) {
@@ -250,8 +258,7 @@ namespace Liveleek {
             if(found.Count==0) return;
             var asi=found.Where(x=>Ext(x)!=".dll").ToList();
             var from=asi.Count>0 ? asi : found;
-            int depth=from.Min(x=>x.Split('/').Length);
-            string home=Folder(from.Where(x=>x.Split('/').Length==depth).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase).First());
+            string home=from.Select(Folder).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(Build).ThenBy(x=>x.Length==0 ? 0 : x.Split('/').Length).ThenBy(x=>x,StringComparer.OrdinalIgnoreCase).First();
             var here=from.Where(x=>Folder(x).Equals(home,StringComparison.OrdinalIgnoreCase)).ToList();
             // Only DLLs, with a program at that level or above it: the DLLs are the program's.
             if(asi.Count==0 && !here.Any(x=>IsProxy(Name(x))) && files.Any(x=>Ext(x)==".exe" && (Folder(x).Equals(home,StringComparison.OrdinalIgnoreCase) || Under(home,Folder(x))))) return;

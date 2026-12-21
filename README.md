@@ -2,17 +2,17 @@
 
 <p align="center"><img src="Liveleek-logo.png" alt="Liveleek" width="560"></p>
 
-Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.52.bunny**.
+Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.54.bunny**.
 
-[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.52.bunny.md) · [Runtime options](docs/environment-variables.md)
+[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.54.bunny.md) · [Runtime options](docs/environment-variables.md)
 
 Join the [Fluxer community](https://fluxer.gg/OA2xEDKf).
 
 ## What's new
 
-- **Mods page.** Discover catalog entries, inspect versions and player reports, manage enabled mods, update or repair files and share profiles with codes. See the [Mods guide](docs/mods.md).
-- **Separate mod profiles.** Create and duplicate sets for different play sessions. The global Mods switch can disable loading while keeping profiles intact.
-- **Runtime and launcher improvements.** This release carries forward the ray tracing, shader, streaming, frame generation and memory work since 1.3.43. See the [release notes](RELEASE-NOTES-1.3.52.bunny.md) for defaults and limits.
+- **Mod menus and HUD with frame generation on.** What mods draw through VISE, such as an emote wheel, is now visible while DLSS frame generation runs. See the [release notes](RELEASE-NOTES-1.3.54.bunny.md).
+- **Mods page fixes.** Profiles, ReShade and mods with several builds install and save more reliably, and Discover says where its mods are indexed from. See the [Mods guide](docs/mods.md).
+- **Separate mod profiles.** Create, duplicate and share sets of mods with codes. The global Mods switch can disable loading while keeping profiles intact.
 
 ## First run
 
@@ -45,7 +45,7 @@ Close the game and use **Updates → Apply update** with the UPDATE ZIP and its 
 
 Liveleek is based on LarpCity, descended from VIctory and CNF's larp. See [source identity](SOURCE-COMMIT.txt), [upstream notes](README-LarpCity.md), [source audit](docs/vodka-source-audit.md) and [license](LICENSE). The source is under `source/`.
 
-For a Windows build, install Rust 1.98.1, Visual Studio C++ Build Tools and the Windows SDK. Set `$env:LARP_BUILD = '1.3.52.bunny'` and run `cargo build --release -p larp` from the Rust workspace. The launcher and Setup use the .NET SDK. See `source/launcher/Build.ps1` and `source/installer/Build.ps1`.
+For a Windows build, install Rust 1.98.1, Visual Studio C++ Build Tools and the Windows SDK. Set `$env:LARP_BUILD = '1.3.54.bunny'` and run `cargo build --release -p larp` from the Rust workspace. The launcher and Setup use the .NET SDK. See `source/launcher/Build.ps1` and `source/installer/Build.ps1`.
 
 ## Research credits
 

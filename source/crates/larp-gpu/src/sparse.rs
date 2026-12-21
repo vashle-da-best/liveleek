@@ -801,7 +801,7 @@ impl Moves {
         }
         update(queue, &mut scratch_maps);
         // SAFETY: a closed list of ours.
-        unsafe { queue.ExecuteCommandLists(&[Some(list.clone())]) };
+        unsafe { crate::queues::run(queue, &[Some(list.clone())]) };
         let mut chunks: Vec<Op> =
             self.moves.iter().map(|m| Op { resource: m.resource.clone(), tile: m.tile, tiles: m.tiles, heap: m.heap.clone() }).collect();
         update(queue, &mut chunks);

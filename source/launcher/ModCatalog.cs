@@ -13,13 +13,12 @@ using System.Threading;
 namespace Liveleek {
     /// One mod of the catalog.
     internal sealed class CatalogMod {
-        internal string Id, Name, Repo, Forge, Category, Description, Lead, Image, Avatar, Licence, Homepage, Latest, LatestAt, Page;
+        internal string Id="", Name="", Repo="", Forge="", Category="", Description="", Lead="", Image="", Avatar="", Licence="", Homepage="", Latest="", LatestAt="", Page="", Listed="";
         internal List<string> Also=new List<string>(), Topics=new List<string>();
         /// (build name, says it works, reports)
         internal List<(string Build,string Name,int Yes,int Reports)> Works=new List<(string,string,int,int)>();
         internal int Likes, Stars;
         internal double Trending;
-        internal string Listed;
         internal bool Archived;
         /// The branch whose newest commit is the version, for one without releases; null otherwise.
         internal string Branch => Forge.StartsWith("branch:",StringComparison.Ordinal) ? Forge.Substring(7) : null;
@@ -38,6 +37,8 @@ namespace Liveleek {
     /// SHA-256 matched the one asked for.
     internal sealed class ModCatalog {
         const string Feed="https://portwatch-vi.xyz/data/mods.json";
+        /// The list as people read it, named on the Mods page.
+        internal const string Page="https://portwatch-vi.xyz/mods/";
         const string RecipesUrl="https://raw.githubusercontent.com/"+AutoUpdate.Repository+"/main/mod-recipes.json";
         internal const long LargestDownload=4L<<30;
         const int LargestFeed=64<<20;

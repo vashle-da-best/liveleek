@@ -4172,3 +4172,310 @@ mod fg_queue_tests {
         }
     }
 }
+
+/// NGX's frame generation while a mod draws over the game the way VISE does:
+/// `Present`, `Present1` and `ExecuteCommandLists` replaced in the tables that
+/// every swap chain and queue of the process shares.
+///
+/// VISE leaves those tables alone where it finds frame generation, since
+/// Streamline's (VODKA's) turns itself off when they are changed, and then
+/// draws nothing at all. Ours asks NGX itself and presents through a plain
+/// swap chain; this is what says it may be told to draw (`apps/larp`
+/// `mod_vise`).
+#[cfg(test)]
+mod mod_overlay_tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4,
+    };
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+    use windows::core::{HRESULT, w};
+
+    type Present = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
+    type Execute = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+
+    static REAL_PRESENT: OnceLock<Present> = OnceLock::new();
+    static REAL_EXECUTE: OnceLock<Execute> = OnceLock::new();
+    static PRESENTS: AtomicU32 = AtomicU32::new(0);
+    /// The queues the hook saw, in order.
+    static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn present(this: *mut c_void, interval: u32, flags: u32) -> HRESULT {
+        PRESENTS.fetch_add(1, Relaxed);
+        // SAFETY: the function this one stands in for.
+        unsafe { REAL_PRESENT.get().unwrap()(this, interval, flags) }
+    }
+
+    unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *mut c_void) {
+        SEEN.lock().unwrap().push(this as usize);
+        // SAFETY: the function this one stands in for.
+        unsafe { REAL_EXECUTE.get().unwrap()(this, count, lists) }
+    }
+
+    /// Replaces entry `slot` of `object`'s table for the whole process.
+    unsafe fn replace(object: *mut c_void, slot: usize, with: usize) -> usize {
+        // SAFETY: a live COM object's table, writable while it is changed.
+        unsafe {
+            let entry = (*object.cast::<*mut usize>()).add(slot);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(entry.cast(), 8, PAGE_READWRITE, &mut old), 0, "a writable table");
+            let real = entry.replace(with);
+            VirtualProtect(entry.cast(), 8, old, &mut old);
+            real
+        }
+    }
+
+    fn picture(size: [u32; 2], format: DXGI_FORMAT, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        texture(
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                    | windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            },
+            state,
+        )
+        .expect("a texture")
+    }
+
+    fn wait(fence: &ID3D12Fence, value: u64) {
+        let until = Instant::now() + Duration::from_secs(20);
+        // SAFETY: our fence.
+        while unsafe { fence.GetCompletedValue() } < value {
+            assert!(Instant::now() < until, "the card did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    #[ignore = "an NVIDIA card with DLSS-G: LARP_DLSS_PATH=<folder of nvngx_dlssg.dll>; run by name"]
+    fn dlss_generates_while_a_mod_holds_the_shared_tables() {
+        const RENDER: [u32; 2] = [640, 360];
+        const SHOWN: [u32; 2] = [1280, 720];
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let host = crate::host::host().expect("the host device");
+        // SAFETY: plain D3D12 and DXGI calls on objects this test makes and
+        // keeps until the card has finished with them.
+        unsafe {
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!("larp test"), WS_OVERLAPPEDWINDOW, 0, 0, 1280, 720, None, None, None, None,
+            )
+            .expect("a window");
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            let queue: windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_QUEUE_DESC::default())
+                .expect("a queue");
+            let chain: IDXGISwapChain3 = factory
+                .CreateSwapChainForHwnd(
+                    &queue,
+                    window,
+                    &DXGI_SWAP_CHAIN_DESC1 {
+                        Width: SHOWN[0],
+                        Height: SHOWN[1],
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        BufferCount: 3,
+                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .expect("a swap chain")
+                .cast()
+                .expect("a swap chain");
+
+            // As VISE: before the generator is loaded, and kept for the run.
+            let _ = REAL_PRESENT.set(std::mem::transmute::<usize, Present>(replace(chain.as_raw(), 8, present as *const () as usize)));
+            let _ = REAL_EXECUTE.set(std::mem::transmute::<usize, Execute>(replace(queue.as_raw(), 10, execute as *const () as usize)));
+
+            println!("{}", crate::dlss::prepare().expect("DLSS"));
+            let count = std::env::var("LARP_TEST_FG").ok().and_then(|v| v.parse().ok()).unwrap_or(3u32);
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let made = (SHOWN[0], SHOWN[1], format.0);
+            let feature = make_ngx(&list, made, RENDER, true).expect("NGX makes the feature with the tables changed");
+            let ngx = crate::dlss::ngx().unwrap();
+
+            let target = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_RENDER_TARGET;
+            let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            let pictures = Pictures {
+                kept: picture(SHOWN, format, read),
+                generated: (0..count).map(|_| picture(SHOWN, format, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).collect(),
+                over: Vec::new(),
+                made_for: made,
+                over_for: Vec::new(),
+            };
+            let camera = Camera {
+                matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+                near: 0.1,
+                far: 1000.0,
+                fov_degrees: 60.0,
+                aspect: 16.0 / 9.0,
+            };
+            let copies = Arc::new(InputCopies {
+                depth: picture(RENDER, DXGI_FORMAT_R32_FLOAT, read),
+                vectors: picture(RENDER, DXGI_FORMAT_R16G16_FLOAT, read),
+                made_for: [(640, 360, DXGI_FORMAT_R32_FLOAT.0), (640, 360, DXGI_FORMAT_R16G16_FLOAT.0)],
+            });
+            let inputs = Inputs {
+                copies: copies.clone(),
+                render: RENDER,
+                vectors_size: RENDER,
+                vectors_scale: [1.0, 1.0],
+                jitter: [0.0, 0.0],
+                reset: false,
+                planes: [0.1, 1000.0],
+                fov: 60f32.to_radians(),
+                depth_inverted: true,
+                vectors_jittered: false,
+                vectors_at_output: false,
+                camera: None,
+            };
+            let view = View::of(&camera, &inputs).expect("a camera");
+            let same = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+
+            let heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step = host.device.GetDescriptorHandleIncrementSize(windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            let first = heap.GetCPUDescriptorHandleForHeapStart();
+            let at = |i: usize| windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + i * step as usize };
+            let filled = [&pictures.kept, &copies.depth, &copies.vectors];
+            for (i, texture) in filled.into_iter().enumerate() {
+                host.device.CreateRenderTargetView(texture, None, at(i));
+            }
+            // A picture all of one colour that does not move: so is what is
+            // generated between two of them.
+            const COLOUR: [f32; 4] = [0.8, 0.4, 0.2, 1.0];
+            let mut value = 0;
+            let mut results = Vec::new();
+            for frame in 0..4 {
+                if frame != 0 {
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                }
+                for texture in filled {
+                    list.ResourceBarrier(&[transition(texture, read, target)]);
+                }
+                list.ClearRenderTargetView(at(0), &COLOUR, None);
+                list.ClearRenderTargetView(at(1), &[0.01; 4], None);
+                list.ClearRenderTargetView(at(2), &[0.0; 4], None);
+                for texture in filled {
+                    list.ResourceBarrier(&[transition(texture, target, read)]);
+                }
+                for index in 1..=count {
+                    let e = Evaluation {
+                        feature: &feature, pictures: &pictures, inputs: &inputs, view: &view, clip_to_earlier: same,
+                        earlier_to_clip: same, reset: frame == 0, count, hudless: None,
+                    };
+                    results.push(evaluate(&list, &e, index));
+                }
+                list.Close().unwrap();
+                crate::queues::run(&queue, &[Some(list.cast().unwrap())]);
+                value += 1;
+                queue.Signal(&fence, value).unwrap();
+                wait(&fence, value);
+                chain.Present(0, DXGI_PRESENT(0)).ok().unwrap();
+            }
+            println!("evaluations {}: {}", results.len(), results.iter().map(|&r| result_text(r)).collect::<Vec<_>>().join(", "));
+            assert!(results.iter().all(|&r| succeeded(r)), "an evaluation was refused");
+            assert_eq!(PRESENTS.load(Relaxed), 4, "the mod's Present saw every present");
+
+            // The generated pictures, read back.
+            use windows::Win32::Graphics::Direct3D12::*;
+            let row = (SHOWN[0] * 4).next_multiple_of(256);
+            let mut back: Option<ID3D12Resource> = None;
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: u64::from(row * SHOWN[1] * count),
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .unwrap();
+            let back = back.unwrap();
+            allocator.Reset().unwrap();
+            list.Reset(&allocator, None).unwrap();
+            for (i, texture) in pictures.generated.iter().enumerate() {
+                list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: i as u64 * u64::from(row * SHOWN[1]),
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: SHOWN[0], Height: SHOWN[1], Depth: 1, RowPitch: row },
+                        },
+                    },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            list.Close().unwrap();
+            // Seen: this queue stands for the presents' here.
+            SEEN.lock().unwrap().clear();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            assert_eq!(*SEEN.lock().unwrap(), [queue.as_raw() as usize]);
+            value += 1;
+            queue.Signal(&fence, value).unwrap();
+            wait(&fence, value);
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            for i in 0..count as usize {
+                let middle = i * (row * SHOWN[1]) as usize + (row * SHOWN[1] / 2) as usize + SHOWN[0] as usize * 2;
+                let pixel = std::slice::from_raw_parts(data.cast::<u8>().add(middle), 3);
+                println!("generated {}: {pixel:?}", i + 1);
+                assert!(pixel.iter().zip([204u8, 102, 51]).all(|(a, b)| a.abs_diff(b) <= 4), "not the picture: {pixel:?}");
+            }
+
+            // The host's own queue is not among those the mod sees.
+            SEEN.lock().unwrap().clear();
+            allocator.Reset().unwrap();
+            list.Reset(&allocator, None).unwrap();
+            list.Close().unwrap();
+            host.run_own(&list, &fence, value + 1).unwrap();
+            wait(&fence, value + 1);
+            assert!(SEEN.lock().unwrap().is_empty(), "the mod saw the graphics queue");
+            host.run_on_present_queue(&list, None, &fence, value + 2).unwrap();
+            wait(&fence, value + 2);
+            assert_eq!(SEEN.lock().unwrap().len(), 1, "the mod did not see the presents' queue");
+
+            (ngx.release)(feature.handle as *mut c_void);
+            let _ = DestroyWindow(window);
+        }
+    }
+}

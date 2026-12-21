@@ -665,7 +665,7 @@ pub(crate) fn send(queued: &[Queued], heap: &ID3D12Resource) -> bool {
             }
             let _zone = larp_tracy::zone!("heap scatter: close and execute");
             list.Close()?;
-            scatter.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            crate::queues::run(&scatter.queue, &[Some(list.cast()?)]);
             scatter.queue.Signal(&scatter.fence, signal_value)?;
             Ok(())
         })

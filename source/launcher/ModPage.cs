@@ -45,6 +45,7 @@ namespace Liveleek {
                 case "folder":
                     string live=Mods.Store.LiveFor(profile.ModProfile) ?? throw new InvalidOperationException("Choose a profile first.");
                     Directory.CreateDirectory(live); Process.Start(new ProcessStartInfo(live) { UseShellExecute=true })?.Dispose(); break;
+                case "source": Process.Start(new ProcessStartInfo(ModCatalog.Page) { UseShellExecute=true })?.Dispose(); break;
                 case "web":
                     var mod=Mods.Catalog.Find(id);
                     if(mod==null || !Uri.TryCreate(mod.Page,UriKind.Absolute,out var link) || link.Scheme!=Uri.UriSchemeHttps) throw new InvalidOperationException("This mod has no page.");

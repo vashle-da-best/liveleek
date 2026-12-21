@@ -1,10 +1,10 @@
-Liveleek 1.3.52.bunny source snapshot
+Liveleek 1.3.54.bunny source snapshot
 
-Runtime source commit: f39e74d85c90fbd4e861e2ac80ec558bc26a0081
-Runtime SHA-256: 754ca69492294f4bf738bd02b38db4f6b85bf96e39f9ad7e55c8c7af73eb6564
-Compat runtime (any x86-64) SHA-256: 000a428441c4cf6dff59cc1ce66ebe5d4b7aeba2f90121611fa6d7dac24180aa
-Launcher SHA-256: b806eef94817a0fd3c279af1cfbea275adb21ba9143ee2b83cb41fd16d539788
+Runtime source commit: d8775726af6f56b39998eccb1a27521b75f92de5
+Runtime SHA-256: 0c3c87a6711051346d1e69daa8737671539d0434f3c41810f9b740d28ef553b4
+Compat runtime (any x86-64) SHA-256: 2a1c0b04f992de0a317c03ab1c45081af92694217a39b991e8ee1ca7df92b68e
+Launcher SHA-256: 03d4532226c1b8882b1fed698c55c756d06643c123b1a184bcb5494919811cba
 Compiled shader-replace files: 275
 
-Runtime source is the working tree based on the commit above, including the 1.3.52 changes.
-Setup SHA-256: 2f58ca45cb0e943d871f17bfdf19c762e90b061981ee32ec0139fd1df7f7b720
+Runtime source is the working tree based on the commit above, including the 1.3.54 changes.
+Setup SHA-256: f285303a0dc9b18d58621bfdc0928451914939ccb31a9fd4ba41f2a453e1e857
