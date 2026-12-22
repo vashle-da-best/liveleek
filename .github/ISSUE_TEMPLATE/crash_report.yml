@@ -1,0 +1,29 @@
+name: Crash Report
+description: The game closed by itself, froze or did not start. Paste the report the launcher made, or describe it.
+title: "[Crash]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **If Liveleek showed you a crash window**, use its GitHub button. It copies the report, and you paste it below with Ctrl+V.
+
+        **If it did not**, write what happened, your graphics card, your Liveleek version, and the last lines of the log if you have them.
+
+        Everything here is public. Please read the text before you post it and remove anything private.
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Crash report
+      description: Paste the launcher's report here, or describe the crash in your own words.
+    validations:
+      required: true
+
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Optional. For example mods, a recent driver update, or a screenshot.
+    validations:
+      required: false
