@@ -577,6 +577,9 @@ fn merges() -> bool {
 
 /// Reads one merged disk read served, and the requests in them.
 static MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Source bytes of requests merged reads left out, their results being held ([`held`]); one let
+/// go before its turn is counted and read all the same.
+static HELD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Disk reads issued for file requests, merged ones included.
 static FILE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -957,11 +960,56 @@ fn finished(scheduler: &'static Scheduler, job: &Job, result: Result<(), HRESULT
     scheduler.finished.notify_all();
 }
 
+/// `LARP_DSTORAGE_MERGE_HELD=0`: a merged read covers every request of its run, those whose
+/// results the caches hold as well, as before 1.3.59.
+fn skips_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DSTORAGE_MERGE_HELD").is_none_or(|v| v != "0");
+        tracing::info!(on, "dstorage: merged reads leave out what the caches hold (LARP_DSTORAGE_MERGE_HELD)");
+        on
+    })
+}
+
+/// Whether `request`'s result is in the RAM cache or the store.
+fn held(request: &Request) -> bool {
+    // What [`execute`] refuses may name no file, or one given back since: it is not looked at.
+    if request.options == 0 || request.options & !(ZLIB | BCPACK) != 0 || request.source.is_null() {
+        return false;
+    }
+    let Some(file) = file_id(request) else { return false };
+    match request.options {
+        o if o & BCPACK == 0 => ram::on() && ram::holds(&store::Key::of(file, request)),
+        _ => !store::check() && store::holds(request, file),
+    }
+}
+
+/// From the first request of a run that is not held to the last, if any.
+fn to_read(held: impl Iterator<Item = bool>) -> Option<std::ops::Range<usize>> {
+    let mut wanted = None;
+    for (i, held) in held.enumerate() {
+        if !held {
+            wanted = Some(wanted.map_or(i, |w: std::ops::Range<usize>| w.start)..i + 1);
+        }
+    }
+    wanted
+}
+
 /// Runs `jobs` (one, or reads that continue each other in one file, [`Lanes::start_merged`]):
 /// the span they read comes off the disk in one read, which their own reads are then served from
 /// ([`read_from`]). A span that does not read leaves each to read on its own.
 fn run_merged(scheduler: &'static Scheduler, jobs: &mut [Job]) {
-    if jobs.len() > 1 {
+    // Those whose results are held already read nothing ([`held`]): the span is of the others.
+    // One let go before its turn reads on its own ([`read_from`]).
+    let several = jobs.len() > 1;
+    let wanted = if several { to_read(jobs.iter().map(|j| skips_held() && held(&j.request))) } else { None };
+    if several {
+        let bytes = |jobs: &[Job]| jobs.iter().map(|j| u64::from(j.request.source_size)).sum::<u64>();
+        HELD_BYTES.fetch_add(bytes(jobs) - wanted.clone().map_or(0, |w| bytes(&jobs[w])), Ordering::Relaxed);
+    }
+    if let Some(jobs) = wanted.map(|w| &jobs[w])
+        && jobs.len() > 1
+    {
         let (first, last) = (&jobs[0].request, &jobs[jobs.len() - 1].request);
         let start = first.offset;
         let mut span = vec![0; (last.offset + u64::from(last.source_size) - start) as usize];
@@ -1054,6 +1102,7 @@ fn say_merges() {
         disk_reads = reads,
         served_by_merged_reads = served,
         merged_disk_reads = merged,
+        left_out_mb = HELD_BYTES.load(Ordering::Relaxed) >> 20,
         "dstorage: disk reads since the start, the requests merged disk reads served, and those merged reads"
     );
     ram::report();
@@ -3220,6 +3269,16 @@ mod merge_tests {
     }
 
     #[test]
+    fn a_merged_read_covers_from_the_first_request_not_held_to_the_last() {
+        let of = |held: &[u8]| to_read(held.iter().map(|h| *h == 1));
+        assert_eq!(of(&[1, 1, 1]), None);
+        assert_eq!(of(&[0, 0, 0]), Some(0..3));
+        assert_eq!(of(&[1, 0, 1, 0, 1]), Some(1..4));
+        assert_eq!(of(&[1, 1, 0]), Some(2..3));
+        assert_eq!(of(&[]), None);
+    }
+
+    #[test]
     fn a_request_inside_a_merged_span_gets_exactly_its_own_bytes() {
         // The span: 256 bytes of file A from offset 1000, byte i holding i.
         let span_start = 1000;
@@ -3231,6 +3290,41 @@ mod merge_tests {
         let expected: Vec<u8> = (16..24).collect();
         assert_eq!(out.as_slice(), expected.as_slice());
         SPAN.set(None);
+    }
+
+    #[test]
+    fn a_request_execute_refuses_is_never_held_nor_looked_at() {
+        // `FILE_A` is no file: looking at it would fault.
+        let mut pages = file_read(FILE_A, 0, READ_BYTES);
+        pages.options |= PAGE_DESTINATION | ZLIB;
+        assert!(!held(&pages));
+        let mut nothing = file_read(FILE_A, 0, READ_BYTES);
+        nothing.options |= ZLIB;
+        nothing.source = std::ptr::null_mut();
+        assert!(!held(&nothing));
+        let mut plain = file_read(FILE_A, 0, READ_BYTES);
+        plain.options = 0;
+        assert!(!held(&plain));
+    }
+
+    #[test]
+    fn a_request_not_wholly_inside_the_span_reads_its_own_bytes_from_the_file() {
+        let bytes: Vec<u8> = (0..4096_u32).map(|i| (i * 7 + i / 256) as u8).collect();
+        let path = std::env::temp_dir().join(format!("larp-span-{}.bin", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let file = open_file_for_test(&path);
+        // The span says other bytes than the file, so who answered can be told.
+        SPAN.set(Some((file as usize, 1000, vec![0xEE; 1000])));
+        for (at, len, from_span) in [(0, 64, false), (990, 20, false), (1000, 1000, true), (1990, 20, false), (3000, 96, false)] {
+            let mut request = file_read(FILE_A, at as u64, len as u32);
+            request.source = file.cast();
+            let mut out = vec![0; len];
+            assert_eq!(read_from(&request, &mut out), Ok(len));
+            assert!(if from_span { out.iter().all(|b| *b == 0xEE) } else { out == bytes[at..at + len] }, "at {at}");
+        }
+        SPAN.set(None);
+        release(file);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn open_file_for_test(path: &std::path::Path) -> *mut Instance<File> {

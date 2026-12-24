@@ -423,7 +423,18 @@ namespace Liveleek {
             foreach(string advice in shown.Advice.Reverse()) Controls.Add(words("- "+advice));
             Controls.Add(words(shown.Reason)); var first=words(shown.What); first.Font=Theme.Font(12,true); Controls.Add(first);
             Controls.Add(note); Controls.Add(buttons);
-            FormClosed+=(s,e)=>launcher.CrashAct("close",false,null,null);
+            Theme.Fit(this);
+            FormClosed+=(s,e)=>launcher?.CrashAct("close",false,null,null);
+        }
+        /// `--preview <picture> CrashReport150`: with a made-up report, as on a screen with 150 % scaling.
+        internal static void Preview(string path) {
+            var shown=new CrashShown { Id="sample", What="The game stopped by itself", Reason="The graphics card stopped answering, and Windows restarted its driver (0x887A0006).",
+                Advice=new[]{ "Update the graphics driver, or go back one version if this began with an update.", "Take off any overclock of the graphics card or its memory, then play again for a while and see whether it comes back." }, Full="Liveleek "+BuildIdentity.Version+"\n\nWhat happened: a sample.\nLog:\nline 1\nline 2", Short="A sample." };
+            using(var window=new CrashWindow(null,shown)) {
+                window.StartPosition=FormStartPosition.Manual; window.ShowInTaskbar=false; window.Location=new Point(-20000,-20000);
+                window.Show(); Application.DoEvents();
+                using(var image=new Bitmap(window.Width,window.Height)) { window.DrawToBitmap(image,new Rectangle(Point.Empty,window.Size)); image.Save(path); }
+            }
         }
         static string Show(string text) { return text.Replace("\r\n","\n").Replace("\n",Environment.NewLine); }
     }

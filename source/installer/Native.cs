@@ -110,6 +110,19 @@ namespace LiveleekSetup {
             } finally { Marshal.FinalReleaseComObject(shell); }
         }
 
+        // ---- The scaling of the screen at a point (Windows 8.1 and later) ----
+        [StructLayout(LayoutKind.Sequential)] struct Point32 { public int X, Y; }
+        [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point32 at, uint otherwise);
+        [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+        internal static float DpiAt(System.Drawing.Point at) {
+            try { if (GetDpiForMonitor(MonitorFromPoint(new Point32 { X = at.X, Y = at.Y }, 2), 0, out uint x, out uint _) == 0 && x > 0) return x; }
+            catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
+            using (var g = System.Drawing.Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX;
+        }
+        internal static System.Drawing.Rectangle RectAt(IntPtr rect) {
+            return System.Drawing.Rectangle.FromLTRB(Marshal.ReadInt32(rect), Marshal.ReadInt32(rect, 4), Marshal.ReadInt32(rect, 8), Marshal.ReadInt32(rect, 12));
+        }
+
         // ---- Window dragging for the borderless window ----
         [DllImport("user32.dll")] internal static extern bool ReleaseCapture();
         [DllImport("user32.dll")] internal static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);

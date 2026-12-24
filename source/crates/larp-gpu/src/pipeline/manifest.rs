@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 97] = [
+const RUNTIME_ONLY: [&str; 102] = [
     // How the card's time is measured, and when and how frame generation's
     // pictures are made and shown: none of the title's pipelines.
     "LARP_CARD_TIMES_RESOLVE",
@@ -104,6 +104,7 @@ const RUNTIME_ONLY: [&str; 97] = [
     "LARP_RT_OMM_LEVEL",
     "LARP_RT_OMM_STREAM_HDR",
     // Where the opacity bake's view of texture coordinates starts: the bake's input, no title pipeline.
+    "LARP_RT_OMM_PLACED",
     "LARP_RT_OMM_UV_VIEW",
     "LARP_RT_TRIM_LIVE",
     "LARP_GPU_DETILE_SCRATCH_CAP",
@@ -151,6 +152,11 @@ const RUNTIME_ONLY: [&str; 97] = [
     "LARP_DSTORAGE_RAM_CACHE_MB",
     "LARP_DSTORAGE_PRIORITY",
     "LARP_DSTORAGE_MERGE",
+    "LARP_DSTORAGE_MERGE_HELD",
+    "LARP_DSP_REVERB_SPARSE",
+    // Which decoder inflates zlib streams: the same bytes either way.
+    "LARP_INFLATE",
+    "LARP_PIECES_INDEX",
     // What Ray Reconstruction is given: passes of the layer's own
     // (`crate::rrrays`).
     "LARP_RR_RAW_REFLECTIONS",

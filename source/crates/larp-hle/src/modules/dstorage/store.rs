@@ -958,6 +958,15 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     })
 }
 
+/// Whether the store holds the result of `request` (counted nowhere): it need not read its file.
+pub(crate) fn holds(request: &Request, file: &FileId) -> bool {
+    request.options & BCPACK != 0
+        && STATE.load(Acquire) == READY
+        && STORE
+            .get()
+            .is_some_and(|s| s.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&Key::of(file, request)))
+}
+
 /// Per-thread reader handle and reusable scratch buffer for cache hits.
 struct Reader {
     open: Option<(PathBuf, std::fs::File)>,

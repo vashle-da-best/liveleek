@@ -47,7 +47,7 @@ If the game crashes, the launcher opens a window that says why as far as it can 
 
 ## Update or roll back
 
-The launcher checks the latest GitHub release for up to four seconds on startup. **Updates → Get pre-release versions** adds early versions to that check. It is off unless you switch it on. The prompt lets you download and install, skip just that version, or defer. It verifies the **UPDATE** ZIP before applying it and reopening Liveleek. Use **Updates → Check for updates** to check immediately or disable **Check at start** to check manually. A manual alternative is below.
+The launcher checks the latest GitHub release for up to four seconds on startup. After an update it opens what is new once. **Updates** shows whether you have the latest version and lists every public version, newest first: choose one to read its notes. **Updates → Get pre-release versions** adds early versions to that check. It is off unless you switch it on. The prompt lets you download and install, skip just that version, or defer. It verifies the **UPDATE** ZIP before applying it and reopening Liveleek. Use **Updates → Check for updates** to check immediately or disable **Check at start** to check manually. A manual alternative is below.
 
 1. Download the **UPDATE** ZIP and the corresponding SHA-256 file. Close the game.
 2. In **Updates**, browse to the unopened ZIP, paste the 64-character hash and select **Apply update**. Confirm closing the launcher. The helper verifies the archive and managed file hashes before replacing files.

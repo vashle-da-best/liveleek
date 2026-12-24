@@ -130,6 +130,19 @@ unsafe fn cmac_accumulate_avx2(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
     }
 }
 
+/// `LARP_DSP_REVERB_SPARSE=0`: silent blocks go through the whole reverb, as before 1.3.59.
+///
+/// Adding four partitions in one pass was tried and is slower (48 partitions: 21 us a block for 15):
+/// their spectra lie 4 KiB apart and push each other out of the first cache.
+fn sparse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DSP_REVERB_SPARSE").is_none_or(|v| v != "0");
+        tracing::info!(on, "audio DSP: the reverb leaves out silent blocks (LARP_DSP_REVERB_SPARSE)");
+        on
+    })
+}
+
 #[inline(always)]
 fn has_avx2_fma() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -147,6 +160,10 @@ pub(super) struct ConvolutionState {
     num_partitions: usize,
     ring: Vec<Spectrum>,
     ring_head: usize,
+    /// Per ring place: whether its block had any sound. A silent one's spectrum is not written.
+    heard: Vec<bool>,
+    /// The partitions of this block that have something to add, as delays.
+    active: Vec<usize>,
     fft_buf: Box<Spectrum>,
 }
 
@@ -192,6 +209,8 @@ impl ConvolutionState {
             num_partitions,
             ring: vec![Spectrum::ZERO; num_partitions],
             ring_head: 0,
+            heard: vec![false; num_partitions],
+            active: Vec::with_capacity(num_partitions),
             fft_buf: Box::new(Spectrum::ZERO),
         })
     }
@@ -202,7 +221,74 @@ impl ConvolutionState {
             && std::arch::is_x86_feature_detected!("fma");
         #[cfg(not(target_arch = "x86_64"))]
         let use_avx2_fma = false;
-        self.process_with_simd(input, output, gains, use_avx2_fma);
+        if sparse() {
+            self.process_sparse(input, output, gains, use_avx2_fma);
+        } else {
+            self.process_with_simd(input, output, gains, use_avx2_fma);
+        }
+    }
+
+    /// As [`Self::process_with_simd`], without the work for blocks of pure silence: a silent block
+    /// adds nothing to any output it takes part in.
+    fn process_sparse(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2], simd: bool) {
+        let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
+        let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
+        let mut clean = [0.0f32; BLOCK_SIZE];
+        let mut sound = false;
+        for (c, &s) in clean.iter_mut().zip(input) {
+            *c = if s.is_finite() { s } else { 0.0 };
+            sound |= *c != 0.0;
+        }
+        let (n, head) = (self.num_partitions, self.ring_head);
+        let plan = fft_plan();
+        self.heard[head] = sound;
+        if sound {
+            pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
+            fft1024_with_simd::<false, true>(&mut self.fft_buf, plan, simd);
+            r2c_unpack(&self.fft_buf, &mut self.ring[head], plan);
+        }
+        self.ring_head = ring_next(head, n);
+        let heard = &self.heard;
+        self.active.clear();
+        self.active.extend((0..n).filter(|&k| heard[ring_slot(head, n, k)]));
+        if self.active.is_empty() {
+            output.fill(0.0);
+            return;
+        }
+        let (ring, ir) = (&self.ring, &self.ir_partitions);
+        let part = |k: usize| (&ring[ring_slot(head, n, k)], &ir[k]);
+        // The first partition starts the sum as it always did; without it the sum starts from
+        // zero, so that every rounding stays the same.
+        let first = self.active[0] == 0;
+        let rest = &self.active[usize::from(first)..];
+        if !first {
+            self.fft_buf.re.fill(0.0);
+            self.fft_buf.im.fill(0.0);
+        }
+        let (x, h) = part(0);
+        #[cfg(target_arch = "x86_64")]
+        if simd {
+            // SAFETY: the caller found AVX2 and FMA.
+            unsafe {
+                if first {
+                    cmul_init_avx2(&mut self.fft_buf, x, h);
+                }
+                for &k in rest {
+                    let (x, h) = part(k);
+                    cmac_accumulate_avx2(&mut self.fft_buf, x, h);
+                }
+            }
+        }
+        if !(cfg!(target_arch = "x86_64") && simd) {
+            if first {
+                cmul_init_scalar(&mut self.fft_buf, x, h);
+            }
+            for &k in rest {
+                let (x, h) = part(k);
+                cmac_accumulate_scalar(&mut self.fft_buf, x, h);
+            }
+        }
+        self.finish(output, gains, simd);
     }
 
     fn process_with_simd(
@@ -232,8 +318,8 @@ impl ConvolutionState {
         let n = self.num_partitions;
         let head = self.ring_head;
         #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma() {
-            // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+        if use_avx2_fma {
+            // SAFETY: the caller found AVX2 and FMA.
             unsafe {
                 cmul_init_avx2(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
                 for k in 1..n {
@@ -260,7 +346,12 @@ impl ConvolutionState {
             }
         }
         self.ring_head = ring_next(head, n);
+        self.finish(output, gains, use_avx2_fma);
+    }
 
+    /// From the sum of the partitions to the block of sound.
+    fn finish(&mut self, output: &mut [f32; BLOCK_SIZE], gains: [f32; 2], use_avx2_fma: bool) {
+        let plan = fft_plan();
         c2r_pack(&mut self.fft_buf, plan);
         bit_reverse_swap(&mut self.fft_buf, plan);
         fft1024_with_simd::<true, false>(&mut self.fft_buf, plan, use_avx2_fma);
@@ -371,6 +462,63 @@ mod tests {
             clean.process(c, &mut b, [1.0, 1.0]);
             assert!(a.iter().all(|s| s.is_finite()), "block {block}: not finite");
             assert_eq!(a, b, "block {block}");
+        }
+    }
+
+    /// 1.3.59: bit for bit the sound of the way before it, through sound, silence and gain ramps.
+    #[test]
+    fn leaving_silence_out_changes_no_sample() {
+        for (parts, simd) in [(1, true), (2, true), (5, true), (23, true), (6, false)] {
+            let mut rng = 0x51E7_u64 + parts as u64;
+            let ir: Vec<f32> = (0..parts * FFT_SIZE).map(|_| next_rand_f32(&mut rng)).collect();
+            let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut before = ConvolutionState::from_desc(&desc).unwrap();
+            let mut now = ConvolutionState::from_desc(&desc).unwrap();
+            let (mut a, mut b) = (vec![0.0f32; BLOCK_SIZE], vec![7.0f32; BLOCK_SIZE]);
+            for block in 0..4 * parts + 40 {
+                // Sound, single silent blocks, silence longer than the response, and one lone sample.
+                let quiet = block % 5 == 3 || (12..12 + 2 * parts).contains(&block);
+                let mut input = vec![0.0f32; BLOCK_SIZE];
+                if block == 12 + 2 * parts {
+                    input[1000] = 1e-20;
+                } else if !quiet {
+                    input.iter_mut().for_each(|s| *s = next_rand_f32(&mut rng));
+                }
+                let gains = [0.25 + (block % 3) as f32, 0.75];
+                before.process_with_simd(&input, &mut a, gains, simd && has_avx2_fma());
+                now.process_sparse(&input, &mut b, gains, simd && has_avx2_fma());
+                let other = a.iter().zip(&b).position(|(a, b)| a != b);
+                assert_eq!(other, None, "{parts} partitions, block {block}");
+            }
+        }
+    }
+
+    /// cargo test --release -p larp-hle -- --ignored --nocapture reverb_speed
+    #[test]
+    #[ignore = "a measurement"]
+    fn reverb_speed() {
+        for parts in [16, 48, 96] {
+            let mut rng = 9_u64;
+            let ir: Vec<f32> = (0..parts * FFT_SIZE).map(|_| next_rand_f32(&mut rng)).collect();
+            let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let loud: Vec<f32> = (0..BLOCK_SIZE).map(|_| next_rand_f32(&mut rng)).collect();
+            let quiet = vec![0.0f32; BLOCK_SIZE];
+            let mut out = vec![0.0f32; BLOCK_SIZE];
+            for (what, input) in [("sound", &loud), ("silence", &quiet)] {
+                for new in [false, true, false, true] {
+                    let mut c = ConvolutionState::from_desc(&desc).unwrap();
+                    let t = std::time::Instant::now();
+                    for _ in 0..4000 {
+                        if new {
+                            c.process_sparse(input, &mut out, [1.0, 1.0], has_avx2_fma());
+                        } else {
+                            c.process_with_simd(input, &mut out, [1.0, 1.0], has_avx2_fma());
+                        }
+                    }
+                    let us = t.elapsed().as_secs_f64() * 1e6 / 4000.0;
+                    println!("{parts} partitions, {what}, new {new}: {us:.2} us a block");
+                }
+            }
         }
     }
 

@@ -246,6 +246,14 @@ struct Piece {
 }
 
 impl Piece {
+    /// A program was declared to write the piece, which is at `address`.
+    fn mark_written(&mut self, address: u64) {
+        if !self.written {
+            self.written = true;
+            seen(address, Seen { len: self.len, system: self.system, written: true });
+        }
+    }
+
     fn meets(&self, a: usize, b: usize) -> bool {
         self.system < b && a < self.system + self.used.max(1)
     }
@@ -494,7 +502,9 @@ struct State {
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
-    by_system: crate::host::FastMap<usize, Vec<u64>>,
+    /// Each with where its system copy starts and ends, so a look at a crowded part of the arena
+    /// reads one list and not the table of pieces once for each ([`State::meeting`]).
+    by_system: crate::host::FastMap<usize, Vec<(u64, usize, usize)>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
@@ -539,6 +549,50 @@ static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LARP_PIECES_INDEX` (on unless `0`): what the recording threads ask of the pieces is answered
+/// from [`SEEN`], and [`State::meeting`] reads the ranges its index holds. In a fast drive the
+/// recording threads stood 5 seconds of 160 for `STATE`, up to 36 ms at once, all of them, while
+/// the placing thread gave a map's memory back and looked every neighbour up in the table.
+fn own_index() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PIECES_INDEX", "pieces: readers beside the table's lock")
+}
+
+/// What a reader asks of a piece.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    len: u64,
+    system: usize,
+    written: bool,
+}
+
+/// `State::pieces` for those who only read where a piece's bytes are ([`readable`]). Changed
+/// under `STATE` with that table and held for the one change; a reader never waits for `STATE`.
+static SEEN: RwLock<BTreeMap<u64, Seen>> = RwLock::new(BTreeMap::new());
+
+fn seen(address: u64, piece: Seen) {
+    if own_index() {
+        SEEN.write().unwrap_or_else(|e| e.into_inner()).insert(address, piece);
+    }
+}
+
+fn unseen(address: u64) {
+    if own_index() {
+        SEEN.write().unwrap_or_else(|e| e.into_inner()).remove(&address);
+    }
+}
+
+/// The piece holding `at`, and its address.
+fn look(at: u64) -> Option<(u64, Seen)> {
+    if own_index() {
+        let seen = SEEN.read().unwrap_or_else(|e| e.into_inner());
+        return seen.range(..=at).next_back().map(|(a, p)| (*a, *p)).filter(|(a, p)| at < a + p.len.max(UNIT));
+    }
+    let g = state();
+    let (a, p) = g.as_ref()?.at(at)?;
+    Some((*a, Seen { len: p.len, system: p.system, written: p.written }))
 }
 
 /// Lock-free counting filter mirroring the keys currently in `State::by_object`.
@@ -717,12 +771,24 @@ impl State {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
     }
 
+    /// The piece at `address` has its system copy, `used` bytes, at `system`.
+    fn index(&mut self, address: u64, system: usize, used: usize) {
+        let end = system + used.max(1);
+        for part in system / REACH..=(end - 1) / REACH {
+            self.by_system.entry(part).or_default().push((address, system, end));
+        }
+    }
+
     /// Live pieces whose system range meets `[a, b)`, by address.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
         let mut found = Vec::new();
         for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
             let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            if own_index() {
+                found.extend(there.iter().filter(|&&(_, from, to)| from < b && a < to).map(|t| t.0));
+            } else {
+                found.extend(there.iter().map(|t| t.0).filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            }
         }
         found.sort_unstable();
         found.dedup();
@@ -945,10 +1011,14 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        unseen(address);
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
-                there.retain(|&a| a != address);
+                // Their order says nothing: [`State::meeting`] sorts what it finds.
+                if let Some(i) = there.iter().position(|t| t.0 == address) {
+                    there.swap_remove(i);
+                }
                 if there.is_empty() {
                     self.by_system.remove(&part);
                 }
@@ -1227,9 +1297,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bound: false,
             },
         );
-        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
-        }
+        s.index(address, system, len);
+        seen(address, Seen { len: plen, system, written: false });
         by_object_publish(&mut s.by_object, &OBJECT_FILTER, object, address);
         (address, id)
     };
@@ -1497,8 +1566,7 @@ pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
-    let g = state();
-    let (a, p) = g.as_ref()?.at(address)?;
+    let (a, p) = look(address)?;
     Some(p.system as u64 + (address - a))
 }
 
@@ -1530,8 +1598,7 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some((a, p)) = look(at) else {
         add(READ_NO_PIECE, 1);
         return at;
     };
@@ -1549,8 +1616,7 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some((a, p)) = look(at) else {
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
@@ -1566,6 +1632,11 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
+    // Most are of a piece marked long ago, and a piece stays marked. Diagnostics count each.
+    #[cfg(not(feature = "diagnostics"))]
+    if own_index() && look(address).is_some_and(|(_, p)| p.written) {
+        return;
+    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     let Some(a) = s.at(address).map(|(a, _)| *a) else {
@@ -1573,7 +1644,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         return;
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
-    p.written = true;
+    p.mark_written(a);
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1674,9 +1745,7 @@ pub(crate) fn header(header: u64, vb: u64) {
     if !holds(vb, 1) {
         return;
     }
-    let g = state();
-    let Some(s) = g.as_ref() else { return };
-    let same = match (s.at(header), s.at(vb)) {
+    let same = match (look(header), look(vb)) {
         (Some((a, _)), Some((b, _))) => a == b,
         _ => false,
     };
@@ -2086,6 +2155,68 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    /// What [`State::meeting`] and the readers' own table say is what the table of pieces says,
+    /// through pieces made, written and released, over each other and over the index's parts.
+    #[test]
+    fn the_indexes_say_what_the_table_of_pieces_says() {
+        const BASE: u64 = 0x79_0000_0000;
+        let mut s = State::default();
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |below: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % below
+        };
+        for step in 0..4000_u64 {
+            let address = BASE + next(300) * (UNIT * 64);
+            if s.pieces.contains_key(&address) {
+                if step % 3 == 0 {
+                    s.release(address);
+                    assert!(!own_index() || look(address).is_none());
+                } else if let Some(p) = s.pieces.get_mut(&address) {
+                    p.mark_written(address);
+                }
+            } else {
+                let (system, used) = (0x66_0000_0000 + next(1 << 19) as usize, 1 + next(3 * REACH as u64) as usize);
+                let len = (next(64) + 1) * UNIT;
+                s.pieces.insert(
+                    address,
+                    Piece {
+                        id: step,
+                        slot: u32::MAX - 9,
+                        offset: 0,
+                        len,
+                        system,
+                        used,
+                        object: 0x55_7770_0000 + step as usize * 16,
+                        bind: 0,
+                        kind: kind_of(0),
+                        written: false,
+                        span: None,
+                        #[cfg(feature = "diagnostics")]
+                        bound: false,
+                    },
+                );
+                s.index(address, system, used);
+                seen(address, Seen { len, system, written: false });
+            }
+            let a = 0x66_0000_0000 + next(1 << 20) as usize;
+            let b = a + 1 + next(1 << 17) as usize;
+            let whole: Vec<u64> = s.pieces.iter().filter(|(_, p)| p.meets(a, b)).map(|(a, _)| *a).collect();
+            assert_eq!(s.meeting(a, b), whole);
+            let at = BASE + next(300 * UNIT * 64);
+            let there = s.at(at).map(|(a, p)| (*a, Seen { len: p.len, system: p.system, written: p.written }));
+            // Without the readers' own table `look` asks the process's pieces, not these.
+            assert!(!own_index() || look(at) == there);
+        }
+        for address in s.pieces.keys().copied().collect::<Vec<_>>() {
+            s.release(address);
+        }
+        assert!(s.by_system.is_empty());
+        assert_eq!(SEEN.read().unwrap().range(BASE..BASE + 300 * UNIT * 64).count(), 0);
+    }
+
     /// A piece released under an unfinished list: the title's side of it is
     /// gone at once (its object and memory may be used anew), and its space
     /// begins to rest when the list has ended, not before.

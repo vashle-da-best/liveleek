@@ -84,7 +84,7 @@ namespace Liveleek {
                     break;
             }
         }
-        static byte[] Bytes(string resource) {
+        internal static byte[] Bytes(string resource) {
             using var input=Assembly.GetExecutingAssembly().GetManifestResourceStream(resource) ?? throw new InvalidOperationException("Missing resource: "+resource);
             using var bytes=new MemoryStream();
             input.CopyTo(bytes);
@@ -99,7 +99,9 @@ namespace Liveleek {
             string markup=Encoding.UTF8.GetString(Bytes("Liveleek.Web"));
             if(markup.Length>0 && markup[0]=='\uFEFF') markup=markup.Substring(1);
             if(!markup.Contains("/*ASSETS*/")) throw new InvalidOperationException("The launcher page has no place for its pictures.");
-            markup=markup.Replace("/*ASSETS*/",assets);
+            if(!markup.Contains("/*VERSIONS*/[]")) throw new InvalidOperationException("The launcher page has no place for its versions.");
+            // The serializer writes < and > as escapes: no text in it can end the script.
+            markup=markup.Replace("/*ASSETS*/",assets).Replace("/*VERSIONS*/[]",JsonSerializer.Serialize(News.All,new JsonSerializerOptions { IncludeFields=true }));
             return script==null ? markup : markup.Replace("</body>","<script>"+script+"</script></body>");
         }
         /// How long the page may take to say its first word. Counted in the window's own ticks, so
@@ -185,7 +187,8 @@ namespace Liveleek {
                     var size=new Size(Math.Min(1200,work.Width),Math.Min(725,work.Height));
                     place=new Rectangle(new Point(work.Left+(work.Width-size.Width)/2,work.Top+(work.Height-size.Height)/2),size);
                 } else place=WindowFrame.Placement(ui);
-                var window=new PhotinoWindow().SetTitle(Title).SetChromeless(true)
+                // Photino otherwise writes every message, whole, to a console nobody reads.
+                var window=new PhotinoWindow().SetLogVerbosity(0).SetTitle(Title).SetChromeless(true)
                     .SetUseOsDefaultLocation(false).SetUseOsDefaultSize(false)
                     .SetLocation(place.Location).SetSize(place.Size)
                     .SetIconFile(icon).SetResizable(true).SetContextMenuEnabled(false).SetDevToolsEnabled(false);
@@ -220,7 +223,7 @@ namespace Liveleek {
                     // WebView2 is starting its processes meanwhile, so the two no longer queue.
                     backend=new Launcher(install,profile,notice,true);
                     backend.WebWindowHandle=handle;
-                    backend.StartWeb(ui,firstRun,json=>{ if(listening) window.SendWebMessage(json); },true);
+                    backend.StartWeb(ui,firstRun,json=>{ if(!listening) return; backend?.WebPushed(); window.SendWebMessage(json); },true);
                     Bench.Mark("backend");
                     // A window started hidden (a test) stays hidden.
                     if(native && ui.Maximized && IsWindowVisible(handle)) ShowWindow(handle,3);
@@ -263,8 +266,7 @@ namespace Liveleek {
                             }
                             if(handling) { window.SendWebMessage(JsonSerializer.Serialize(new { kind="busy" })); return; }
                             ownsDispatch=handling=true;
-                            var response=backend.WebDispatch(doc.RootElement);
-                            window.SendWebMessage(JsonSerializer.Serialize(response));
+                            window.SendWebMessage(backend.WebAnswer(doc.RootElement));
                             Bench.Mark("firstState");
                             if(backend.TakeMinimizeRequest() && backend.WebWindowHandle!=IntPtr.Zero) ShowWindow(backend.WebWindowHandle,6);
                         } catch(Exception e) {

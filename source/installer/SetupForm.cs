@@ -38,19 +38,13 @@ namespace LiveleekSetup {
         readonly Toggle optApplyToggle = new Toggle { Checked = true };
         readonly Words optApplyLabel = new Words("Apply hardware-optimized settings to liveleek.json", 9.5f, true, Theme.Text);
         readonly Words optPresetCaption = new Words("Target base framerate (WITHOUT Frame Generation):", 9f, true, Theme.Text);
-        readonly ComboBox optPresetBox = new ComboBox {
-            DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
-            BackColor = Theme.Input, ForeColor = Theme.Text, Font = Theme.Font(9.5f)
-        };
+        readonly Choice optPresetBox = new Choice();
         readonly Words optPresetDetail = new Words("", 8.5f, false, Theme.Muted);
         readonly Words optFgCaption = new Words("Frame Generation (multiplies smoothness on top of base FPS):", 9f, true, Theme.Text);
-        readonly ComboBox optFgBox = new ComboBox {
-            DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
-            BackColor = Theme.Input, ForeColor = Theme.Text, Font = Theme.Font(9.5f)
-        };
+        readonly Choice optFgBox = new Choice();
         readonly Words optFgDetail = new Words("", 8.5f, false, Theme.Cyan);
         readonly Words optDevStatus = new Words("", 8.5f, false, Theme.Muted);
-        readonly GlowButton optDevButton = new GlowButton("Enable Dev Mode", false) { Size = new Size(156, 34) };
+        readonly GlowButton optDevButton = new GlowButton("Enable Dev Mode", false);
         readonly Toggle optRrToggle = new Toggle { Checked = false };
         readonly Words optRrLabel = new Words("DLSS Ray Reconstruction (downloads nvngx_dlssd.dll)", 8.75f, false, Theme.Text);
 
@@ -64,21 +58,26 @@ namespace LiveleekSetup {
         bool installing, finished;
         string installedTo;
 
-        public SetupForm(Payload payload) {
+        /// `scale`: as if the screen had this scaling (previews and the self-test); 0 asks Windows.
+        public SetupForm(Payload payload, float scale = 0) {
             this.payload = payload;
+            fixedScale = scale;
+            var screen = Screen.FromPoint(Cursor.Position);
+            Dpi.Scale = scale > 0 ? scale : Dpi.For(Native.DpiAt(Cursor.Position), screen.WorkingArea.Size);
             Text = "Liveleek Setup";
             FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.CenterScreen;
-            AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(1080, 720);
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;   // Dpi.Scale does all of it
+            ClientSize = new Size(Dpi.Px(Dpi.Width), Dpi.Px(Dpi.Height));
+            Location = new Point(screen.WorkingArea.X + (screen.WorkingArea.Width - Width) / 2, screen.WorkingArea.Y + (screen.WorkingArea.Height - Height) / 2);
             BackColor = Theme.Base; ForeColor = Theme.Text;
             Font = Theme.Font(10);
             DoubleBuffered = true;
             Icon = Theme.AppIcon;
             KeyPreview = true;
 
-            Add(-1, title, Left0, 148, ContentWidth, 54);
-            Add(-1, subtitle, Left0 + 1, 200, ContentWidth, 28);
+            Add(-1, title, Left0, 148, ContentWidth, 50);
+            Add(-1, subtitle, Left0 + 1, 200, ContentWidth - 1, 22);
             subtitle.SingleLine = true;
 
             // 0: Welcome
@@ -98,20 +97,20 @@ namespace LiveleekSetup {
 
             // 2: Optimize (Hardware Wizard)
             int y = BodyTop + 4;
-            Add(2, optHardware, Left0, y, ContentWidth, 34); y += 34;
-            Add(2, optCapability, Left0, y, ContentWidth, 24); y += 26;
-            Add(2, optWarning, Left0, y, ContentWidth, 58); y += 60;
+            Add(2, optHardware, Left0, y, ContentWidth, 36); y += 36;
+            Add(2, optCapability, Left0, y, ContentWidth, 20); y += 22;
+            Add(2, optWarning, Left0, y, ContentWidth, 66); y += 70;
             Add(2, optApplyToggle, Left0, y, 46, 26);
             Add(2, optApplyLabel, Left0 + 58, y + 3, ContentWidth - 58, 24); y += 34;
             Add(2, optPresetCaption, Left0, y, ContentWidth, 20); y += 22;
             Add(2, optPresetBox, Left0, y, ContentWidth, 28); y += 30;
-            Add(2, optPresetDetail, Left0, y, ContentWidth, 36); y += 40;
+            Add(2, optPresetDetail, Left0, y + 2, ContentWidth, 34); y += 38;
             Add(2, optFgCaption, Left0, y, ContentWidth, 20); y += 22;
             Add(2, optFgBox, Left0, y, ContentWidth, 28); y += 30;
-            Add(2, optFgDetail, Left0, y, ContentWidth, 24); y += 28;
+            Add(2, optFgDetail, Left0, y + 2, ContentWidth, 33); y += 36;
             Add(2, optRrToggle, Left0, y, 46, 26);
-            Add(2, optRrLabel, Left0 + 58, y + 3, ContentWidth - 58, 24); y += 32;
-            Add(2, optDevStatus, Left0, y + 4, ContentWidth - 168, 36);
+            Add(2, optRrLabel, Left0 + 58, y + 3, ContentWidth - 58, 24); y += 28;
+            Add(2, optDevStatus, Left0, y + 2, ContentWidth - 168, 34);
             Add(2, optDevButton, Left0 + ContentWidth - 156, y + 2, 156, 34);
 
             optApplyToggle.Changed += (s, e) => UpdateOptimizeControls();
@@ -120,7 +119,7 @@ namespace LiveleekSetup {
             optDevButton.Click += (s, e) => EnableDeveloperModeClicked();
 
             // 3: Extras: cards are made when the page opens (they depend on the install folder & wizard choices).
-            Add(3, extrasTotal, Left0, 652, 360, 22);
+            Add(3, extrasTotal, Left0, 652, 310, 22);
 
             // 4: Install
             Add(4, status, Left0, BodyTop + 24, ContentWidth, 48);
@@ -133,7 +132,7 @@ namespace LiveleekSetup {
             next.Click += (s, e) => Next();
 
             foreach (var (button, glyph) in new[] { (close, "✕"), (minimize, "—") }) {
-                button.Size = new Size(46, 34); button.Cursor = Cursors.Hand; button.Text = glyph;
+                button.Cursor = Cursors.Hand; button.Text = glyph;
                 bool hot = false;
                 button.MouseEnter += (s, e) => { hot = true; button.Invalidate(); };
                 button.MouseLeave += (s, e) => { hot = false; button.Invalidate(); };
@@ -143,10 +142,10 @@ namespace LiveleekSetup {
                     if (hot) using (var fill = new SolidBrush(b == close ? Color.FromArgb(200, 180, 40, 90) : Color.FromArgb(120, Theme.Card2))) e.Graphics.FillRectangle(fill, b.ClientRectangle);
                     using (var f = Theme.Font(10)) TextRenderer.DrawText(e.Graphics, b.Text, f, b.ClientRectangle, Theme.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 };
-                Controls.Add(button);
             }
-            close.Location = new Point(ClientSize.Width - 46, 0);
-            minimize.Location = new Point(ClientSize.Width - 92, 0);
+            Add(-1, close, Dpi.Width - 46, 0, 46, 34);
+            Add(-1, minimize, Dpi.Width - 92, 0, 46, 34);
+            Arrange();
             close.Click += (s, e) => Close();
             minimize.Click += (s, e) => WindowState = FormWindowState.Minimized;
 
@@ -154,10 +153,42 @@ namespace LiveleekSetup {
             Go(0);
         }
 
+        /// Where everything stands at 96 dpi; Arrange puts it there for the present scale.
+        readonly Dictionary<Control, Rectangle> places = new Dictionary<Control, Rectangle>();
+        readonly float fixedScale;
         void Add(int page, Control c, int x, int y, int w, int h) {
-            c.Bounds = new Rectangle(x, y, w, h);
+            places[c] = new Rectangle(x, y, w, h);
             Controls.Add(c);
             if (page >= 0) pages[page].Add(c);
+        }
+        void Arrange() {
+            SuspendLayout();
+            Font = Theme.Font(10);
+            foreach (var place in places) {
+                var r = place.Value;
+                if (place.Key is Choice choice) choice.Rescale();
+                place.Key.Bounds = Dpi.Px(r.X, r.Y, r.Width, r.Height);
+                (place.Key as Painted)?.Rescale();
+            }
+            ResumeLayout();
+        }
+
+        /// Moved to a screen with other scaling, or the scaling was changed while it is open.
+        protected override void WndProc(ref Message m) {
+            const int DpiChanged = 0x02E0;
+            if (m.Msg == DpiChanged && fixedScale == 0) {
+                var to = Native.RectAt(m.LParam);
+                float scale = Dpi.For((int)m.WParam & 0xFFFF, Screen.FromRectangle(to).WorkingArea.Size);
+                if (scale != Dpi.Scale) {
+                    Dpi.Scale = scale;
+                    Bounds = new Rectangle(to.X, to.Y, Dpi.Px(Dpi.Width), Dpi.Px(Dpi.Height));
+                    Arrange();
+                    Invalidate(true);
+                }
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         // ------------------------------------------------------------ backdrop
@@ -174,29 +205,30 @@ namespace LiveleekSetup {
                 shade.InterpolationColors = blend;
                 g.FillRectangle(shade, all);
             }
-            using (var top = new LinearGradientBrush(new Rectangle(0, 0, all.Width, 120), Color.FromArgb(160, Theme.Base), Color.FromArgb(0, Theme.Base), LinearGradientMode.Vertical))
-                g.FillRectangle(top, 0, 0, all.Width, 120);
+            using (var top = new LinearGradientBrush(new Rectangle(0, 0, all.Width, Dpi.Px(120)), Color.FromArgb(160, Theme.Base), Color.FromArgb(0, Theme.Base), LinearGradientMode.Vertical))
+                g.FillRectangle(top, 0, 0, all.Width, Dpi.Px(120));
             var logo = Theme.Logo;
-            g.DrawImage(logo, new Rectangle(Left0, 34, (int)(logo.Width * 64f / logo.Height), 64));
-            int x = Left0 + (int)(logo.Width * 64f / logo.Height) + 18;
-            using (var word = new Font("Segoe UI Black", 24, FontStyle.Bold))
-            using (var brush = new LinearGradientBrush(new Rectangle(x, 38, 260, 40), Theme.Cyan, Theme.Violet, LinearGradientMode.Horizontal))
-                g.DrawString("LIVELEEK", word, brush, x - 4, 34);
+            float logoWidth = logo.Width * 64f / logo.Height;
+            g.DrawImage(logo, Dpi.Px(Left0, 34, logoWidth, 64));
+            float x = Left0 + logoWidth + 18;
+            using (var word = Theme.Made("Segoe UI Black", 24, FontStyle.Bold))
+            using (var brush = new LinearGradientBrush(Dpi.Px(x, 38, 260, 40), Theme.Cyan, Theme.Violet, LinearGradientMode.Horizontal))
+                g.DrawString("LIVELEEK", word, brush, Dpi.Px(x - 4), Dpi.Px(34));
             using (var f = Theme.Semibold(9.5f))
-                TextRenderer.DrawText(g, "SETUP  ·  " + (payload?.Version ?? ""), f, new Point(x, 78), Theme.Muted, TextFormatFlags.NoPrefix);
-            int sx = Left0, sy = 120;
+                TextRenderer.DrawText(g, "SETUP  ·  " + (payload?.Version ?? ""), f, new Point(Dpi.Px(x), Dpi.Px(78)), Theme.Muted, TextFormatFlags.NoPrefix);
+            int sx = Dpi.Px(Left0);
             for (int i = 0; i < steps.Length; i++) {
                 bool now = i == step, done = i < step;
+                string name = (done ? "✓ " : "") + steps[i];
                 using (var f = now ? Theme.Semibold(9.5f) : Theme.Font(9.5f)) {
-                    var size = TextRenderer.MeasureText(steps[i], f);
-                    var pill = new RectangleF(sx, sy, size.Width + 24, 26);
-                    using (var path = Theme.Round(pill, 13)) {
+                    var pill = new RectangleF(sx, Dpi.Px(120), TextRenderer.MeasureText(name, f).Width + Dpi.Px(24), Dpi.Px(26));
+                    using (var path = Theme.Round(pill, pill.Height / 2)) {
                         if (now) using (var fill = new LinearGradientBrush(pill, Color.FromArgb(90, Theme.Violet), Color.FromArgb(60, Theme.Purple), LinearGradientMode.Horizontal)) g.FillPath(fill, path);
                         using (var pen = new Pen(now ? Theme.Violet : done ? Color.FromArgb(120, Theme.Cyan) : Theme.Line)) g.DrawPath(pen, path);
                     }
-                    TextRenderer.DrawText(g, (done ? "✓ " : "") + steps[i], f, Rectangle.Round(pill), now ? Theme.Text : done ? Theme.Cyan : Theme.Muted,
+                    TextRenderer.DrawText(g, name, f, Rectangle.Round(pill), now ? Theme.Text : done ? Theme.Cyan : Theme.Muted,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                    sx += (int)pill.Width + 8;
+                    sx += (int)pill.Width + Dpi.Px(8);
                 }
             }
             using (var pen = new Pen(Color.FromArgb(70, Theme.Violet))) g.DrawRectangle(pen, 0, 0, all.Width - 1, all.Height - 1);
@@ -485,7 +517,7 @@ namespace LiveleekSetup {
         }
 
         void MakeCards() {
-            foreach (var c in cards) { Controls.Remove(c); c.Dispose(); }
+            foreach (var c in cards) { places.Remove(c); Controls.Remove(c); c.Dispose(); }
             cards.Clear();
             string t = target.Box.Text.Trim();
             try { t = t.Length > 0 ? Path.GetFullPath(t) : null; } catch (Exception e) when (e is ArgumentException || e is NotSupportedException || e is IOException) { t = null; }
@@ -493,9 +525,10 @@ namespace LiveleekSetup {
             catalog = Engine.Catalog(payload, t, wizard);
             int y = BodyTop + 8;
             foreach (var item in catalog) {
-                var card = new ComponentCard(item) { Bounds = new Rectangle(Left0, y, ContentWidth, 62) };
+                var card = new ComponentCard(item);
                 card.Switch.Changed += (s, e) => Total();
-                Controls.Add(card); card.BringToFront();
+                Add(-1, card, Left0, y, ContentWidth, 62);
+                card.Bounds = Dpi.Px(Left0, y, ContentWidth, 62); card.BringToFront();
                 cards.Add(card);
                 y += 68;
             }
@@ -533,6 +566,10 @@ namespace LiveleekSetup {
             } catch (Exception e) {
                 failure = e.GetBaseException().Message;
             }
+            Ended(plan, report, failure);
+        }
+
+        void Ended(InstallPlan plan, Engine.Report report, string failure) {
             installing = false;
             finished = true;
             installedTo = plan.Target;
@@ -564,10 +601,85 @@ namespace LiveleekSetup {
             Invalidate();
         }
 
+        /// What does not fit its place on the page that is open: text cut off, controls over each other or outside.
+        internal List<string> Misfits() {
+            var bad = new List<string>();
+            var seen = Controls.Cast<Control>().Where(c => c.Visible).ToList();
+            foreach (var c in seen) {
+                string name = c.GetType().Name + " \"" + (c.Text.Length > 40 ? c.Text.Substring(0, 40) : c.Text) + "\"";
+                if (!ClientRectangle.Contains(c.Bounds)) bad.Add(name + " outside the window");
+                foreach (var other in seen)
+                    if (other != c && seen.IndexOf(other) > seen.IndexOf(c)) {
+                        var both = Rectangle.Intersect(c.Bounds, other.Bounds);
+                        if (both.Width > 1 && both.Height > 1 && c.Text.Length + other.Text.Length > 0) bad.Add(name + " over \"" + other.Text + "\" (" + other.GetType().Name + ")");
+                    }
+                if (c is Words w && w.Text.Length > 0) {
+                    var needs = w.Needed();
+                    if (needs.Height > w.Height + 1 || !w.SingleLine && needs.Width > w.Width + 1) bad.Add(name + " needs " + needs + ", has " + w.Size);
+                    if (w.SingleLine && w != subtitle && needs.Width > w.Width) bad.Add(name + " is cut off");
+                    if (w == subtitle && step != 4 && needs.Width > w.Width) bad.Add(name + " is cut off");
+                }
+                if (c is GlowButton b && TextRenderer.MeasureText(b.Text, b.Font).Width > b.Width - Dpi.Px(6)) bad.Add(name + " wider than its button");
+                if (c is GlowButton h && TextRenderer.MeasureText(h.Text, h.Font).Height > h.Height) bad.Add(name + " higher than its button");
+                if (c is ComboBox box) using (var g = box.CreateGraphics())
+                    foreach (var item in box.Items) if (TextRenderer.MeasureText(g, item.ToString(), box.Font).Width > box.Width - Dpi.Px(18)) bad.Add("list: " + item);
+                if (c is PathField p) {
+                    if (p.Browse.Bottom > p.Height || p.Box.Bottom > p.Browse.Bottom + 1) bad.Add(p.Caption + ": the box is too low");
+                    using (var f = Theme.Font(8.75f)) if (TextRenderer.MeasureText(p.Note ?? "", f).Width > p.Width) bad.Add("note cut off: " + p.Note);
+                }
+                if (c is ComponentCard card) foreach (string text in card.CutOff()) bad.Add("card: " + text);
+            }
+            return bad;
+        }
+
+        /// Every step, with the longest things it can say, at one scale. Nothing is installed or downloaded.
+        internal static List<string> Check(Payload payload, float scale, HardwareSnapshot[] cards, string folder) {
+            var bad = new List<string>();
+            foreach (var hw in cards) using (var form = new SetupForm(payload, scale)) {
+                form.detectedHw = hw;
+                form.PopulateOptimizeFromSnapshot(hw);
+                form.Location = new Point(-9000, -9000);
+                form.ShowInTaskbar = false;
+                form.Show();
+                Application.DoEvents();
+                Action<string> look = what => {
+                    form.Refresh(); Application.DoEvents();
+                    foreach (string one in form.Misfits()) bad.Add((int)(scale * 100) + " %, " + what + ": " + one);
+                    if (folder != null) form.Picture(Path.Combine(folder, (int)(scale * 100) + "-" + Array.IndexOf(cards, hw) + "-" + what + ".png"));
+                };
+                form.Go(0); look("0 welcome");
+                form.Go(1); look("1 folders");
+                form.game.Note = "✓ Found " + Engine.GameName; form.target.Note = "⚠ Replaces a newer Liveleek (1.3.59.99.kangaroo). Settings, saves and caches stay."; look("1 folders found");
+                form.Go(2);
+                for (int p = 0; p < form.optPresetBox.Items.Count; p++) for (int f = 0; f < form.optFgBox.Items.Count; f++) {
+                    form.optPresetBox.SelectedIndex = p; form.optFgBox.SelectedIndex = f;
+                    if (p + f == 0) look("2 optimize");
+                    else foreach (string one in form.Misfits()) bad.Add((int)(scale * 100) + " %, 2 optimize " + p + "/" + f + ": " + one);
+                }
+                form.Go(3); look("3 extras");
+                form.Go(4); form.meter.Value = 0.62; form.status.Text = "Downloading NVIDIA DLSS Super Resolution… 34 of 56 MB"; look("4 installing");
+                var plan = new InstallPlan { Game = @"D:\Games\Some long folder name\Game", Target = @"D:\Games\Some long folder name\Game\Liveleek", ApplyWizardSettings = true, Hardware = hw, Wizard = form.CurrentWizardSelection() };
+                var report = new Engine.Report { Updated = true, Copied = 1204, Kept = 900, PlayerKept = 12, Moved = 34, BackupFolder = plan.Target + @"\liveleek-update-backup-20261225-051600" };
+                form.Ended(plan, report, null); look("5 finished");
+                form.finished = false; form.Ended(plan, null, "Windows refused to write to " + plan.Target + ". Choose a folder you own, or run Setup as administrator."); look("6 failed");
+                form.Hide();
+            }
+            return bad;
+        }
+
+        void Picture(string file) {
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            using (var image = new Bitmap(ClientSize.Width, ClientSize.Height))
+            using (var g = Graphics.FromImage(image)) {
+                IntPtr dc = g.GetHdc();
+                try { PrintWindow(Handle, dc, 3); } finally { g.ReleaseHdc(dc); }
+                image.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+            }
+        }
+
+        /// The window as it really opens on this screen.
         internal void Preview(string folder) {
-            Directory.CreateDirectory(folder);
-            StartPosition = FormStartPosition.Manual;
-            Location = new Point(-4000, -4000);
+            Location = new Point(-9000, -9000);
             ShowInTaskbar = false;
             Show();
             for (int i = 0; i < steps.Length; i++) {
@@ -578,12 +690,7 @@ namespace LiveleekSetup {
                 }
                 Refresh();
                 for (int k = 0; k < 10; k++) { Application.DoEvents(); System.Threading.Thread.Sleep(30); }
-                using (var image = new Bitmap(ClientSize.Width, ClientSize.Height))
-                using (var g = Graphics.FromImage(image)) {
-                    IntPtr dc = g.GetHdc();
-                    try { PrintWindow(Handle, dc, 3); } finally { g.ReleaseHdc(dc); }
-                    image.Save(Path.Combine(folder, "step" + i + ".png"), System.Drawing.Imaging.ImageFormat.Png);
-                }
+                Picture(Path.Combine(folder, "step" + i + ".png"));
             }
             Hide();
         }

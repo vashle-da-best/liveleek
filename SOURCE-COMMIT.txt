@@ -1,8 +1,8 @@
-Liveleek 1.3.58.ribbit source snapshot
+Liveleek 1.3.59.ribbit source snapshot
 
-Runtime source commit: f6f3cef9b5837ac2f44edcac41d1dc0ec02ad221
-Runtime SHA-256: df889bf75176cccf2814d925fd344d83bd1651f6551a01aa5079231faa9775a5
-Compat runtime (any x86-64) SHA-256: a0938e08a446cb4887a322539e510099b77bac459f8b4e3d26b70d7aa2070505
-Launcher SHA-256: cc189fd79c7a13e590b75e35c4bb45dab6a26b1d4892a7a811bde2b015c5fff9
+Runtime source commit: d4d140b168b70e8180dc628be83b95c3e542084a
+Runtime SHA-256: 402e8b21c568cc1b13db4894191f3a83f7d3c0cb293016b81d78db4eef714a3e
+Compat runtime (any x86-64) SHA-256: 596144b0b63e09020fcd5fab49c086a51aa45b12c6bd83a28a06123225c9546b
+Launcher SHA-256: c8a096de3d55505ed728e5ee76a485a4651d110f53fb30406b3756254a1c2e78
 Compiled shader-replace files: 275
-Setup SHA-256: 07b8d1d25014cfdcdc6c66d865b27da7e4ac2ed0648748f4cf07965056a6ff3b
+Setup SHA-256: 95400c1d58928243c47004d8ed4ad996130822e89acbaab042393d9b0c1459e8

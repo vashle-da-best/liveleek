@@ -342,7 +342,7 @@ pub(crate) fn validate_texture2d_srv_desc(desc: &D3D12_RESOURCE_DESC) -> Option<
 impl AlphaSource {
     /// Returns true if the alpha texture can be safely bound during bake:
     /// when `alpha_host_tex` is present and upgrades, `prepare_pending` creates a
-    /// dedicated SRV directly from that resource onto `bake_heap` (so title descriptor
+    /// dedicated SRV directly from that resource onto the bake's own heap (so title descriptor
     /// slot reuse does not invalidate it). Otherwise falls back to `slot_is_valid()`.
     fn has_live_alpha_resource(&self) -> bool {
         match &self.alpha_host_tex {
@@ -1400,6 +1400,86 @@ impl BakeWorker {
 #[cfg_attr(not(test), allow(dead_code))]
 static WORKER: Mutex<Option<BakeWorker>> = Mutex::new(None);
 
+/// `LARP_RT_OMM_PLACED` (on unless `0`): the bakes' buffers are pieces of our heaps, and their
+/// views lie in one descriptor heap ([`BakeViews`]). In a drive a bake cost the frame about 1 ms
+/// for making a committed buffer and a descriptor heap; where many trees came at once, 60-90 ms.
+fn placed_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_RT_OMM_PLACED").is_none_or(|v| v != "0"))
+}
+
+/// Descriptors a place in the shared heap holds: two for each geometry of a bake.
+const BAKE_VIEWS: u32 = 32;
+/// Places in the shared heap; a bake that finds none free gets a heap of its own.
+const BAKE_PLACES: usize = 512;
+
+/// The free places of the shared heap, a bit each.
+struct Places([u64; BAKE_PLACES / 64]);
+
+impl Places {
+    const fn new() -> Self {
+        Self([u64::MAX; BAKE_PLACES / 64])
+    }
+
+    fn take(&mut self) -> Option<usize> {
+        let (i, word) = self.0.iter_mut().enumerate().find(|(_, w)| **w != 0)?;
+        let bit = word.trailing_zeros() as usize;
+        *word &= *word - 1;
+        Some(i * 64 + bit)
+    }
+
+    fn give(&mut self, place: usize) {
+        debug_assert_eq!(self.0[place / 64] & 1 << (place % 64), 0, "a place given back twice");
+        self.0[place / 64] |= 1 << (place % 64);
+    }
+}
+
+static BAKE_FREE: Mutex<Places> = Mutex::new(Places::new());
+
+/// A bake's descriptors. Those in the shared heap are given back when the last clone goes:
+/// the list that uses them holds one until it has run, as it does the pooled buffers.
+struct BakeViews {
+    heap: ID3D12DescriptorHeap,
+    first: u32,
+    place: Option<usize>,
+}
+
+impl BakeViews {
+    fn new(device: &ID3D12Device, count: u32) -> Option<Self> {
+        static SHARED: OnceLock<Option<ID3D12DescriptorHeap>> = OnceLock::new();
+        if placed_buffers()
+            && count <= BAKE_VIEWS
+            && crate::host::host().is_some_and(|h| h.device == *device)
+            && let Some(heap) = SHARED.get_or_init(|| Self::heap(device, BAKE_VIEWS * BAKE_PLACES as u32))
+            && let Some(place) = BAKE_FREE.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            return Some(Self { heap: heap.clone(), first: place as u32 * BAKE_VIEWS, place: Some(place) });
+        }
+        Some(Self { heap: Self::heap(device, count)?, first: 0, place: None })
+    }
+
+    fn heap(device: &ID3D12Device, count: u32) -> Option<ID3D12DescriptorHeap> {
+        // SAFETY: plain shader-visible CBV/SRV/UAV descriptor heap creation.
+        unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .ok()
+    }
+}
+
+impl Drop for BakeViews {
+    fn drop(&mut self) {
+        if let Some(place) = self.place {
+            BAKE_FREE.lock().unwrap_or_else(|e| e.into_inner()).give(place);
+        }
+    }
+}
+
 fn default_uav_buffer(
     device: &ID3D12Device,
     size: u64,
@@ -1418,6 +1498,23 @@ fn default_uav_buffer(
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
+    // A piece of a heap of ours where the device is the title's: a committed buffer is a heap of
+    // its own, made and made resident on the recording thread while the frame waits. The builds'
+    // other buffers already lie there (`crate::rt::buffer_in`). Nothing here reads bytes it has
+    // not written: these buffers are used again as they are ([`OmmBufferRing`]).
+    if placed_buffers()
+        && crate::host::host().is_some_and(|h| h.device == *device)
+        && let Some(made) = crate::heaps::buffer(
+            device,
+            crate::heaps::Kind::CardLasting,
+            crate::hostmem::Pool::RayTracing,
+            width,
+            initial_state,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+    {
+        return Some(made);
+    }
     let mut r: Option<ID3D12Resource> = None;
     // SAFETY: plain default-heap buffer creation.
     unsafe {
@@ -1937,7 +2034,7 @@ impl PreparedItem {
 pub(crate) struct PreparedBake {
     dest: u64,
     pipe: &'static BakePipeline,
-    bake_heap: ID3D12DescriptorHeap,
+    views: Arc<BakeViews>,
     sampler_heap: &'static ID3D12DescriptorHeap,
     sampler_gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
     inputs_slab: Arc<PooledOmmBuffer>,
@@ -2277,27 +2374,20 @@ pub(crate) fn prepare_pending(
         return PrepareOutcome::StagingFailed;
     };
 
-    // SAFETY: plain shader-visible CBV/SRV/UAV descriptor heap creation.
-    let made_heap: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
-        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: (staged.len() * 2) as u32,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 0,
-        })
-    };
-    let Ok(bake_heap) = made_heap else {
+    let Some(views) = BakeViews::new(device, (staged.len() * 2) as u32) else {
         BAKE_COUNTS.failed.fetch_add(staged.len() as u64, Ordering::Relaxed);
         return PrepareOutcome::StagingFailed;
     };
     // SAFETY: live descriptor heap and plain descriptor increment query.
-    let (heap_cpu0, heap_gpu0, desc_step) = unsafe {
+    let (mut heap_cpu0, mut heap_gpu0, desc_step) = unsafe {
         (
-            bake_heap.GetCPUDescriptorHandleForHeapStart(),
-            bake_heap.GetGPUDescriptorHandleForHeapStart(),
+            views.heap.GetCPUDescriptorHandleForHeapStart(),
+            views.heap.GetGPUDescriptorHandleForHeapStart(),
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
         )
     };
+    heap_cpu0.ptr += views.first as usize * desc_step;
+    heap_gpu0.ptr += u64::from(views.first) * desc_step as u64;
     let mut pair_idx = 0usize;
 
     // SAFETY: live default-heap slab buffers.
@@ -2338,6 +2428,26 @@ pub(crate) fn prepare_pending(
                 },
             },
         };
+        if views.place.is_some() {
+            // A refused view leaves its slot as it was, and in a used place that is a view of a
+            // buffer which may be gone: nothing is there instead.
+            let mut nothing = uv_srv_desc;
+            nothing.Anonymous.Buffer.FirstElement = 0;
+            nothing.Anonymous.Buffer.NumElements = 1;
+            let no_texture = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            // SAFETY: null views into the two slots of this bake's place.
+            unsafe {
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&nothing), uv_cpu);
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&no_texture), tex_cpu);
+            }
+        }
         crate::byteviews::srv(device, &g.uv_res, &uv_srv_desc, 4, uv_cpu);
 
         let alpha_srv_mip_levels = g.validated_alpha.as_ref().map_or(1, |(_, _, mips)| (*mips).max(1));
@@ -2356,7 +2466,7 @@ pub(crate) fn prepare_pending(
                         },
                     },
                 };
-                // SAFETY: validated Texture2D resource and CPU descriptor in `bake_heap`.
+                // SAFETY: validated Texture2D resource and CPU descriptor of `views`.
                 unsafe { device.CreateShaderResourceView(tex, Some(&tex_srv_desc), tex_cpu) };
             }
             None => {
@@ -2427,7 +2537,7 @@ pub(crate) fn prepare_pending(
     PrepareOutcome::Prepared(PreparedBake {
         dest,
         pipe,
-        bake_heap,
+        views: Arc::new(views),
         sampler_heap,
         sampler_gpu: *sampler_gpu,
         inputs_slab,
@@ -2472,7 +2582,7 @@ unsafe fn record_prepared_commands(
 
         list4.SetComputeRootSignature(&prepared.pipe.root);
         list4.SetPipelineState(&prepared.pipe.pso);
-        let heaps = [Some(prepared.bake_heap.clone()), Some(prepared.sampler_heap.clone())];
+        let heaps = [Some(prepared.views.heap.clone()), Some(prepared.sampler_heap.clone())];
         list4.SetDescriptorHeaps(&heaps);
         list4.SetComputeRootDescriptorTable(3, prepared.sampler_gpu);
         for item in &prepared.items {
@@ -2673,7 +2783,8 @@ pub(crate) fn record_prepared_on_host(
         crate::barriers::record_textures(&host.list, &back_all);
     }
     state.host_heaps_and_compute_lost();
-    host.keep(&prepared.bake_heap);
+    host.keep(&prepared.views.heap);
+    host.hold(Box::new(prepared.views.clone()));
     host.keep(prepared.inputs_slab.resource());
     host.hold(Box::new(prepared.inputs_slab.clone()));
     host.keep(prepared.scratch_slab.resource());
@@ -4533,6 +4644,18 @@ mod tests {
     }
 
     #[test]
+    fn a_bakes_place_is_nobody_elses_until_given_back() {
+        let mut p = Places::new();
+        let mut had: Vec<usize> = (0..BAKE_PLACES).map(|_| p.take().unwrap()).collect();
+        had.sort_unstable();
+        assert_eq!(had, (0..BAKE_PLACES).collect::<Vec<_>>());
+        assert_eq!(p.take(), None);
+        p.give(300);
+        p.give(7);
+        assert_eq!((p.take(), p.take(), p.take()), (Some(7), Some(300), None));
+    }
+
+    #[test]
     fn omm_pool_bucket_size_aligns_and_rounds_tiers() {
         assert_eq!(omm_pool_bucket_size(1), 64 << 10);
         assert_eq!(omm_pool_bucket_size(64 << 10), 64 << 10);
@@ -5103,7 +5226,7 @@ mod tests {
         clear_alpha_source(dest_no_tex, 0);
 
         // 2. With live `alpha_host_tex`, `prepare_pending` creates a staging SRV from `host_tex.texture`
-        //    directly onto `bake_heap` and succeeds despite `slot_check` reuse.
+        //    directly onto the bake's own heap and succeeds despite `slot_check` reuse.
         let dest_live = 0x7E_0000_4001u64;
         let src_live = AlphaSource {
             uv_gpu_va,

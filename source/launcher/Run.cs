@@ -236,6 +236,7 @@ namespace Liveleek {
                     }
                     if(!full.Fine) tools.Log("classic window instead of the full launcher: "+full.Kind+". "+full.Why);
                 }
+                int crashZoom; if(args.Length==3 && args[0]=="--preview" && args[2].StartsWith("CrashReport") && Int32.TryParse(args[2].Substring(11),out crashZoom)) { Theme.Zoom=crashZoom/100f; CrashWindow.Preview(args[1]); return 0; }
                 if(args.Length==3 && args[0]=="--preview" && args[2]=="PreReleaseOffer") { AutoUpdate.PreviewOffer(args[1]); return 0; }
                 using(var launcher=new Launcher(install,p,notice)) {
                     if(args.Length>=2 && args[0]=="--preview") {
@@ -248,6 +249,7 @@ namespace Liveleek {
                     else {
                         launcher.ShowFallback(full,tools);
                         launcher.Shown+=(s,e)=>launcher.WebOpened();
+                        launcher.ClassicNews(UiState.Load(install),firstRun);
                         Application.Run(launcher);
                     }
                 }

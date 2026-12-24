@@ -11,7 +11,7 @@ input,textarea,.md,.pick,#toast,#footer-status,#build-version,.sside,.vers,.cat-
 button,input,select,textarea{font:inherit}
 button{color:inherit;cursor:pointer}
 button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
-button:disabled{opacity:.45;cursor:not-allowed}
+button:disabled,button[aria-disabled=true]{opacity:.45;cursor:not-allowed}
 button svg,.ico,.controller svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
 [hidden]{display:none!important}
 /* Read out, not shown. */
@@ -258,6 +258,15 @@ select.picking{border-color:var(--cyan);background-color:#33254f;box-shadow:0 0 
 
 /* ---- the layer: tour, saves, questions --------------------------------------------------- */
 .layer{position:absolute;inset:var(--bar) 0 0;z-index:30;display:grid;place-items:center;padding:20px;background:#0a0814d9;backdrop-filter:blur(6px)}
+.box.news{width:min(620px,100%);max-height:min(700px,100%);overflow:hidden;display:flex;flex-direction:column}.box.news .lead{margin:0 0 6px;color:var(--text)}
+.newsbody{flex:0 1 auto;min-height:0;overflow:auto;padding-right:6px;scrollbar-color:#554475 #141020;scrollbar-width:thin}.newsbody:focus-visible{outline:2px solid var(--cyan);outline-offset:2px;border-radius:4px}.newsbody h3{margin:20px 0 4px;padding-top:16px;border-top:1px solid #342b49;font-size:14px}.newsbody h3 time{margin-left:8px;color:var(--muted);font-weight:400;font-size:12px}
+.points{margin:6px 0 0;padding-left:19px;color:#c9bfe0;line-height:1.55}.points li{margin:0 0 6px}.points li::marker{color:var(--cyan)}.box.news .acts{flex:none}
+.versions{display:grid;grid-template-columns:minmax(220px,280px) minmax(0,1fr);height:clamp(330px,calc(100vh - 330px),520px);margin-bottom:18px;border:1px solid #342b49;border-radius:10px;background:#191526;overflow:hidden}
+.verlist{overflow:auto;padding:8px;border-right:1px solid #342b49;scrollbar-color:#554475 #141020;scrollbar-width:thin}.ver{display:block;width:100%;text-align:left;border:1px solid transparent;border-radius:7px;background:none;padding:9px 11px;margin:0 0 3px;color:var(--text)}.ver:hover{background:#211b33}.ver.active{background:#2b2244;border-color:#594478}.ver span:first-child{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.ver b{font-size:13px}.ver time{display:block;margin-top:2px;color:var(--muted);font-size:12px}
+.verside{display:flex;flex-direction:column;min-width:0;min-height:0}.verstate{display:flex;align-items:center;gap:12px;flex:none;padding:14px 18px;border-bottom:1px solid #342b49}.verstate i{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}.verstate.good i{background:var(--cyan)}.verstate.new i{background:#ff5fb0}.verstate div{flex:1;min-width:0}.verstate b{display:block;font-size:15px}.verstate small{color:var(--muted);font-size:12px}
+.vernotes{flex:1;min-height:0;overflow:auto;padding:16px 18px;scrollbar-color:#554475 #141020;scrollbar-width:thin}.vernotes:focus-visible{outline:2px solid var(--cyan);outline-offset:-3px}.vernotes h2{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0;font-size:18px}.vernotes time{color:var(--muted);font-size:12px}.vernotes p{margin:10px 0 0;line-height:1.5}
+.veracts{display:flex;align-items:center;gap:9px;flex-wrap:wrap;flex:none;padding:12px 18px;border-top:1px solid #342b49}.veracts small{color:var(--muted);font-size:12px}
+@media(max-width:760px){.versions{grid-template-columns:1fr;height:auto}.verlist{max-height:170px;border-right:0;border-bottom:1px solid #342b49}.vernotes{max-height:300px}}
 .layer.spot{background:none;backdrop-filter:none;place-items:start}
 .spotlight{position:fixed;border-radius:9px;box-shadow:0 0 0 9999px #0a0814c9,0 0 0 2px var(--cyan),0 0 22px #62e9f680;pointer-events:none;transition:all .22s ease}
 .box{width:min(520px,100%);max-height:100%;overflow:auto;background:var(--panel);border:1px solid #594478;border-radius:12px;padding:22px 24px;box-shadow:0 24px 80px #000a;position:relative}
@@ -513,11 +522,12 @@ function node(n,label=''){
 // Each page's own extras beside its title.
 const pageActs={Files:()=>`<button class="secondary" data-open="saves" id="open-saves">${icon('saves')}Saves from another build</button>`};
 function pageHtml(s){
+ const tail=s.page==='Updates'?news.list(s):'';
  let t=s.tree;while(t&&(t.type==='group'||t.type==='card')&&(t.children||[]).filter(Boolean).length===1)t=t.children.find(Boolean);
  if(t?.type==='table'&&t.columns===1&&t.rows.length>=3&&t.rows[0][0]?.node?.heading){
   const title=t.rows[0][0].node.text,desc=t.rows[1][0]?.node?.text,rest={...t,rows:t.rows.slice(2)};
-  return `<div class="page"><header class="pagehead"><div><h1>${esc(title)}</h1>${desc?`<p class="desc">${esc(desc)}</p>`:''}</div><div class="acts">${pageActs[s.page]?.()||''}</div></header>${node(rest)}</div>`}
- return `<div class="page">${node(s.tree)}</div>`}
+  return `<div class="page"><header class="pagehead"><div><h1>${esc(title)}</h1>${desc?`<p class="desc">${esc(desc)}</p>`:''}</div><div class="acts">${pageActs[s.page]?.()||''}</div></header>${tail}${node(rest)}</div>`}
+ return `<div class="page">${tail}${node(s.tree)}</div>`}
 
 // ---- Play --------------------------------------------------------------------------------
 function metric(i,label,value){return `<div class="metric">${icon(i)}<div><span>${label}</span><b title="${esc(value)}">${esc(value)}</b></div></div>`}
@@ -613,7 +623,7 @@ function benchCheck(){const r=state?.benchmark?.result;if(!over.hidden||document
 function play(s){return hero(s)+`<section class="launch-area" aria-label="Launch controls"><div class="launch-row"><button class="playbtn" id="launch" ${s.ready?'':'disabled'}>${icon('play')}${s.running?'RUNNING':'PLAY GAME'}</button>${benchButton(s)}<button class="iconbutton" title="Launch settings" aria-label="Launch settings" data-go="Settings" id="go-settings">${icon('settings')}</button><div class="launch-info"><strong><i class="dot ${s.ready||s.running?'':'bad'}"></i>${esc(s.status)}</strong>${s.fix?`<button class="fix" data-go="${esc(s.fix)}" id="go-fix">${esc(s.reason)} →</button>`:`<small title="${esc(s.reason)}">${esc(s.reason)}</small>`}</div><div class="launch-profile"><label for="console">Console profile</label><select class="select" id="console" aria-label="Console profile">${['Xbox Series X','Xbox Series S'].map(o=>`<option ${o===s.console?'selected':''}>${o}</option>`).join('')}</select></div></div>${benchLine(s)}<div class="metrics">${metric('controller','Console profile',s.console)}${metric('display','Output resolution',s.resolution)}${metric('speed','Frame rate',s.pacing)}${metric('chip','Upscaler / FG',s.rendering)}</div></section>`}
 
 // ---- drawing -----------------------------------------------------------------------------
-function keyFor(s){return s.page==='Play'?JSON.stringify([s.page,s.running,s.ready,s.status,s.reason,s.fix,s.console,s.resolution,s.pacing,s.rendering,s.mods,s.version,s.benchmark]):s.page==='Mods'?JSON.stringify([s.page,s.running,{...s.mods,job:s.mods.job&&s.mods.job.mod,say:0,detail:0,code:0,share:0},mui.tab]):JSON.stringify([s.page,s.tree])}
+function keyFor(s){return s.page==='Play'?JSON.stringify([s.page,s.running,s.ready,s.status,s.reason,s.fix,s.console,s.resolution,s.pacing,s.rendering,s.mods,s.version,s.benchmark]):s.page==='Mods'?JSON.stringify([s.page,s.running,{...s.mods,job:s.mods.job&&s.mods.job.mod,say:0,detail:0,code:0,share:0},mui.tab]):JSON.stringify([s.page,s.tree,s.page==='Updates'&&[s.news,s.running,news.pick,news.waiting]])}
 function markNav(page){document.querySelectorAll('[data-page]').forEach(b=>{const active=b.dataset.page===page;b.classList.toggle('active',active);if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')})}
 function render(force=false){
  if(!state)return;
@@ -656,7 +666,9 @@ function receive(raw){
  if(reply.kind==='closing'){host({kind:'window',action:'asked'});leaveWindow();return}
  // Sent without being asked for (a search finished). An answer already on its way is newer.
  if(reply.kind==='push'){if(!pending&&!queue.length){accept(reply.state);render()}return}
- const completed=pending;pending=null;
+ const completed=pending;pending=null;if(completed?.kind==='news')news.waiting='';
+ // Nothing is new since the last answer: the state held here is taken again, as if it had come.
+ if(reply.kind==='same'&&state)reply=state;
  if(reply.kind==='state'){const moved=state?.page!==reply.page;accept(reply);
   // Only now: refused (the game runs, a read-only file), the text on the page is still unsaved.
   if(completed?.kind==='mods'&&completed.action==='config-default'&&!reply.failed)configDrop();
@@ -666,7 +678,7 @@ function receive(raw){
   if(reply.failed||completed?.kind==='catalog-set'||completed?.kind==='catalog-reset')mount();
   // The clipboard was held, or the text is too long: it is there to be copied or cut by hand.
   if(completed?.kind==='crash'&&reply.crash?.bad){const t=$('#crash-text');t?.focus();if(completed.action!=='fluxer'||crash.brief.length<=reply.crash.limit)t?.select()}
-  if(completed?.kind==='ready'&&reply.tour?.due)tour.start(reply.tour.first)}
+  if(completed?.kind==='ready'){if(reply.news?.due)news.open(reply);else if(reply.tour?.due)tour.start(reply.tour.first)}}
  else if(reply.kind==='catalog'){cat.rows[reply.mode]=reply;delete cat.known[reply.mode];mount()}
  else if(reply.kind==='pictures'){Object.assign(mui.pics,reply.pictures);if(reply.large)mui.large[reply.large.id]=reply.large.picture;if(state?.page==='Mods')setTimeout(pictures,Object.keys(reply.pictures).length?30:700)}
  else if(reply.kind==='pad')pad(reply.buttons);
@@ -678,6 +690,8 @@ app.addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b||b.disabled||!state)return;
  if(b.dataset.m){modClick(b);return}
  if(b.dataset.page||b.dataset.go){goPage(b.dataset.page||b.dataset.go);return}
+ if(b.dataset.ver){news.pick=b.dataset.ver;render();$('#ver-notes')?.scrollTo(0,0);return}
+ if(b.dataset.news){news.act(b);return}
  if(b.dataset.open==='saves'){saves.open();return}
  if(b.dataset.open==='tour'){leaveText(()=>tour.start(false));return}
  if(b.dataset.cat){catalogClick(b);return}
@@ -892,6 +906,35 @@ const tour={
   const h=card.offsetHeight,w=card.offsetWidth,left=Math.min(r.right+18,innerWidth-w-16),top=Math.max(52,Math.min(r.top-20,innerHeight-h-16));
   card.style.left=Math.max(16,left)+'px';card.style.top=top+'px'}
 };
+// What changed in each version (News.cs): once after an update, and always at the end of Updates.
+const news={
+ all:/*VERSIONS*/[],since:null,pick:null,waiting:'',
+ newer(a,b){const n=v=>{const r=[];for(const x of String(v).split('.')){if(!/^\d+$/.test(x))break;r.push(+x)}return r},x=n(a),y=n(b);for(let i=0;i<Math.max(x.length,y.length);i++){const d=(x[i]||0)-(y[i]||0);if(d)return d>0}return false},
+ day(d){const t=new Date(d+'T12:00:00');return `<time datetime="${esc(d)}">${t.toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'})}</time>`},
+ points(e){return e.points.length?`<ul class="points">${e.points.map(p=>`<li>${esc(p)}</li>`).join('')}</ul>`:''},
+ // The installed version, and with it those that were jumped over since the last notes.
+ open(s){const now=this.all.find(e=>e.version===s.version);if(!now)return;
+  this.since=[now,...(s.news.seen?this.all.filter(e=>!e.pre&&e!==now&&this.newer(e.version,s.news.seen)&&this.newer(s.version,e.version)):[])];drawLayer()},
+ close(all){if(!this.since)return;this.since=null;request('news',{action:'seen'});drawLayer();
+  if(all){this.pick=null;goPage('Updates')}else if(state?.tour?.due)tour.start(state.tour.first)},
+ html(){const [now,...old]=this.since;
+  return `<section class="box news" role="dialog" aria-modal="true" aria-labelledby="news-title"><h2 id="news-title">What’s new in ${esc(now.version)}</h2><div class="newsbody" tabindex="0" role="region" aria-label="What’s new"><p class="lead">${esc(now.lead)}</p>${this.points(now)}${old.map(e=>`<h3>${esc(e.version)}${this.day(e.date)}</h3><p class="lead">${esc(e.lead)}</p>${this.points(e)}`).join('')}</div><div class="acts"><button class="linkbtn" data-l="news-all" id="news-all">All versions</button><span class="gap"></span><button class="secondary native-primary" data-l="news-close" id="news-ok">Got it</button></div></section>`},
+ // Updates: the versions on the left; on the right whether this is the latest one, the notes of the
+ // version that is chosen (at first the newest there is), and what can be done with it.
+ list(s){const n=s.news||{},newest=n.newest,all=newest?[newest,...this.all]:this.all,cur=all.find(e=>e.version===this.pick)||newest||all.find(e=>e.version===s.version)||all[0];
+  if(!cur)return '';
+  const own=cur.version===s.version,fresh=cur===newest,wait=this.waiting,off=s.running?' disabled':wait?' aria-disabled="true"':'',tag=e=>`${e.version===s.version?'<span class="tag good">Installed</span>':''}${e===newest?'<span class="tag new">New</span>':''}${e.pre?'<span class="tag">Pre-release</span>':''}`;
+  const rows=all.map((e,i)=>`<button class="ver${e===cur?' active':''}" data-ver="${esc(e.version)}" id="ver-${esc(e.version)}" aria-pressed="${e===cur}"><span><b>${esc(e.version)}</b>${tag(e)}</span>${e.date?this.day(e.date):''}</button>`).join('');
+  const [mood,title,sub]=wait==='check'?['','Looking for updates…','']:newest?['new',`${esc(newest.version)} is available`,`You have ${esc(s.version)}`]:n.unready?['new',`${esc(n.unready)} is not ready yet`,`It is listed without a complete update package. You have ${esc(s.version)}`]:n.looked?['good','You’re up to date',`You have ${esc(s.version)}, and there is no newer version`]:['','Not checked yet',`You have ${esc(s.version)}`];
+  const check=`<button class="secondary" data-news="check" id="news-check"${off}>${wait==='check'?'Checking…':'Check for updates'}</button>`;
+  const take=newest?`<button class="secondary native-primary" data-news="install" id="news-install"${off}>${wait==='install'?'Downloading…':`Download and install ${esc(newest.version)}`}</button>`:'';
+  return `<section class="versions" id="versions" aria-label="Versions"><div class="verlist" role="group" aria-label="Choose a version">${rows}</div>
+  <div class="verside"><div class="verstate ${mood}" role="status"><i></i><div><b>${title}</b><small>${sub}</small></div>${check}</div>
+  <div class="vernotes" id="ver-notes" tabindex="0" role="region" aria-label="Notes of ${esc(cur.version)}"><h2>${esc(cur.version)}${tag(cur)}</h2>${cur.date?this.day(cur.date):''}${cur.lead?`<p>${esc(cur.lead)}</p>`:''}${this.points(cur)}</div>
+  <div class="veracts">${take}<button class="secondary" data-news="page" data-v="${esc(cur.version)}" id="news-page">View on GitHub</button>${newest?`<small>${s.running?'Close the game to update.':`${newest.size} MB. Settings, saves and mods stay.`}</small>`:''}</div></div></section>`},
+ act(b){const action=b.dataset.news;if(action==='page'){request('news',{action,version:b.dataset.v});return}
+  if(this.waiting)return;this.waiting=action;if(action==='check')this.pick=null;render();request('news',{action})}
+};
 // The crash report (CrashReport.cs, CrashWindow.cs). Two texts the player can change: the full one
 // and one that fits into a chat message. The launcher is told which button was pressed and the
 // texts as they are now; the web addresses are its own. Nothing is sent from here.
@@ -926,7 +969,7 @@ const crash={
 layer.addEventListener('input',e=>{if(e.target.id!=='crash-text')return;const c=crash.now();if(!c)return;crash[crash.form]=e.target.value;const n=$('#crash-count');n.textContent=crash.count(c);n.classList.toggle('bad',crash.over(c))});
 // What had the focus when a question, the saves window or the tour opened gets it back when that
 // closes: the button itself, or the one drawn anew in its place.
-const depth={'':0,tour:1,crash:1,saves:2,ask:3};
+const depth={'':0,tour:1,news:1,crash:1,saves:2,ask:3};
 function layerBack(from){const el=from?.el?.isConnected&&from.el!==document.body?from.el:from?.id&&document.getElementById(from.id);
  if(el&&!el.disabled&&!el.closest('[inert]')&&el.getClientRects().length){el.focus({preventScroll:true});return}
  if(topLayer()===over)over.querySelector('#m-close,button')?.focus({preventScroll:true});
@@ -934,18 +977,18 @@ function layerBack(from){const el=from?.el?.isConnected&&from.el!==document.body
 function drawLayer(){
  const v=state?.saves,a=lay.ask&&{...lay.ask,...lay.ask.live?.()},c=crash.now();
  const html=a?`<section class="box${a.wide?' wide':''}" role="dialog" aria-modal="true" aria-label="${esc(a.title)}"${a.about?` aria-describedby="${a.about}"`:''}><h2>${esc(a.title)}</h2>${a.body}<div class="acts">${a.acts||`<button class="secondary" data-l="ask-no" id="ask-no">${esc(a.no||'Cancel')}</button><button class="secondary native-primary" data-l="ask-yes" id="ask-yes">${esc(a.ok)}</button>`}</div></section>`
-  :v?.open?saves.html(v):c?crash.html(c):tour.on?tour.html():'';
- const kind=a?'ask':v?.open?'saves':c?'crash':tour.on?'tour':'',was=lay.kind||'',up=depth[kind]>depth[was],down=depth[kind]<depth[was];
+  :v?.open?saves.html(v):c?crash.html(c):news.since?news.html():tour.on?tour.html():'';
+ const kind=a?'ask':v?.open?'saves':c?'crash':news.since?'news':tour.on?'tour':'',was=lay.kind||'',up=depth[kind]>depth[was],down=depth[kind]<depth[was];
  if(up)lay.from[kind]={el:document.activeElement,id:document.activeElement?.id};
  if(html!==lay.key){
   if(kind!==was)layer.innerHTML=html;else morph(layer,html);
   lay.key=html;lay.kind=kind;layer.hidden=!html;layer.classList.toggle('spot',kind==='tour'&&!tour.steps[tour.step].mid);
-  if(html&&!down&&(kind!==was||!layer.contains(document.activeElement)))(layer.querySelector('#ask-yes,#crash-copy,#tour-next,#sv-copy,#sv-close')||layer.querySelector('#ask-no')||layer.querySelector('button'))?.focus({preventScroll:true});
+  if(html&&!down&&(kind!==was||!layer.contains(document.activeElement)))(layer.querySelector('#ask-yes,#crash-copy,#news-ok,#tour-next,#sv-copy,#sv-close')||layer.querySelector('#ask-no')||layer.querySelector('button'))?.focus({preventScroll:true});
  }
  if(kind==='tour')tour.place();
  syncInert();
  // Only now: an element in an inert part of the page takes no focus.
- if(down){layerBack(lay.from[was]);if(html&&!layer.contains(document.activeElement))(layer.querySelector('#crash-copy,#tour-next,#sv-copy,#sv-close')||layer.querySelector('button'))?.focus({preventScroll:true})}}
+ if(down){layerBack(lay.from[was]);if(html&&!layer.contains(document.activeElement))(layer.querySelector('#crash-copy,#news-ok,#tour-next,#sv-copy,#sv-close')||layer.querySelector('button'))?.focus({preventScroll:true})}}
 function layerClick(b){
  const l=b.dataset.l,id=b.dataset.id,v=state?.saves,set=(v?.sets||[]).find(s=>s.id===id);
  if(l==='ask-no'){lay.ask=null;drawLayer();return}
@@ -956,6 +999,7 @@ function layerClick(b){
  if(l==='own'||l==='mend'&&v?.unfinished||(l==='copy'||l==='use')&&set){confirmBox(saves.ask(l,set,v));return}
  if(l==='crash-form'){crash.turn(id);return}
  if(l==='crash-act'){if(id==='github')crash.turn('full');else if(id==='fluxer')crash.turn('brief');crash.act(id);return}
+ if(l==='news-close'||l==='news-all'){news.close(l==='news-all');return}
  if(l==='tour-next'){tour.go(tour.step+1);return}
  if(l==='tour-back'){tour.go(tour.step-1);return}
  if(l==='tour-end'){tour.end();return}
@@ -963,7 +1007,7 @@ function layerClick(b){
 layer.addEventListener('mousedown',e=>{if(e.target===layer&&lay.kind==='saves')saves.close()});
 document.addEventListener('keydown',e=>{
  if(layer.hidden)return;
- if(e.key==='Escape'){e.preventDefault();e.stopPropagation();if(lay.ask){lay.ask=null;drawLayer()}else if(lay.kind==='saves')saves.close();else if(lay.kind==='crash')crash.act('close');else if(lay.kind==='tour')tour.end()}
+ if(e.key==='Escape'){e.preventDefault();e.stopPropagation();if(lay.ask){lay.ask=null;drawLayer()}else if(lay.kind==='saves')saves.close();else if(lay.kind==='crash')crash.act('close');else if(lay.kind==='news')news.close();else if(lay.kind==='tour')tour.end()}
  else if(e.key==='Tab'){e.stopPropagation();const all=[...layer.querySelectorAll('button,input,select,textarea,[tabindex="0"]')].filter(x=>!x.disabled&&x.getClientRects().length);if(!all.length)return;const i=all.indexOf(document.activeElement);if(e.shiftKey?i<=0:i===all.length-1){e.preventDefault();all[e.shiftKey?all.length-1:0].focus()}}
  else if(e.key==='Enter')e.stopPropagation()},true);
 // The spotlight follows its button: when the window is resized, when the sidebar changes shape
@@ -1084,9 +1128,10 @@ function pad(bits){
   else if(list&&!list.disabled)comboOpen(list);
   else target?.focus();
   return}
- if(step)moveFocus(dir)}
+ // A text longer than its box is read to its end first; then the step goes on to the next control.
+ if(step){const t=by&&target?.matches?.('.vernotes,.newsbody,.benchbody,.crashtop')?target:null;if(t&&(by<0?t.scrollTop>0:t.scrollTop+t.clientHeight<t.scrollHeight-1))t.scrollBy(0,by*60);else moveFocus(dir)}}
 // For measuring and for the preview pictures (Bench.cs, WebPreview.cs).
-const LL=window.LL={request,pad,state:()=>state,busy:()=>!!pending||queue.length>0,afterRender:null,tour,saves,crash,confirmBox};
+const LL=window.LL={request,pad,state:()=>state,busy:()=>!!pending||queue.length>0,afterRender:null,tour,news,saves,crash,confirmBox};
 // Ctrl+F, or / outside a field: the page's search box.
 document.addEventListener('keydown',e=>{const typing=e.target.matches?.('input,textarea,select');if(!((e.ctrlKey&&e.key.toLowerCase()==='f')||(e.key==='/'&&!typing)))return;const box=topLayer()===app&&screen.querySelector('input[type=search],#m-text');if(box){e.preventDefault();box.focus();box.select?.()}});
 // ---- Mods -------------------------------------------------------------------------------
@@ -1220,7 +1265,9 @@ document.addEventListener('keydown',e=>{if(over.hidden)return;if(e.key==='Escape
 function say(){const s=state?.mods?.say;if(!s){return}if(mui.said!==s.number){mui.said=s.number;notice(s.text,s.failed);if(!s.failed)footer(s.text)}}
 if(typeof window.external?.sendMessage==='function'&&typeof window.external?.receiveMessage==='function'){
  window.external.receiveMessage(receive);host({kind:'window',action:'state'});request('ready');
- setInterval(()=>{if(!pending&&!queue.length)request('poll')},800);
+ // Out of sight (minimised, a game over it) it asks every four seconds, and at once when seen again.
+ let unseen=0;setInterval(()=>{if(document.hidden&&++unseen%5)return;if(!pending&&!queue.length)request('poll')},800);
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!pending&&!queue.length)request('poll')});
  (function padLoop(){setTimeout(()=>{if(document.hasFocus()&&!pending&&!queue.length)request('pad');padLoop()},padWait)})();
 }else{screen.innerHTML='<div class="page"><h1>Liveleek desktop UI</h1><p class="desc">This file requires the Photino C# host. No game actions are simulated.</p><div class="empty">Open the built Liveleek.exe.</div></div>';footer('Desktop bridge not connected.');document.querySelectorAll('[data-page]').forEach(b=>b.disabled=true)}
 </script></body></html>

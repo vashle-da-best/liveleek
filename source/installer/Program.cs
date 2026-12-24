@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -146,7 +147,14 @@ namespace LiveleekSetup {
                 Check(gtx1060.IsLegacyWarningGpu && gtx1060.WarningMessage.Contains("GTX 10-series"), "GTX 1060 shows legacy warning");
                 Check(!rec1060.Presets[0].RayTracing && rec1060.Presets[0].Upscaler == "fsr" && rec1060.Presets[0].Advanced["LARP_ALLOW_NO_RT"] == "1", "GTX 1060 disables RT and enables low-end fallback");
 
-                File.WriteAllText(report, "PASS: installer hashes, versions, settings reader, folder rules, fresh install, in-place update, and hardware optimization wizard.");
+                // Every step at every display scaling, with a new card, an old one, and one with every warning.
+                var worst = LiveleekHardware.HardwareAdvisor.Classify("NVIDIA GeForce GTX 1650 SUPER", 4096, false, 256, "Intel(R) Core(TM) i5-3570K CPU @ 3.40GHz", 4, 8, 1920, 1080, 60, false);
+                var misfits = new[] { 0.8f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.25f, 2.5f, 3f, 3.5f }.SelectMany(s =>
+                    SetupForm.Check(payload, s, new[] { rtx5070, gtx1060, worst }, Environment.GetEnvironmentVariable("LIVELEEK_SETUP_PICTURES"))).ToList();
+                Check(misfits.Count == 0, "the window's layout:\n" + string.Join("\n", misfits.Distinct()));
+                Check(Dpi.For(96, new Size(1920, 1040)) == 1 && Dpi.For(144, new Size(2560, 1400)) == 1.5f && Dpi.For(288, new Size(3840, 2100)) < 3 && Dpi.For(288, new Size(3840, 2100)) * Dpi.Height <= 2100 && Dpi.For(144, new Size(1366, 728)) * Dpi.Width <= 1366, "the scale for a screen");
+
+                File.WriteAllText(report, "PASS: installer hashes, versions, settings reader, folder rules, fresh install, in-place update, hardware optimization wizard, and every step from 80 to 350 % display scaling.");
             } finally {
                 try { Directory.Delete(root, true); } catch (Exception) { }
             }

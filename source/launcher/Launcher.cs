@@ -324,6 +324,7 @@ namespace Liveleek {
         /// text that is typed and not saved.
         void ShowReread() {
             install.Reread=false;
+            if(AutoUpdate.Found?.Pre==true && !profile.PreReleases) AutoUpdate.Forget();
             if(Unsaved(main)) return;
             string said=message.Text; ShowPage(page); message.Text=said;
         }

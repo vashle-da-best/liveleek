@@ -46,6 +46,22 @@ namespace Liveleek {
             if(Running && benchmark==null || WebWindowHandle==IntPtr.Zero || GetForegroundWindow()!=WebWindowHandle) return -1;
             return TryReadController(out int buttons) ? buttons : -1;
         }
+        /// The state the page was last answered with, as text; null: it must be told in full.
+        string webShown;
+        /// A state sent without being asked for: the page may be waiting for an answer and leave it.
+        internal void WebPushed() { webShown=null; }
+        /// The answer to a message, as text. To a poll that finds nothing new it is only "same". The page
+        /// asks every 0.8 seconds, and Photino never frees the text of a message it sends (its issue #165):
+        /// the whole state each time held 4 GB after four hours of an open launcher (1.3.58).
+        internal string WebAnswer(JsonElement request) {
+            string kind=request.GetProperty("kind").GetString();
+            var answer=WebDispatch(request);
+            string text=JsonSerializer.Serialize(answer);
+            if(kind=="pad" || kind=="pictures" || kind=="catalog") return text;
+            if(kind=="poll" && text==webShown) return "{\"kind\":\"same\"}";
+            webShown=text;
+            return text;
+        }
         internal object WebDispatch(JsonElement request) {
             string kind=request.GetProperty("kind").GetString();
             if(kind=="pad") return new { kind="pad", buttons=WebPad() };
@@ -71,6 +87,7 @@ namespace Liveleek {
                 case "catalog-set": WebCatalogSet(request); break;
                 case "catalog-reset": WebCatalogReset(); break;
                 case "tour": WebTourDone(); break;
+                case "news": WebNews(request); break;
                 case "saves": WebSaves(request); break;
                 case "benchmark": WebBenchmark(request); break;
                 case "crash": WebCrash(request); break;
@@ -140,7 +157,7 @@ namespace Liveleek {
                 mods=page=="Mods"?Mods.View():page=="Play"?ModsLine():null,
                 // On the other pages only its result, which comes up wherever the player is by then.
                 benchmark=page=="Play" || benchmark==null && benchmarkResult!=null?BenchmarkView():null,
-                tour=WebTour(), saves=WebSavesView(), crash=CrashView(),
+                tour=WebTour(), news=WebNews(), saves=WebSavesView(), crash=CrashView(),
                 tree=page=="Play" || page=="Mods"?null:DescribeWeb(main)
             };
         }

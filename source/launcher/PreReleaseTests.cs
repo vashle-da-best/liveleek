@@ -18,7 +18,7 @@ namespace Liveleek {
         const string Latest="https://api.github.com/repos/vashle-da-best/liveleek/releases/latest", Listing="https://api.github.com/repos/vashle-da-best/liveleek/releases?per_page=100";
 
         /// One release as GitHub writes it. `fault`: what is wrong with it.
-        static string Made(string tag,bool pre=false,string fault=null) {
+        internal static string Made(string tag,bool pre=false,string fault=null) {
             string zip="Liveleek-Windows-x64-"+tag+"-UPDATE.zip", at=(fault=="foreign" ? "https://example.com" : Repo)+"/releases/download/"+(fault=="dots" ? "../../../../else/evil/releases/download/" : "")+tag+"/";
             if(fault=="other zip") zip="Liveleek-Windows-x64-1.2.85.koala-UPDATE.zip";
             var assets=new List<object>();
@@ -26,8 +26,8 @@ namespace Liveleek {
             if(fault!="no sha") assets.Add(new { name=zip+".sha256", size=100, digest=(string)null, browser_download_url=(fault=="foreign sha" ? "https://example.com" : Repo)+"/releases/download/"+tag+"/"+zip+".sha256" });
             return JsonSerializer.Serialize(new { tag_name=tag, draft=fault=="draft", prerelease=pre, html_url=Repo+"/releases/tag/"+tag, body="notes", assets });
         }
-        static string All(params string[] releases) { return "["+String.Join(",",releases)+"]"; }
-        static HttpResponseMessage Answer(string text,int code=200,params (string,string)[] headers) {
+        internal static string All(params string[] releases) { return "["+String.Join(",",releases)+"]"; }
+        internal static HttpResponseMessage Answer(string text,int code=200,params (string,string)[] headers) {
             var answer=new HttpResponseMessage((HttpStatusCode)code) { Content=new StringContent(text) };
             foreach(var h in headers) answer.Headers.TryAddWithoutValidation(h.Item1,h.Item2);
             return answer;
@@ -45,7 +45,7 @@ namespace Liveleek {
             readonly Func<IWin32Window,AutoUpdate.Release,bool,DialogResult> ask=AutoUpdate.AskPre;
             readonly Func<bool> playing=AutoUpdate.Playing; readonly Func<DateTimeOffset> now=AutoUpdate.Now;
             internal World() {
-                AutoUpdate.RestUntil=default; AutoUpdate.Playing=()=>false; AutoUpdate.Now=()=>Time; AutoUpdate.Have=Runs;
+                AutoUpdate.RestUntil=default; AutoUpdate.Forget(); AutoUpdate.Playing=()=>false; AutoUpdate.Now=()=>Time; AutoUpdate.Have=Runs;
                 AutoUpdate.Send=(request,list,cancel)=> {
                     Require(request.Method==HttpMethod.Get && request.Headers.Accept.ToString()=="application/vnd.github+json" && list==!request.RequestUri.AbsoluteUri.EndsWith("/latest"),"the request itself");
                     Asked.Add(request.RequestUri.AbsoluteUri); return Reply(request.RequestUri.AbsoluteUri);
@@ -54,7 +54,7 @@ namespace Liveleek {
                 AutoUpdate.AskPre=(owner,release,have)=>{ Offers.Add(release.Version+(have ? " from a pre-release" : "")); return Says; };
             }
             internal void Clear() { Asked.Clear(); Boxes.Clear(); Offers.Clear(); AutoUpdate.RestUntil=default; }
-            public void Dispose() { AutoUpdate.Send=send; AutoUpdate.Box=box; AutoUpdate.AskPre=ask; AutoUpdate.Playing=playing; AutoUpdate.Now=now; AutoUpdate.Have=have; AutoUpdate.RestUntil=default; }
+            public void Dispose() { AutoUpdate.Send=send; AutoUpdate.Box=box; AutoUpdate.AskPre=ask; AutoUpdate.Playing=playing; AutoUpdate.Now=now; AutoUpdate.Have=have; AutoUpdate.RestUntil=default; AutoUpdate.Forget(); }
         }
         /// The version these tests are written for, whatever this build is.
         const string Runs="1.3.58.ribbit";
@@ -239,9 +239,11 @@ namespace Liveleek {
                         profile.CheckUpdates=false; world.Clear(); world.Says=DialogResult.No; box.Checked=true; Require(world.Boxes.Single().Contains("Check at start is off"),kind+"Check at start is off"); profile.CheckUpdates=true;
                         // Another window switched it off: this one takes that in and does not ask for pre-releases.
                         var other=new Install(install.Root); var theirs=other.Read(); theirs.PreReleases=false; other.Save(theirs); world.Clear();
-                        Under(host).OfType<PillButton>().Single(b=>b.Text=="Check for updates").WebClick(); Require(world.Asked.Count==0 && world.Boxes.Count==0 && !profile.PreReleases,kind+"another window's change is not seen");
+                        if(web) host.WebDispatch(JsonSerializer.SerializeToElement(new { kind="news", action="check" })); else Under(host).OfType<PillButton>().Single(b=>b.Text=="Check for updates").WebClick();
+                        Require(world.Asked.Count==0 && world.Boxes.Count==0 && !profile.PreReleases,kind+"another window's change is not seen");
                         // The searches.
                         if(web) {
+                            NewsTests.Page(host,world,profile,install);
                             foreach(string mode in new[]{ "advanced","game" }) {
                                 var row=JsonSerializer.SerializeToElement(host.WebDispatch(JsonSerializer.SerializeToElement(new { kind="catalog", mode }))).GetProperty("elsewhere")[0];
                                 Require(row.GetProperty("label").GetString()==Launcher.PreName && row.GetProperty("page").GetString()=="Updates",kind+"not in the search of "+mode);

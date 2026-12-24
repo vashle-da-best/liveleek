@@ -149,7 +149,7 @@ namespace Liveleek {
                         .Replace(esc(root),esc(@"D:\Games"));
                 };
                 var written=new List<string>();
-                var ui=new UiState { Tour=UiState.TourNow };
+                var ui=new UiState { Tour=UiState.TourNow, NewsSeen=BuildIdentity.Version };
                 using(var host=new Launcher(install,profile,null,true)) {
                     host.StartWeb(ui,false,json=>{ });
                     host.SavesRoots=new[]{drive}; host.SavesAppData=new[]{local,roaming,low};
@@ -235,6 +235,10 @@ namespace Liveleek {
                     write("activity",go("Activity"),null);
                     write("updates",go("Updates"),null);
                     profile.PreReleases=true; write("updates-pre-release",go("Updates"),null); profile.PreReleases=false;
+                    write("updates-older",go("Updates"),"document.querySelectorAll('.ver')[3].click()");
+                    AutoUpdate.Found=NewsTests.Sample(); AutoUpdate.Looked=true; write("updates-available",go("Updates"),null);
+                    AutoUpdate.Found=null; write("updates-latest",go("Updates"),null); AutoUpdate.Forget();
+                    write("whats-new",go("Play"),"const s=LL.state();s.news.seen='1.3.54.bunny';LL.news.open(s)");
                     // The saves window, its two questions, and the tour.
                     go("Files");
                     host.ShowSaves(saves,true);
@@ -289,7 +293,7 @@ namespace Liveleek {
                 Directory.CreateDirectory(bare.Root);
                 Install.Write(Path.Combine(bare.Root,"mods","catalog","mods.json"),"{\"mods\":[]}");
                 using(var host=new Launcher(bare,new Profile(),null,true)) {
-                    host.StartWeb(new UiState { Tour=UiState.TourNow },true,json=>{ });
+                    host.StartWeb(new UiState { Tour=UiState.TourNow, NewsSeen=BuildIdentity.Version },true,json=>{ });
                     var state=JsonSerializer.SerializeToElement(host.WebDispatch(JsonSerializer.SerializeToElement(new { kind="ready" })));
                     object advanced=host.WebDispatch(JsonSerializer.SerializeToElement(new { kind="catalog", mode="advanced" }));
                     object game=host.WebDispatch(JsonSerializer.SerializeToElement(new { kind="catalog", mode="game" }));

@@ -25,7 +25,7 @@ namespace Liveleek {
         Action<string> webPush;
         internal UiState Ui { get { return ui; } }
 
-        internal void StartWeb(UiState state,bool first,Action<string> push,bool later=false) { ui=state ?? new UiState(); firstRun=first; webPush=push; AdviceRecall(); if(!later) WebOpened(); }
+        internal void StartWeb(UiState state,bool first,Action<string> push,bool later=false) { ui=state ?? new UiState(); firstRun=first; webPush=push; if(first) ui.NewsSeen=BuildIdentity.Version; AdviceRecall(); if(!later) WebOpened(); }
         /// The start's own work. The web window has it wait for the page's first word: a run's crash is
         /// offered once, and a window that never comes up must not use that up.
         internal void WebOpened() { System.Threading.Tasks.Task.Run(()=>{ AtStart(); FullSetup.Tidy(); }); }

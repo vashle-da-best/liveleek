@@ -1,0 +1,99 @@
+# 1.3.59.ribbit | 2026-12-25
+A small update, mostly for the launcher and Setup.
+- The launcher sent its whole page to its own window over and over. After a search for saves that included every save found, and it could take gigabytes in a few hours. It now sends only what changed.
+- What is new opens once after an update. Updates shows whether you have the latest version, and what every version changed.
+- Setup's text is no longer cut off when Windows' display scaling is above 100%.
+- The game does a little less work: on silent reverb, on files it already holds in memory, and on ray-traced leaves and fences when many come up at once.
+
+# 1.3.58.ribbit | 2026-12-24
+Faster and steadier, with a benchmark mode and a new launcher layout.
+- A fast drive went from 19.6 to 25.5 fps on our test PC, and its longest hitch from 1.26 to 0.13 seconds. Frames made by frame generation are not counted.
+- The first start prepares the game's shaders again, which can take 10 to 20 minutes or more. Later starts are quick.
+- The shadows of leaves are fixed, and so is a tear with frame generation as a car passed from behind.
+- New launcher layout with a window that resizes, a search in Settings and a short tour.
+- Benchmark mode flies a fixed route and suggests settings if it ran poorly.
+- Saves from other builds can be found and copied, with a backup.
+- After a crash the launcher says why as far as it can tell, and offers a small report. Nothing is sent by itself.
+- Alt+F4 closes the game cleanly, and your player name is applied properly.
+
+# 1.3.54.1.bunny | 2026-12-21
+A hotfix for updating. The game runs as in 1.3.54.
+- Updating from 1.3.43 or older works again. It stopped at a file those launchers did not know.
+- New runtime files can no longer stop an update.
+
+# 1.3.54.bunny | 2026-12-21
+What mods draw shows with frame generation on.
+- Menus and HUDs drawn through VISE show with frame generation, such as the emote wheel of More VI Emotes.
+- Discover says where its mods are listed and where their files come from.
+- ReShade no longer stops the Mods page with an error.
+- Mod profiles are saved and read more safely.
+
+# 1.3.52.bunny | 2026-12-21
+The Mods page.
+- Find, install, update and remove mods in the launcher.
+- Mod profiles keep their own files and settings, and can be shared with a code.
+- One switch turns all mods off without losing anything.
+- A runtime for older processors is included.
+
+# 1.3.43.bunny | 2026-12-19
+A hardware wizard, and a lot of work on speed and stability.
+- The hardware wizard looks at your PC and suggests settings.
+- RTX 40 and 50 cards can use their own hardware for ray-traced leaves and fences.
+- Fixes for graphics card hangs with ray tracing.
+- Less processor work per frame, and steadier memory use.
+- A new warm-up screen, and more detail in the F9 statistics.
+
+# 1.3.32.wallaby | 2026-12-16
+A small step in how memory is sent to the graphics card.
+- Copies to the card skip ranges that are already done with.
+- Includes the launcher and card memory work of 1.3.31.
+
+# 1.3.29.wallaby | 2026-12-14
+More careful use of card memory.
+- New profiles only report which textures could be let go, instead of acting on it. Saved settings are kept.
+- New switches under Settings, Advanced for sharing and moving card memory.
+
+# 1.3.28.wallaby | 2026-12-13 | pre-release
+A test version for lower card memory use.
+- Small copies on the card are packed closely instead of taking 64 KB each.
+- Copies that were not used for a while are let go when card memory is full.
+- The log says once a minute what card memory is used for.
+
+# 1.3.24.wallaby | 2026-12-13
+Fewer hitches from textures.
+- Texture detail is uploaded on a thread of its own and no longer holds up a frame.
+- Setup became a separate installer that downloads the latest version itself.
+- Apply update installs an update ZIP after checking it.
+
+# 1.3.14.kangaroo | 2026-12-13
+A small update after 1.3.12.
+- Shorter hitches are recorded too.
+- Copies of game memory on the card have heaps of their own, so that others can empty.
+- Memory is given back a little before the card's budget is reached.
+
+# 1.3.12.kangaroo | 2026-12-13
+Hitches are recorded, and card memory runs out less suddenly.
+- A log of long frames that shows where their time went.
+- Optional texture pressure acts before card memory is over its budget.
+- More card memory is kept free for Ray Reconstruction and frame generation on cards below 14 GB.
+
+# 1.3.10.kangaroo | 2026-12-13
+A new launcher window, and Ray Reconstruction to try.
+- New launcher look, with controller support and hardware setup.
+- Ray Reconstruction as an option.
+- Smaller texture and buffer memory on cards up to 12 GB.
+- Empty texture memory is given back when card memory is full.
+
+# 1.2.98.koala | 2026-12-12
+Runtime and launcher brought up to date.
+- NVIDIA's Streamline can be tried as an option. It is off by default.
+- Keeps the lower memory use of 1.2.95.
+
+# 1.2.95.koala | 2026-12-12
+For cards with less memory.
+- A low-memory profile is chosen by itself on NVIDIA cards with 6 to 8 GB.
+- Owners of an RTX 3060 12 GB can try it too.
+
+# 1.2.85.koala | 2026-12-11
+The first public version.
+- The launcher and the runtime in one package, with updates from a ZIP that is checked first.

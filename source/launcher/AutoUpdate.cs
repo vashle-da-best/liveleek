@@ -29,7 +29,7 @@ namespace Liveleek {
         }
 
         internal sealed class Release {
-            public string Version, Notes, Page, ZipUrl, ZipName, ShaUrl, Digest;
+            public string Version, Notes, Page, ZipUrl, ZipName, ShaUrl, Digest, Date;
             public long Size;
             /// Marked as a pre-release on GitHub (PreRelease.cs).
             public bool Pre;
@@ -75,6 +75,7 @@ namespace Liveleek {
                 Version=tag,
                 Notes=root.TryGetProperty("body",out var body) ? body.GetString() : "",
                 Page=root.TryGetProperty("html_url",out var page) ? page.GetString() : "",
+                Date=root.TryGetProperty("published_at",out var at) && at.ValueKind==JsonValueKind.String ? at.GetString() : null,
                 Pre=Yes(root,"prerelease")
             };
             string wanted="Liveleek-Windows-x64-"+tag+"-UPDATE.zip";
@@ -152,10 +153,12 @@ namespace Liveleek {
             if(profile.PreReleases && !install.FromBackup) {
                 Listed list;
                 try { list=List(TimeSpan.FromSeconds(4),Have); } catch(Exception) { return false; }
+                Look(Pick(list.Good,Have,null));
                 latest=Pick(list.Good,Have,profile.SkippedUpdate,profile.SkippedPre);
                 return latest!=null && Offer(null,install,profile,latest,list.HavePre);
             }
             try { latest=Latest(TimeSpan.FromSeconds(4)); } catch(Exception) { return false; }
+            Look(latest);
             if(latest==null || !Newer(latest.Version,Have)) return false;
             if(String.Equals(profile.SkippedUpdate,latest.Version,StringComparison.OrdinalIgnoreCase)) return false;
             return Offer(null,install,profile,latest);
@@ -170,7 +173,7 @@ namespace Liveleek {
                 try { list=List(TimeSpan.FromSeconds(15),Have); }
                 catch(NoAnswer) { throw; }
                 catch(Exception e) { throw new InvalidOperationException("Could not reach GitHub to check for updates. "+e.GetBaseException().Message); }
-                latest=Pick(list.Good,Have,null);
+                latest=Pick(list.Good,Have,null); Look(latest);
                 if(latest!=null) return Offer(owner,install,profile,latest,list.HavePre);
                 Box(owner,NothingNewer(list,Have),"Liveleek update",MessageBoxButtons.OK,MessageBoxIcon.Information);
                 return false;
@@ -178,6 +181,7 @@ namespace Liveleek {
             try { latest=Latest(TimeSpan.FromSeconds(15)); }
             catch(NoAnswer) { throw; }
             catch(Exception e) { throw new InvalidOperationException("Could not reach GitHub to check for updates. "+e.GetBaseException().Message); }
+            Look(latest);
             if(latest==null || !Newer(latest.Version,Have)) {
                 Box(owner,"Liveleek "+Short(Have)+" is up to date."+
                     (latest==null ? "" : " The latest release is "+Short(latest.Version)+"."),"Liveleek update",MessageBoxButtons.OK,MessageBoxIcon.Information);
@@ -186,12 +190,42 @@ namespace Liveleek {
             return Offer(owner,install,profile,latest);
         }
 
-        static bool Offer(IWin32Window owner,Install install,Profile profile,Release latest,bool havePre=false) {
+        /// What the last check of this session said, for the Updates page: the newest version that can be
+        /// installed (skipped or not), or null with `Looked` when this one is up to date.
+        internal static Release Found; internal static bool Looked;
+        /// A newer version that is listed without a complete update package, when nothing else is newer.
+        internal static string Unready;
+        static void Look(Release newest) { Found=newest!=null && Newer(newest.Version,Have) ? newest : null; Looked=true; Unready=null; }
+        internal static void Forget() { Found=null; Looked=false; Unready=null; }
+        /// A check that only fills the page: no question and no message box.
+        internal static void CheckQuiet(Profile profile) {
+            if(Playing()) throw new InvalidOperationException("Close the game before updating Liveleek.");
+            try {
+                if(!profile.PreReleases) { Look(Latest(TimeSpan.FromSeconds(15))); return; }
+                var list=List(TimeSpan.FromSeconds(15),Have);
+                Look(Pick(list.Good,Have,null)); if(Found==null) Unready=list.Unusable;
+            }
+            catch(NoAnswer) { throw; }
+            catch(Exception e) { throw new InvalidOperationException("Could not reach GitHub to check for updates. "+e.GetBaseException().Message); }
+        }
+        /// The button beside the version that was found. It is the answer already: only a pre-release still
+        /// says what it is. True when this launcher should close.
+        internal static bool Take(IWin32Window owner,Install install,Profile profile) {
+            if(Playing()) throw new InvalidOperationException("Close the game before updating Liveleek.");
+            if(Found==null) throw new InvalidOperationException("Check for updates first.");
+            // The launcher may have been open for hours: what was withdrawn, replaced or made a pre-release
+            // since is not installed, nor a pre-release that another window switched off.
+            var shown=Found; CheckQuiet(profile);
+            if(Found==null) throw new InvalidOperationException("Liveleek "+shown.Version+" is no longer offered.");
+            if(Found.Version!=shown.Version || Found.Digest!=shown.Digest || Found.Pre!=shown.Pre) throw new InvalidOperationException("GitHub's offer has changed: it is now Liveleek "+Named(Found)+". Press the button again to install it.");
+            return Offer(owner,install,profile,Found,false,true);
+        }
+        static bool Offer(IWin32Window owner,Install install,Profile profile,Release latest,bool havePre=false,bool wanted=false) {
             string ask="Liveleek "+Short(latest.Version)+" is available. You have "+Short(Have)+".\n\n"+
                 "Download and install it now? ("+Math.Max(1,latest.Size>>20)+" MB)\n\n"+
                 "Liveleek closes, updates and opens again. Settings, saves, caches and your DLLs stay.\n\n"+
                 "Yes: update now.   No: skip this version.   Cancel: ask again next time.";
-            var answer=latest.Pre ? AskPre(owner,latest,havePre) : Box(owner,ask,"Liveleek update",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Information);
+            var answer=latest.Pre ? AskPre(owner,latest,havePre) : wanted ? DialogResult.Yes : Box(owner,ask,"Liveleek update",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Information);
             if(answer==DialogResult.No) {
                 // Each kind in its own place: in one place two versions that are out together push each
                 // other out, and the question comes at every start.
@@ -231,6 +265,7 @@ namespace Liveleek {
                     cancel.Cancel();
                 };
                 window.Controls.Add(status); window.Controls.Add(stop); window.Controls.Add(bar);
+                Theme.Fit(window);
                 window.Shown+=async (s,e)=>{
                     try {
                         Directory.CreateDirectory(folder);

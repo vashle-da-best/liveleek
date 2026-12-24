@@ -250,7 +250,7 @@ using System.Xml;
 namespace Liveleek {
     internal static class BuildIdentity {
 #if BUNNY1354
-        internal const string Version="1.3.58.ribbit";
+        internal const string Version="1.3.59.ribbit";
 #elif BUNNY1344
         internal const string Version="1.3.44.bunny";
 #elif BUNNY1343

@@ -28,6 +28,7 @@ namespace Liveleek {
             // Nor at its event log, its clipboard and its browser.
             Launcher.CrashEvents=_=>null; Launcher.CrashPatience=TimeSpan.Zero; Launcher.CrashClipboard=_=>{ }; Launcher.CrashOpen=_=>throw new InvalidOperationException("A test opened something.");
             try {
+                NewsTests.Rules();
                 ModTests.Run(root);
                 SaveTests.Window(root);
                 CrashTests.Window(root);
@@ -57,6 +58,18 @@ namespace Liveleek {
                     Require(home.GetProperty("ready").GetBoolean()==false,"An empty installation was marked ready.");
                     Require(home.GetProperty("tour").GetProperty("due").GetBoolean() && home.GetProperty("tour").GetProperty("first").GetBoolean() && home.GetProperty("saves").ValueKind==JsonValueKind.Null,
                         "A first start is not offered the tour.");
+                    // 1.3.59: a poll that finds nothing new is answered with a word, everything else in full.
+                    string Answer(object request)=>host.WebAnswer(JsonSerializer.SerializeToElement(request));
+                    const string Same="{\"kind\":\"same\"}";
+                    Answer(new {kind="poll"});
+                    Require(Answer(new {kind="poll"})==Same,"An unchanged page was sent again.");
+                    Require(Answer(new {kind="ready"}).StartsWith("{\"kind\":\"state\"") && Answer(new {kind="poll"})==Same,"A page that starts anew was not told its state.");
+                    string turned=Answer(new {kind="navigate",page="Settings"});
+                    Require(turned.StartsWith("{\"kind\":\"state\"") && turned.Contains("\"page\":\"Settings\"") && Answer(new {kind="poll"})==Same,"A change of page was not told, or told twice.");
+                    Dispatch(new {kind="navigate",page="Play"});
+                    Require(Answer(new {kind="poll"}).Contains("\"page\":\"Play\"") && Answer(new {kind="poll"})==Same,"A poll kept a change to itself.");
+                    host.WebPushed();
+                    Require(Answer(new {kind="poll"}).StartsWith("{\"kind\":\"state\""),"A state the page may have left was not told again.");
                     var toured=Dispatch(new {kind="tour"});
                     Require(!toured.GetProperty("tour").GetProperty("due").GetBoolean() && !UiState.Load(install).TourDue && File.Exists(UiState.FileFor(install)) && !File.Exists(install.Saved),
                         "The tour is offered again after it was finished or skipped, or remembering it wrote the profile.");

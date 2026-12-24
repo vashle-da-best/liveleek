@@ -14,6 +14,7 @@
     <EmbeddedResource Include="Resources/game.tsv" LogicalName="Liveleek.Game" />
     <EmbeddedResource Include="Resources/environment.tsv" LogicalName="Liveleek.Environment" />
     <EmbeddedResource Include="Resources/mod-recipes.json" LogicalName="Liveleek.ModRecipes" />
+    <EmbeddedResource Include="Resources/versions.md" LogicalName="Liveleek.Versions" />
     <EmbeddedResource Include="Resources/advice.json" LogicalName="Liveleek.Advice" />
     <EmbeddedResource Include="Resources/Liveleek.ico" LogicalName="Liveleek.Icon" />
     <EmbeddedResource Include="Resources/HeaderLogo.png" LogicalName="Liveleek.HeaderLogo" />

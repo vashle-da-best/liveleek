@@ -18,6 +18,27 @@ namespace Liveleek {
         internal static float Zoom=1;
         /// How many pixels stand for one at 96 dpi, where `control` is.
         internal static float Scale(Control control) { return control.DeviceDpi/96f*Zoom; }
+        /// A small window written for 96 dpi, once all is in it: its sizes grow as its letters do, as
+        /// far as the screen reaches (up to 1.3.58 the letters alone grew).
+        internal static void Fit(Form window) {
+            float z=Scale(window); if(z<1.01f) return;
+            Func<int,int> px=at96=>at96==Int32.MaxValue ? at96 : (int)Math.Round(at96*z);
+            Func<Padding,Padding> pad=p=>new Padding(px(p.Left),px(p.Top),px(p.Right),px(p.Bottom));
+            Action<Control> grow=null; grow=c=> {
+                foreach(Control child in c.Controls) {
+                    child.Padding=pad(child.Padding); child.Margin=pad(child.Margin);
+                    child.MaximumSize=new Size(px(child.MaximumSize.Width),px(child.MaximumSize.Height)); child.MinimumSize=new Size(px(child.MinimumSize.Width),px(child.MinimumSize.Height));
+                    if(!child.AutoSize && (child.Dock==DockStyle.Top || child.Dock==DockStyle.Bottom)) child.Height=px(child.Height);
+                    grow(child);
+                }
+            };
+            var room=Screen.FromPoint(Cursor.Position).WorkingArea.Size; var client=window.ClientSize; var least=window.MinimumSize;
+            window.SuspendLayout();
+            window.MinimumSize=new Size(Math.Min(px(least.Width),room.Width),Math.Min(px(least.Height),room.Height));
+            window.Padding=pad(window.Padding); grow(window);
+            window.ClientSize=new Size(Math.Min(px(client.Width),room.Width-px(20)),Math.Min(px(client.Height),room.Height-px(48)));
+            window.ResumeLayout(true);
+        }
         public static Font Font(float size,bool bold=false) { return new Font("Segoe UI",size*Zoom,bold?FontStyle.Bold:FontStyle.Regular); }
         public static Font Mono(float size) { return new Font("Consolas",size*Zoom,FontStyle.Bold); }
 

@@ -72,24 +72,22 @@ namespace LiveleekHardware {
                 var warnings = new List<string>();
                 if (Arch == GpuArchitecture.NvidiaGtx10 || Arch == GpuArchitecture.NvidiaLegacy) {
                     warnings.Add(
-                        "Legacy NVIDIA GTX 10-series / non-RT GPU detected (" + GpuName + "). " +
-                        "GTA VI via Liveleek is designed for DXR 1.1 hardware ray-tracing cards (RTX 20-series / RX 6000+ or newer) and may not run great on this card. " +
-                        "Low-end optimizations (Ray Tracing Off, screen-space ambient fallback, FSR upscaling, and aggressive VRAM saving) will be turned on to give it the best chance of running.");
+                        "GTX 10-series or older card: ray tracing will be off, and the game may run poorly.");
                 } else if (Arch == GpuArchitecture.NvidiaGtx16) {
                     warnings.Add(
-                        "GTX 16-series GPU detected (" + GpuName + "). This card lacks hardware DXR 1.1 ray tracing, so Ray Tracing will be disabled with screen-space ambient fallback and FSR upscaling enabled. Performance may be limited in heavy open-world scenes.");
+                        "GTX 16-series card: ray tracing will be off, and busy scenes may run slowly.");
                 } else if (Arch == GpuArchitecture.AmdLegacy || Arch == GpuArchitecture.Integrated || !HasHardwareRt) {
                     warnings.Add(
-                        "Non-RT or integrated GPU detected (" + GpuName + "). Hardware ray tracing is unavailable, so Liveleek will apply low-end fallback optimizations; performance may be very limited.");
+                        "This card has no hardware ray tracing. Ray tracing will be off and the low-end settings on; the game may run poorly.");
                 }
                 if (VramMiB > 0 && VramMiB < 8000) {
-                    warnings.Add("Low VRAM detected (" + VramMiB + " MiB): Series S profile, texture pressure, and coarser mip limits will be enabled to avoid VRAM crashes.");
+                    warnings.Add("Low VRAM (" + VramMiB + " MiB): Series S profile and lower texture detail, to avoid crashes.");
                 }
                 if (RamGiB > 0 && RamGiB < 16) {
-                    warnings.Add("System RAM is under 16 GiB (" + RamGiB + " GiB): decoded RAM cache will be minimized and a large Windows pagefile is strongly recommended.");
+                    warnings.Add("Little memory (" + RamGiB + " GiB): a smaller cache is used. Give Windows a large page file.");
                 }
                 if (CpuTier <= 1) {
-                    warnings.Add("Older or low-core CPU detected (" + CpuName + "): background pipeline compilation threads will be reduced to avoid stutter.");
+                    warnings.Add("Few processor cores: fewer background threads are used, to avoid stutter.");
                 }
                 return string.Join("\n", warnings);
             }

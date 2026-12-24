@@ -210,7 +210,7 @@ namespace LiveleekSetup {
             var list = new List<Component> {
                 new Component {
                     Id = "webview2", Title = "Microsoft Edge WebView2 Runtime",
-                    Detail = "Draws the Liveleek launcher window. Windows 11 usually has it already.",
+                    Detail = "Draws the launcher window. Windows 11 usually has it.",
                     Source = "Microsoft", Size = 2 << 20, Microsoft = true,
                     Url = "https://go.microsoft.com/fwlink/p/?LinkId=2124703", Arguments = "/silent /install",
                     Present = WebView2Version() is string v ? "Installed · " + v : null, Default = true,
@@ -249,7 +249,7 @@ namespace LiveleekSetup {
                     Id = "vcredist", Title = "Microsoft Visual C++ runtime (x64)",
                     Detail = vcCarried
                         ? "This Liveleek carries the DLLs it needs. Install this only if larp.exe reports a missing DLL."
-                        : "larp.exe needs it (VCRUNTIME140.dll, MSVCP140.dll), and this package does not carry those DLLs.",
+                        : "The game needs its DLLs, and this package does not carry them.",
                     Source = "Microsoft", Size = 25 << 20, Microsoft = true, Default = !vcCarried,
                     Url = "https://aka.ms/vs/17/release/vc_redist.x64.exe", Arguments = "/install /passive /norestart",
                     Present = VcRuntimeInstalled() ? "Installed" : null,

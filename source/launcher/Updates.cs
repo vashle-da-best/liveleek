@@ -23,7 +23,7 @@ namespace Liveleek {
             var automatic=new DarkCheck { Text=profile.CheckUpdates?"Enabled":"Disabled", AccessibleName="Check for updates when Liveleek starts",
                 Checked=profile.CheckUpdates, AutoSize=true, Font=Theme.Font(8.75f), SwitchStyle=true };
             automatic.CheckedChanged+=(s,e)=>Apply(()=>{ automatic.Text=automatic.Checked?"Enabled":"Disabled"; profile.CheckUpdates=automatic.Checked; profile.SkippedUpdate=""; profile.SkippedPre=""; Save(); });
-            Row(rows,"Check at start",automatic,Action("Check for updates",()=>Apply(LookForUpdates),true));
+            Row(rows,"Check at start",automatic,webBackend ? null : Action("Check for updates",()=>Apply(LookForUpdates),true));   // the page has it beside the versions
             PreReleaseRow(rows);
             Row(rows,"",Action("Apply update",()=>Apply(()=>{
                 if(Running) throw new InvalidOperationException("Close the game before applying an update.");
@@ -49,6 +49,7 @@ namespace Liveleek {
                 if(webBackend) webCloseRequested=true;
                 else Close();
             }),true));
+            VersionRow(rows);
             return Page("Updates","Liveleek checks GitHub for a newer release when it starts. You can also install an update ZIP by hand.",Scrolling(rows));
         }
     }
@@ -70,6 +71,7 @@ namespace Liveleek {
                     catch(Exception error) { status.Text=error.Message; }
                 };
                 window.Controls.Add(status); window.Controls.Add(open); window.Controls.Add(progress);
+                Theme.Fit(window);
                 bool updating=true;
                 window.FormClosing+=(s,e)=>{ if(updating) e.Cancel=true; };
                 window.Shown+=async (s,e)=>{

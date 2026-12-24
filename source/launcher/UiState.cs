@@ -12,6 +12,8 @@ namespace Liveleek {
         internal const int TourNow=1;
         /// The number of the tour last finished or skipped; 0 before any.
         public int Tour { get; set; }
+        /// The version whose notes were last shown (1.3.59); null before any.
+        public string NewsSeen { get; set; }
         /// The window's outer rectangle while neither maximised nor minimised, in screen pixels.
         public int Left { get; set; }
         public int Top { get; set; }

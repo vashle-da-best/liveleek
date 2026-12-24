@@ -238,7 +238,7 @@ namespace Liveleek {
             var early=new DarkCheck { Text=profile.PreReleases?"Enabled":"Disabled", AccessibleName=PreName, Checked=profile.PreReleases, AutoSize=true, Font=Theme.Font(8.75f), SwitchStyle=true };
             early.CheckedChanged+=(s,e)=>Apply(()=>{
                 early.Text=early.Checked?"Enabled":"Disabled";
-                profile.PreReleases=early.Checked; profile.SkippedUpdate=""; profile.SkippedPre=""; Save();
+                profile.PreReleases=early.Checked; profile.SkippedUpdate=""; profile.SkippedPre=""; AutoUpdate.Forget(); Save();
                 string said=early.Checked ? "Pre-release versions are on."+(profile.CheckUpdates ? "" : " Check at start is off, so they are looked for only when you press Check for updates.") : PreOff;
                 message.Text=said;
                 if(Running || AutoUpdate.Playing()) { message.Text=said+" Close the game to look for updates."; return; }
