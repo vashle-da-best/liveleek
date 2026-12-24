@@ -2,11 +2,15 @@
 //!
 //! `LARP_FRAME_CAP`: `off`
 //! (the default: the game's own frame rate setting alone), `auto` (just
-//! under the monitor's refresh, `refresh - refresh * refresh / 3600`: 240 Hz
+//! under the refresh of the screen the picture is on, looked at again every
+//! second (`crate::screen`), `refresh - refresh * refresh / 3600`: 240 Hz
 //! 224, 144 Hz 138.24, 120 Hz 116, so a screen of variable refresh stays in
 //! its range), or a number of pictures a second (30 to 360). The cap counts
 //! what the screen shows: with frame generation the game's own frames are
-//! held to the cap over the pictures shown for each. The presents are held
+//! held to the cap over the pictures shown for each, but never under
+//! [`LEAST_GAME_FPS`] a second for that: a factor chosen during play, or a
+//! window moved to a slower screen, goes over the cap instead ([`held_at`]),
+//! and the log says so. The presents are held
 //! to it here ([`pace`]): sleep to about 1.5 ms short of the time, then spin.
 //!
 //! `LARP_FRAME_PACING`: `cap` (the default: the cap alone)
@@ -21,28 +25,16 @@
 //!
 //! From cuddlyblanket/larp-frontier (70710131f, 9eda4bcbe, 3e28436d7,
 //! b5214a66d), by way of DropItLikeItsHot (larp-dilih 1.2.4.2). Here only
-//! the variables choose (no settings.ini keys), and "auto" goes by the
-//! primary display's refresh (this tree has no chosen-monitor module). Theirs gives the cap to Reflex's own limit where Reflex is
+//! the variables choose (no settings.ini keys). Theirs gives the cap to Reflex's own limit where Reflex is
 //! on; here the presents are always paced.
 //! shortcut: no Reflex frame limit (it waits before the game's tick, no
 //! latency added); give `frame_interval_us` to NVAPI/Streamline if the cap
 //! leaves A/B tests with a latency cost.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-/// The primary display's refresh now, Hz (0: not known).
-fn refresh_hz() -> u32 {
-    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
-    // SAFETY: a structure of the size it names; no device name: the primary
-    // display's current settings.
-    let ok = unsafe { EnumDisplaySettingsW(windows::core::PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
-    // (0 and 1 are "the hardware's default".)
-    if ok.as_bool() && mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 0 }
-}
 
 /// `refresh - refresh * (refresh / 3600)`.
 fn under_refresh(refresh: f64) -> f64 {
@@ -62,34 +54,105 @@ fn parse_cap(text: &str) -> Result<Option<Option<f64>>, ()> {
     }
 }
 
-/// The cap in pictures shown a second (0: none), found once.
-fn cap_fps() -> f64 {
-    static CAP: OnceLock<f64> = OnceLock::new();
-    *CAP.get_or_init(|| {
+/// What `LARP_FRAME_CAP` asks for, read once ([`parse_cap`]).
+fn cap_asked() -> Option<Option<f64>> {
+    static ASKED: OnceLock<Option<Option<f64>>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
         let asked = std::env::var("LARP_FRAME_CAP").unwrap_or_default();
         match parse_cap(&asked) {
-            Ok(None) => 0.0,
-            Ok(Some(None)) => match refresh_hz() {
-                0 => {
-                    tracing::warn!("frame cap: auto, but the monitor's refresh is not known; no cap");
-                    0.0
-                }
-                hz => {
-                    let cap = under_refresh(f64::from(hz));
-                    tracing::info!(refresh_hz = hz, cap = format_args!("{cap:.2}"), "frame cap: auto, just under the monitor's refresh");
-                    cap
-                }
-            },
             Ok(Some(Some(cap))) => {
                 tracing::info!(cap, "frame cap: pictures shown a second");
-                cap
+                Some(Some(cap))
             }
+            Ok(asked) => asked,
             Err(()) => {
                 tracing::warn!(value = asked.trim(), "frame cap: off, auto or 30 to 360 (LARP_FRAME_CAP); no cap");
-                0.0
+                None
             }
         }
     })
+}
+
+/// `auto`'s refresh rate as last looked at, Hz (0: not known, `u32::MAX`: not
+/// looked at yet), and the cap it gives, an `f64`'s bits.
+static AUTO_HZ: AtomicU32 = AtomicU32::new(u32::MAX);
+static AUTO_CAP: AtomicU64 = AtomicU64::new(0);
+
+/// With `auto`: the refresh of the screen the picture is on, looked at again
+/// (`crate::screen::tick`).
+pub(crate) fn look() {
+    if cap_asked() != Some(None) {
+        return;
+    }
+    let hz = crate::screen::refresh_hz();
+    if AUTO_HZ.swap(hz, Relaxed) == hz {
+        return;
+    }
+    let cap = if hz == 0 { 0.0 } else { under_refresh(f64::from(hz)) };
+    AUTO_CAP.store(cap.to_bits(), Relaxed);
+    if hz == 0 {
+        tracing::warn!("frame cap: auto, but the screen's refresh is not known; no cap");
+    } else {
+        tracing::info!(
+            refresh_hz = hz,
+            cap = format_args!("{cap:.2}"),
+            screen = crate::screen::name(crate::screen::current()),
+            "frame cap: auto, just under the refresh of the screen the picture is on"
+        );
+    }
+}
+
+/// The cap in pictures shown a second (0: none).
+fn cap_fps() -> f64 {
+    match cap_asked() {
+        None => 0.0,
+        Some(Some(cap)) => cap,
+        Some(None) => {
+            if AUTO_HZ.load(Relaxed) == u32::MAX {
+                look();
+            }
+            f64::from_bits(AUTO_CAP.load(Relaxed))
+        }
+    }
+}
+
+/// The cap over the pictures shown for each of the game's frames never holds
+/// the game itself under this many a second.
+const LEAST_GAME_FPS: f64 = 30.0;
+
+/// The pictures a second the presents are really held to under `cap` (0:
+/// none): more than the cap where that would leave the game too few frames.
+fn held_at(cap: f64, shown_each: u32) -> f64 {
+    if cap <= 0.0 { 0.0 } else { cap.max(LEAST_GAME_FPS * f64::from(shown_each.max(1))) }
+}
+
+/// The least time between the game's frames under `cap`, microseconds (0: none).
+fn cap_interval_us(cap: f64, shown_each: u32) -> u32 {
+    let held = held_at(cap, shown_each);
+    if held <= 0.0 { 0 } else { (1_000_000.0 * f64::from(shown_each.max(1)) / held).round() as u32 }
+}
+
+/// Whether the cap is gone over by enough to say so (not a 119.88 Hz screen's
+/// 120 at 4x, 29.97 frames of the game).
+fn goes_over(cap: f64, shown_each: u32) -> bool {
+    cap > 0.0 && held_at(cap, shown_each) > cap * 1.003
+}
+
+/// Says so, again when the count of pictures or the cap is another one.
+fn say_where_it_goes_over(cap: f64, shown_each: u32) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if goes_over(cap, shown_each) {
+        let this = u64::from(shown_each) << 32 | u64::from(cap.round() as u32);
+        if SAID.swap(this, Relaxed) != this {
+            tracing::warn!(
+                "frame cap: {cap:.0} pictures a second with frame generation at {shown_each}x would leave the game {:.0} \
+                 frames of its own a second; it is held to {LEAST_GAME_FPS:.0} instead, so up to {:.0} pictures are shown. \
+                 A lower factor keeps the cap",
+                cap / f64::from(shown_each.max(1)),
+                held_at(cap, shown_each),
+            );
+        }
+    }
 }
 
 /// Whether smooth pacing is asked for (`LARP_FRAME_PACING=smooth`, or the file's).
@@ -114,9 +177,7 @@ static SMOOTH_US: AtomicU32 = AtomicU32::new(0);
 
 /// The least time between the game's frames, microseconds (0: none).
 fn frame_interval_us() -> u32 {
-    let cap = cap_fps();
-    let base = if cap <= 0.0 { 0 } else { (1_000_000.0 * f64::from(shown_each()) / cap).round() as u32 };
-    base.max(SMOOTH_US.load(Relaxed))
+    cap_interval_us(cap_fps(), shown_each()).max(SMOOTH_US.load(Relaxed))
 }
 
 /// Smooth pacing's next limit, from the last limit `now` (0: none yet), the
@@ -184,6 +245,7 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
     }
     let frame = frame_interval_us();
     let interval = u64::from(if all_pictures { frame } else { frame / shown_each().max(1) });
+    say_where_it_goes_over(cap_fps(), shown_each());
     if interval == 0 {
         return;
     }
@@ -218,6 +280,31 @@ mod tests {
         assert!((under_refresh(144.0) - 138.24).abs() < 1e-9);
         assert!((under_refresh(120.0) - 116.0).abs() < 1e-9);
         assert!((under_refresh(60.0) - 59.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_cap_never_holds_the_game_itself_under_30_frames() {
+        // 60 with 4x picked in the menu, or `auto` after the window went from
+        // a 165 Hz screen to a 60 Hz one: 15 frames of the game before.
+        assert_eq!(held_at(60.0, 4), 120.0);
+        assert_eq!(cap_interval_us(60.0, 4), 33_333);
+        assert_eq!(cap_interval_us(under_refresh(60.0), 4), 33_333);
+        assert!(goes_over(60.0, 4) && goes_over(118.0, 4));
+        for cap in 30..=360 {
+            for shown_each in 1..=6 {
+                let us = cap_interval_us(f64::from(cap), shown_each);
+                assert!((1..=33_333).contains(&us), "{cap} at {shown_each}x: {us}");
+                // Where the game keeps 30, the cap is kept (to a microsecond).
+                if cap >= 30 * shown_each {
+                    let shown = 1e6 * f64::from(shown_each) / f64::from(us);
+                    assert!((shown / f64::from(cap) - 1.0).abs() < 0.001, "{cap} at {shown_each}x shows {shown}");
+                    assert!(!goes_over(f64::from(cap), shown_each));
+                }
+            }
+        }
+        // (29.97: a 119.88 Hz screen's 120.)
+        assert!(!goes_over(119.88, 4));
+        assert_eq!((cap_interval_us(0.0, 4), goes_over(0.0, 4)), (0, false));
     }
 
     #[test]

@@ -40,8 +40,14 @@ namespace Liveleek {
         static bool Changed(string file,PlacedFile placed) {
             var info=new FileInfo(file); return info.Exists && (info.Length!=placed.Size || info.LastWriteTimeUtc.Ticks!=placed.Time);
         }
-        static void MoveTo(string from,string to) { Directory.CreateDirectory(Path.GetDirectoryName(to)); File.Move(from,to,true); }
-        static void CopyTo(string from,string to) { Directory.CreateDirectory(Path.GetDirectoryName(to)); File.Copy(from,to,true); }
+        static void MoveTo(string from,string to) { Directory.CreateDirectory(Path.GetDirectoryName(to)); Writable(to); File.Move(from,to,true); }
+        static void CopyTo(string from,string to) { Directory.CreateDirectory(Path.GetDirectoryName(to)); Writable(to); File.Copy(from,to,true); }
+        /// Takes the read-only mark off a file that is about to be replaced or removed. Some players
+        /// set it on a settings file, and every start would fail at the next update of that mod.
+        static void Writable(string file) {
+            if(File.Exists(file) && (File.GetAttributes(file) & FileAttributes.ReadOnly)!=0) File.SetAttributes(file,File.GetAttributes(file) & ~FileAttributes.ReadOnly);
+        }
+        static void Delete(string file) { Writable(file); File.Delete(file); }
 
         /// Makes the profile's folder match its mods and returns the plan. Files a mod or the player
         /// made there stay. Settings that were changed stay too, over an update as well, and wait in
@@ -56,7 +62,7 @@ namespace Liveleek {
                         if(plan.Files.TryGetValue(pair.Key,out var want) && want.Mod.Id==pair.Value.Mod) continue;
                         string file=At(live,pair.Key);
                         if(pair.Value.Copy && Changed(file,pair.Value)) MoveTo(file,Stash(p.Id,pair.Value.Mod,pair.Key));
-                        else if(File.Exists(file)) File.Delete(file);
+                        else if(File.Exists(file)) Delete(file);
                         Prune(live,Path.GetDirectoryName(file));
                     }
                     foreach(var pair in plan.Files) {
@@ -75,7 +81,7 @@ namespace Liveleek {
                         bool link=Linked.Contains(Path.GetExtension(pair.Key));
                         // A settings file made there before the mod shipped one is the player's: kept.
                         if(old==null && !link && File.Exists(file)) MoveTo(file,kept);
-                        if(File.Exists(file)) File.Delete(file);
+                        if(File.Exists(file)) Delete(file);
                         // A copy when the disk has no hard links (exFAT).
                         if(!(link && CreateHardLinkW(file,from,IntPtr.Zero))) File.Copy(from,file,true);
                         if(!link) File.SetAttributes(file,FileAttributes.Normal);
@@ -104,6 +110,20 @@ namespace Liveleek {
         /// A duplicate starts with the settings changed in the first; the rest is placed by its first sync.
         void CarrySettings(string from,string to) {
             foreach(var pair in Placed(from).Where(x=>x.Value.Copy)) { string file=At(Live(from),pair.Key); if(Changed(file,pair.Value)) CopyTo(file,Stash(to,pair.Value.Mod,pair.Key)); }
+            // What waits for a mod that is off waits in the duplicate too.
+            var p=Profile(from);
+            foreach(var mod in p.Mods) {
+                string waits=Path.Combine(ProfileFolder(from),"stash",mod.Id);
+                if(Directory.Exists(waits)) foreach(string file in Directory.GetFiles(waits,"*",SearchOption.AllDirectories)) CopyTo(file,Path.Combine(ProfileFolder(to),"stash",mod.Id,Path.GetRelativePath(waits,file)));
+            }
+            // And the settings files its mods made themselves: most menus and every multiplayer mod
+            // keep theirs in one. Nothing places those, so they go where they will be read. For a
+            // mod that is off they are looked for where its files would be with every mod on.
+            var all=new Lazy<Plan>(()=>Make(new ModProfile { Id=p.Id, Name=p.Name, Mods=p.Mods.Select(x=>new ProfileMod { Id=x.Id, Name=x.Name, Version=x.Version, Enabled=true }).ToList() }));
+            foreach(var mod in p.Mods) {
+                var places=mod.Enabled ? null : all.Value.Files.Where(x=>x.Value.Mod.Id==mod.Id).Select(x=>x.Key).ToList();
+                foreach(var file in Configs(p,mod.Id,places).Where(x=>!x.Shipped)) CopyTo(At(Live(from),file.Place),At(Live(to),file.Place));
+            }
         }
 
         /// What the runtime wrote of its last start with this profile: files that did not load, and

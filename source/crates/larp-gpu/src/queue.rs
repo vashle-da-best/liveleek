@@ -867,6 +867,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    larp_core::marks::mark(larp_core::marks::Mark::Execute, u64::from(count));
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -1071,6 +1072,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    crate::fence::asked(fence, value);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -1253,6 +1255,12 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// A frame is presented, for what goes by their count.
+#[cfg(test)]
+pub(crate) fn presented_for_test() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The plane the others are laid over: the first in the HDR10 colour space
 /// that has a resource, else the first plane.
 ///
@@ -1290,6 +1298,7 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    larp_core::marks::mark(larp_core::marks::Mark::Present, 0);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

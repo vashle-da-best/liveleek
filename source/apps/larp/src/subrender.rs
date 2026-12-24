@@ -48,6 +48,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
+pub mod first;
+pub mod waves;
+
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
@@ -737,6 +740,23 @@ fn asked(most: usize) -> Option<usize> {
     }
 }
 
+/// Whether async compute is to be off with the title's own five threads: yes, unless asked for
+/// with `LARP_ASYNC_COMPUTE=1`. It cost 1.3 to 2.1 ms a frame (flown 23 December). Its setting
+/// (`async_compute_enabled`) does not do it: with that off the title still ran 4 ms a frame on
+/// its compute queue (flown 23 December). With more threads it is always off ([`place`]).
+fn async_compute_refused(asked: Option<&str>) -> bool {
+    asked.is_none_or(|v| v.trim() != "1")
+}
+
+/// `mov byte [g_rdev_async_compute_enabled_q], 1` with 0 for the 1.
+fn async_compute_off(old: &[u8]) -> Vec<u8> {
+    let mut new = old.to_vec();
+    if let Some(last) = new.last_mut() {
+        *last = 0;
+    }
+    new
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -748,7 +768,18 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        if async_compute_refused(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref()) {
+            let site = &s.async_compute;
+            // SAFETY: the table is for this exact image (its hash), mapped at `base`; the
+            // patch compares the bytes it replaces, and no title code has run.
+            match unsafe { larp_loader::patch(base + site.rva, site.old, &async_compute_off(site.old)) } {
+                Ok(_) => tracing::info!("recording threads: the title's {BUILT}; async compute off (LARP_ASYNC_COMPUTE=1 for on)"),
+                Err(e) => tracing::warn!("recording threads: async compute's switch at title+{:#x} not patched: {e}; it stays on", site.rva),
+            }
+        }
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -903,6 +934,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn async_compute_is_off_unless_asked_for_and_by_the_last_byte() {
+        assert!(!async_compute_refused(Some("1")) && !async_compute_refused(Some(" 1 ")));
+        for other in [None, Some(""), Some("0"), Some("off")] {
+            assert!(async_compute_refused(other), "{other:?}");
+        }
+        assert_eq!(async_compute_off(&[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01]), [0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x00]);
+    }
+
+    #[test]
     fn track_cell_tls_returns_stable_pointers_and_observes_in_place_reset() {
         let entry = 0x1000_2040usize;
         let p1 = track_cell(entry, BUILT, 0);
@@ -949,5 +989,110 @@ mod tests {
         }
         assert!(shards.len() >= 32, "expected wide shard spread, got {}", shards.len());
         assert!(slots.len() >= 56, "expected wide TLS spread, got {}", slots.len());
+    }
+
+    /// The build whose code `waves` and `first` compare.
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    fn build() -> &'static Subrender {
+        larp_game::hooks::hooks(BUILD).unwrap().subrender.unwrap()
+    }
+
+    /// The fields in `code` that, read as an operand, name a byte of a moved
+    /// array: as `move_data` searches, but without decoding, so a field that
+    /// only looks like one is named too.
+    fn aimed_at_moved(code: &[(usize, &[u8])]) -> Vec<(usize, usize)> {
+        let tables = build().tables;
+        let moved = |to: usize| tables.iter().any(|t| (t.rva..t.rva + t.len).contains(&to));
+        let mut found = Vec::new();
+        for &(at, bytes) in code {
+            for (i, field) in bytes.windows(4).enumerate() {
+                let value = i32::from_le_bytes(field.try_into().unwrap());
+                let next = (at + i + 4).wrapping_add_signed(value as isize);
+                // The immediate behind it, by the opcode before its ModRM byte.
+                let tails: &[usize] = match i.checked_sub(2).map(|opcode| bytes[opcode]) {
+                    Some(0x6B | 0x80 | 0x83 | 0xC0 | 0xC1 | 0xC6 | 0xF6) => &[0, 1],
+                    Some(0x69 | 0x81 | 0xC7 | 0xF7) => &[0, 2, 4],
+                    _ => &[0],
+                };
+                if tails.iter().any(|tail| moved(next.wrapping_add(*tail))) || moved(value as u32 as usize) {
+                    found.push((at, i));
+                }
+            }
+        }
+        found
+    }
+
+    /// `recording_threads` rewrites what addresses a moved array before
+    /// `waves` and `first` compare the code: with one such instruction among
+    /// it they refuse, and every flight is without their figures.
+    #[test]
+    fn no_compared_code_addresses_a_moved_array() {
+        // What was there once: lea rax, [the threads' semaphores].
+        assert_eq!(aimed_at_moved(&[(0x3_7AB4, &[0x48, 0x8D, 0x05, 0x05, 0x75, 0x5A, 0x07])]), [(0x3_7AB4, 3)]);
+        // mov dword [the same], 0
+        assert_eq!(aimed_at_moved(&[(0x3_7AB4, &[0xC7, 0x05, 0x02, 0x75, 0x5A, 0x07, 0, 0, 0, 0])]), [(0x3_7AB4, 2)]);
+        assert_eq!(aimed_at_moved(&waves::CODE), []);
+        assert_eq!(aimed_at_moved(&first::CODE), []);
+    }
+
+    /// The start as `run` makes it, on the title's file laid out in memory
+    /// and never run: the arrays moved and every step of the added threads
+    /// placed, then `waves` and `first` installed. `LARP_TEST_TITLE` names it.
+    #[test]
+    #[ignore = "reads the title's file, named by LARP_TEST_TITLE"]
+    fn the_hooks_are_placed_after_the_threads_are_added() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        let _one = waves::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let file = std::fs::read(std::env::var_os("LARP_TEST_TITLE").expect("LARP_TEST_TITLE")).unwrap();
+        let u16_at = |at: usize| usize::from(u16::from_le_bytes(file[at..at + 2].try_into().unwrap()));
+        let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let pe = u32_at(0x3C);
+        // SAFETY: memory of ours, as long as the image.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), u32_at(pe + 80), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let copy = |to: usize, from: usize, len: usize| {
+            // SAFETY: inside the image, as its headers say.
+            unsafe { std::ptr::copy_nonoverlapping(file[from..from + len].as_ptr(), (base + to) as *mut u8, len) };
+        };
+        copy(0, 0, u32_at(pe + 84));
+        for section in (0..u16_at(pe + 6)).map(|i| pe + 24 + u16_at(pe + 20) + 40 * i) {
+            copy(u32_at(section + 12), u32_at(section + 20), u32_at(section + 16).min(u32_at(section + 8)));
+        }
+        // SAFETY: inside the image.
+        let read = |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec();
+        const LEA: usize = 0x3_7AB4;
+        let lea = read(LEA, 7);
+        assert_eq!(waves::differs(&waves::CODE, read), None);
+
+        // `recording_threads` for eight threads, without a TLS index of the
+        // system's (it is only written into code that does not run here).
+        let s = build();
+        let highest = *s.added.iter().max().unwrap();
+        let moved: Vec<larp_loader::Moved> = s
+            .tables
+            .iter()
+            .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+            .collect();
+        // SAFETY: the image laid out above, which nothing runs.
+        let homes = unsafe { larp_loader::move_data(base, &moved) }.unwrap();
+        assert!(LIVE.set(Live { table: s, base, homes, added: &s.added[..3] }).is_ok());
+        place(s, base, 0, 8).unwrap();
+        assert_ne!(read(LEA, 7), lea, "the semaphores' array moved");
+
+        assert_eq!(waves::differs(&waves::CODE, read), None);
+        assert_eq!(waves::differs(&first::CODE, read), None);
+        assert!(larp_hle::cpuline::on(), "LARP_CPU_LINE is set to an off word");
+        let sites = waves::tests::sites().chain([first::tests::SITE]);
+        let before: Vec<(usize, Vec<u8>)> = sites.map(|at| (at, read(at, 5))).collect();
+        assert_eq!(before.len(), 9);
+        waves::install(BUILD, base);
+        first::install(BUILD, base);
+        for (at, was) in before {
+            let now = read(at, 5);
+            assert!(now[0] == was[0] && now != was, "title+{at:#x} has no hook: {now:02x?}");
+        }
+        waves::tests::forget();
+        first::tests::forget();
     }
 }

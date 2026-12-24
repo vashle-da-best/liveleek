@@ -10,6 +10,14 @@ The installer skips unchanged package files and backs up changed files. It prese
 
 Choose Xbox Series X or Xbox Series S in the profile selector. Check the readiness message, output resolution, pacing target and upscaler/frame-generation summary, then select **Play Game**. Open **Settings → Launch** to change ray tracing. The custom title bar supports drag, minimize, maximize, restore and close. With a supported controller, use the D-pad or stick to move focus and A to activate a control.
 
+## Benchmark
+
+**Benchmark** on the Play page flies a fixed route through the city with your current settings and then closes the game. It takes about 20 minutes. Mods are off for the run and your saves are not touched.
+
+The first time, press **Download benchmark**. The save it starts from is published by PoolBoyVI and is fetched from its own page, because it is not part of Liveleek. You can also use a copy of one of your own saves. The result shows the frames per second of each part of the route. If the run was slow, it suggests settings and says what each one costs in picture quality. Nothing changes unless you choose it, and you can undo it there.
+
+Benchmark mode is based on [rbench](https://github.com/PoolBoyVI/rbench). Liveleek's edit is not an official rbench version, and its results cannot be compared with rbench's.
+
 ## Settings
 
 - **Launch** sets console profile, ray tracing, output resolution, window mode, display, host pacing, title frame cap, upscaling quality, DLSS model preset, frame generation and Ray Reconstruction. Host pacing controls the runtime. Use the **Windows display** shortcut to set the monitor's OS refresh rate. Title frame cap applies to the game's base frames. Generated frames can raise the displayed rate above the base rate.
@@ -18,7 +26,7 @@ Choose Xbox Series X or Xbox Series S in the profile selector. Check the readine
 - Fresh installs start with upscaling, frame generation, adaptive texture pressure and Ray Reconstruction disabled. To use DLSS, add the supported production DLLs under the DLSS folder, select DLSS, then restart the game. To try Ray Reconstruction, enable RT and DLSS first, add `nvngx_dlssd.dll`, then enable the Ray Reconstruction option. If NGX rejects it, check **Activity** for the fallback reason.
 - Updating keeps saved settings and Advanced overrides. If you previously enabled an experiment, turn it off in the launcher or remove its entry under **Advanced** to return to the release defaults.
 
-With adaptive texture pressure enabled, 1.3.12 can temporarily lower streaming targets during sustained VRAM pressure. Set `LARP_STREAM_SQUEEZE=0` in **Advanced** to disable that response while keeping texture pressure enabled. Hitch recording is off by default. Enable it with `LARP_HITCH_LOG=1` when needed.
+With adaptive texture pressure enabled, Liveleek can temporarily lower streaming targets during sustained VRAM pressure. Set `LARP_STREAM_SQUEEZE=0` in **Advanced** to disable that response while keeping texture pressure enabled. Hitch recording is off by default. Enable it with `LARP_HITCH_LOG=1` when needed.
 
 ## Setup and Game files
 
@@ -33,9 +41,13 @@ With adaptive texture pressure enabled, 1.3.12 can temporarily lower streaming t
 - A cold cache or a driver change can trigger shader and pipeline work. Check **Activity** and leave the cache in place between launches. For a bug report, include the build number, GPU and driver, profile, RT/upscaler/FG settings, and a log from the affected session. Remove private paths or account details before sharing.
 - For a baseline on older RTX cards, try Series S at 1080p, automatic budgets and frame generation off. If a long session slows down, save the log with the time when the drop started. Release notes list the current memory and verification limits.
 
+## Crashes
+
+If the game crashes, the launcher opens a window that says why as far as it can tell. It offers a small log with user names and private paths removed. You can copy it, open a report on GitHub with it, or close the window. Nothing is sent by itself.
+
 ## Update or roll back
 
-The launcher checks the latest GitHub release for up to four seconds on startup. The prompt lets you download and install, skip just that version, or defer. It verifies the **UPDATE** ZIP before applying it and reopening Liveleek. Use **Updates → Check for updates** to check immediately or disable **Check at start** to check manually. A manual alternative is below.
+The launcher checks the latest GitHub release for up to four seconds on startup. **Updates → Get pre-release versions** adds early versions to that check. It is off unless you switch it on. The prompt lets you download and install, skip just that version, or defer. It verifies the **UPDATE** ZIP before applying it and reopening Liveleek. Use **Updates → Check for updates** to check immediately or disable **Check at start** to check manually. A manual alternative is below.
 
 1. Download the **UPDATE** ZIP and the corresponding SHA-256 file. Close the game.
 2. In **Updates**, browse to the unopened ZIP, paste the 64-character hash and select **Apply update**. Confirm closing the launcher. The helper verifies the archive and managed file hashes before replacing files.

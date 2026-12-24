@@ -247,7 +247,7 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
                 super::DRAWN_COMMIT_LOW.load(Relaxed)
             },
         ) && super::workers()
-            && claim(&p, super::waiting)
+            && claim(&p, super::queued_in_all)
         {
             p.make_inner(true);
             prefetched += u64::from(p.made_state() == Some(true));

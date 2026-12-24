@@ -5,8 +5,10 @@
 
 mod advisor;
 mod agility;
+mod benchmark;
 mod census;
 mod copyback;
+mod dpi;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -226,6 +228,8 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    // First: before anything that makes a window or asks Windows for a size.
+    let dpi = dpi::declare();
     // Allow larp-gpu warmup workers and post-warmup trims to force mimalloc
     // decommit (`MEM_DECOMMIT`) on idle/exiting threads so bulk shader
     // translation does not leave gigabytes pinned in Windows commit charge.
@@ -237,6 +241,16 @@ fn main() -> Result<()> {
     });
     agility::choose();
     larp_core::logging::init();
+    // However this function is left: what was logged comes out before `Error:`
+    // and before the process ends.
+    struct KeepLog;
+    impl Drop for KeepLog {
+        fn drop(&mut self) {
+            larp_core::logging::flush();
+        }
+    }
+    let _log = KeepLog;
+    dpi::say(dpi);
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -291,6 +305,10 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let own = nvprofile::own_path();
             let host = execute.then(host_name::apply);
+            // `LARP_BENCHMARK`: before the proxies, of which its flight hook is one.
+            if execute && !benchmark::prepare()? {
+                return Ok(());
+            }
             // A mod profile's proxies (ReShade's `dxgi.dll`, VISE's `xinput1_4.dll`)
             // come before the driver query below, which can load the DLLs they stand in for.
             if execute {
@@ -309,7 +327,7 @@ fn main() -> Result<()> {
                 advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
                 mods::load_all(host);
             }
-            run::run(
+            let ran = run::run(
                 &exe,
                 unimplemented,
                 strict,
@@ -318,7 +336,9 @@ fn main() -> Result<()> {
                 stream_budget,
                 card_budget,
                 &title_args,
-            )
+            );
+            benchmark::run_over(&ran);
+            ran
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
@@ -341,6 +361,7 @@ fn main() -> Result<()> {
             }
             Err(why) => {
                 println!("{{\"error\":{}}}", json_string(&why));
+                larp_core::logging::flush();
                 std::process::exit(1);
             }
         },

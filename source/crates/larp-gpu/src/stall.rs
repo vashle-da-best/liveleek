@@ -284,6 +284,8 @@ pub(crate) fn start() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                crate::above::tick();
+                crate::screen::tick();
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
@@ -332,14 +334,25 @@ fn stacks(why: &str) {
 /// The name a thread was given (`SetThreadDescription`), if any.
 fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
-    // SAFETY: a handle opened and closed here; the description is the
-    // system's string, freed with `LocalFree`.
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle opened and closed here.
     unsafe {
         let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, thread);
         if handle.is_null() {
             return String::new();
         }
+        let name = description(handle);
+        CloseHandle(handle);
+        name
+    }
+}
+
+/// The name of the thread of an open handle that may be asked, if any.
+pub(crate) fn description(handle: windows_sys::Win32::Foundation::HANDLE) -> String {
+    use windows_sys::Win32::System::Threading::GetThreadDescription;
+    // SAFETY: the description is the system's string, freed with
+    // `LocalFree`.
+    unsafe {
         let mut text: *mut u16 = std::ptr::null_mut();
         let ok = GetThreadDescription(handle, &mut text) >= 0 && !text.is_null();
         let mut name = String::new();
@@ -351,7 +364,6 @@ fn name_of(thread: u32) -> String {
             name = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
             windows_sys::Win32::Foundation::LocalFree(text.cast());
         }
-        CloseHandle(handle);
         name
     }
 }

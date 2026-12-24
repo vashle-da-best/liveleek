@@ -109,10 +109,12 @@ pub mod sites;
 mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
+pub mod fp16_probe;
+#[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
 mod mesh_link;
-pub use mesh_link::link_mesh_pipeline;
+pub use mesh_link::{LinkedMeshStages, PixelReads, link_mesh_pipeline, same_bindings};
 mod made;
 pub mod omm;
 pub mod omm_bake;
@@ -133,7 +135,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use omm::{rt_omm, rt_omm_bake_enabled, rt_omm_refused};
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_max_wave, host_min_wave, host_nvidia, host_uses_hw_f16_rtz, host_uses_wave32, host_waves_of_64, set_host_hw_f16_rtz, set_host_max_wave, set_host_min_wave, set_host_nvidia};
+pub use lower::{host_float_bits, host_max_wave, host_min_wave, host_native16, host_nvidia, host_uses_hw_f16_rtz, host_uses_wave32, host_waves_of_64, set_host_hw_f16_rtz, set_host_max_wave, set_host_min_wave, set_host_native16, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -216,6 +218,8 @@ pub fn early_depth_recover() -> bool {
 ///   dominated blocks.
 ///   512 eliminates or narrows provably redundant `v_mul_legacy_f32`
 ///   zero-guards.
+///   1024 16-bit float code in SM 6.2 `half` where the host device passed
+///   the check at start ([`host_native16`], `LARP_HOST_NATIVE16`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -226,6 +230,17 @@ pub fn shader_opt() -> u32 {
     }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether [`shader_opt`] has the native 16-bit float pass (bit 1024).
+pub fn native_f16_asked() -> bool {
+    shader_opt() & bitcode::opt::NATIVE_F16 != 0
+}
+
+/// Whether translations use native `half` code: asked for, and the host
+/// device gives the console's results with it.
+pub fn native_f16() -> bool {
+    native_f16_asked() && host_native16()
 }
 
 #[cfg(test)]
@@ -244,6 +259,215 @@ pub(super) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
     let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
     let _guard = Reset(prev);
     f()
+}
+
+/// How the program being translated on this thread writes the legacy products
+/// (`0 * anything = +0`) whose guard no proof takes away (`LARP_LEGACY_MUL`):
+/// - unset, `1` or `on`: `FMad(a, b, +0.0)` with no guard where neither factor comes from
+///   a division, root, logarithm or power, but for the programs of
+///   `by_hash::SOUND_LEGACY_MULS`, which are as `exact`.
+/// - `exact`: only forms that give the console's bits for every input.
+/// - `0` or `off`: the guard over a plain product, as before 1.3.55.
+///
+/// A host that is not NVIDIA's keeps the guard whatever is asked: the sum needs a driver that
+/// honours `dx.precise`, which was seen on an RTX 5070 only, and WARP does not (it gives -0
+/// for `FMad(+0, -0, +0)`).
+fn legacy_mul() -> bitcode::opt::LegacyMul {
+    use bitcode::opt::LegacyMul;
+    #[cfg(test)]
+    if let Some(form) = TEST_LEGACY_MUL.with(std::cell::Cell::get) {
+        return form;
+    }
+    static ASKED: std::sync::OnceLock<LegacyMul> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| parse_legacy_mul(std::env::var("LARP_LEGACY_MUL").ok().as_deref()));
+    if !host_nvidia() {
+        return LegacyMul::Guarded;
+    }
+    if asked == LegacyMul::Finite && by_hash::sound_legacy_muls(by_hash::current_hash()) {
+        return LegacyMul::Exact;
+    }
+    asked
+}
+
+/// Whether a median of three is the least of its pairwise maximums, without the tests for
+/// NaN (`LARP_FAST_MED3`, on by default; `0` or `off`: the longer form). The same bits but
+/// for the sign of a zero between zeros of both signs.
+pub(super) fn fast_med3() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_MED3.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("LARP_FAST_MED3").unwrap_or_default().trim().to_ascii_lowercase();
+        !matches!(value.as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// How the reads of a stage's lists are written, each on unless its switch says `0`, `off`,
+/// `false` or `no`. Every form reads the same words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ListForms {
+    /// `LARP_LIST_HOIST`: a word that blocks side by side read is read once above them.
+    pub hoist: bool,
+    /// `LARP_LIST_ADDR`: a word's place is the table's plus a constant.
+    pub addr: bool,
+    /// `LARP_LIST_LOOPS`: a word at a fixed place is read before the loop that needs it.
+    pub loops: bool,
+}
+
+pub(super) fn list_forms() -> ListForms {
+    #[cfg(test)]
+    if let Some(forms) = TEST_LIST_FORMS.with(std::cell::Cell::get) {
+        return forms;
+    }
+    static FORMS: std::sync::OnceLock<ListForms> = std::sync::OnceLock::new();
+    *FORMS.get_or_init(|| {
+        let on = |name: &str| {
+            let value = std::env::var(name).unwrap_or_default().trim().to_ascii_lowercase();
+            !matches!(value.as_str(), "0" | "off" | "false" | "no")
+        };
+        ListForms { hoist: on("LARP_LIST_HOIST"), addr: on("LARP_LIST_ADDR"), loops: on("LARP_LIST_LOOPS") }
+    })
+}
+
+/// How a raw access through a view that begins `shift` bytes early finds its byte
+/// (`LARP_ONE_BOUND`, `shader::Shader::shifted`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum OneBound {
+    /// A test for a sum past 2^32, then the bound.
+    #[default]
+    Off,
+    /// One bound on the offset before the sum: the same byte for every input and every shift a
+    /// view has (at most `shader::CONSTANTS_REACH`; past that, which only a word that names no
+    /// view gives, nothing is read).
+    Exact,
+    /// And a constant below 64 added after it, so that the loads of one base share the bound.
+    /// It differs where a base within 63 bytes below 2^32 wraps past 0 with its constant: the
+    /// access reads nothing, as `shader::Shader::bound` has it for a view without a shift. A
+    /// base made with a subtraction (`bitcode::Module::takes_away`) is left to [`Self::Exact`].
+    Shared,
+}
+
+/// Forms that shorten what the driver makes of a program, each off unless its switch asks for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Trims {
+    /// `LARP_ONE_BOUND`: `1` exact, `2` shared.
+    pub bound: OneBound,
+    /// `LARP_TRIM_NAN_HALVES`: a NaN's payload is not carried through 16 bits where only the
+    /// number is read (`bitcode::opt`).
+    pub nan_halves: bool,
+}
+
+fn parse_trims(value: impl Fn(&str) -> Option<String>) -> Trims {
+    let value = |name: &str| value(name).unwrap_or_default().trim().to_ascii_lowercase();
+    let on = |v: &str| matches!(v, "1" | "on" | "true" | "yes");
+    let bound = match value("LARP_ONE_BOUND").as_str() {
+        "2" => OneBound::Shared,
+        v if on(v) => OneBound::Exact,
+        _ => OneBound::Off,
+    };
+    Trims { bound, nan_halves: on(&value("LARP_TRIM_NAN_HALVES")) }
+}
+
+pub(super) fn trims() -> Trims {
+    #[cfg(test)]
+    if let Some(trims) = TEST_TRIMS.with(std::cell::Cell::get) {
+        return trims;
+    }
+    static TRIMS: std::sync::OnceLock<Trims> = std::sync::OnceLock::new();
+    *TRIMS.get_or_init(|| parse_trims(|name| std::env::var(name).ok()))
+}
+
+/// [`trims`] for the log.
+pub fn trims_said() -> String {
+    let Trims { bound, nan_halves } = trims();
+    let bound = match bound {
+        OneBound::Off => "off",
+        OneBound::Exact => "exact",
+        OneBound::Shared => "shared",
+    };
+    format!(
+        "one bound for a shifted offset {bound} (LARP_ONE_BOUND), no NaN payload where only the number is read {} (LARP_TRIM_NAN_HALVES)",
+        if nan_halves { "on" } else { "off" }
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TRIMS: std::cell::Cell<Option<Trims>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with these [`trims`] on this thread.
+#[cfg(test)]
+pub(super) fn with_trims<R>(trims: Trims, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Trims>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TRIMS.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(TEST_TRIMS.with(|c| c.replace(Some(trims))));
+    f()
+}
+
+#[cfg(test)]
+#[test]
+fn trims_are_off_unless_asked_for() {
+    let of = |name: &'static str, value: &'static str| parse_trims(move |n| (n == name).then(|| value.to_owned()));
+    let off = Trims::default();
+    assert_eq!(off, Trims { bound: OneBound::Off, nan_halves: false });
+    for name in ["LARP_ONE_BOUND", "LARP_TRIM_NAN_HALVES"] {
+        for value in ["", "0", "off", "no", "false", "3", "what"] {
+            assert_eq!(of(name, value), off, "{name}={value}");
+        }
+        assert!(crate::SWITCHES.contains(&name));
+    }
+    assert_eq!(of("LARP_ONE_BOUND", " On "), Trims { bound: OneBound::Exact, ..off });
+    assert_eq!(of("LARP_ONE_BOUND", "2"), Trims { bound: OneBound::Shared, ..off });
+    assert_eq!(of("LARP_TRIM_NAN_HALVES", "1"), Trims { nan_halves: true, ..off });
+}
+
+/// [`list_forms`] for the log.
+pub fn list_forms_said() -> String {
+    let ListForms { hoist, addr, loops } = list_forms();
+    let said = |on| if on { "on" } else { "off" };
+    format!(
+        "read once above blocks side by side {} (LARP_LIST_HOIST), short places {} (LARP_LIST_ADDR), read before loops {} (LARP_LIST_LOOPS)",
+        said(hoist),
+        said(addr),
+        said(loops)
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIST_FORMS: std::cell::Cell<Option<ListForms>> = const { std::cell::Cell::new(None) };
+    static TEST_FAST_MED3: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_LEGACY_MUL: std::cell::Cell<Option<bitcode::opt::LegacyMul>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with these forms of the median and the legacy product on this thread.
+#[cfg(test)]
+pub(super) fn with_float_forms<R>(med3: bool, mul: bitcode::opt::LegacyMul, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>, Option<bitcode::opt::LegacyMul>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FAST_MED3.with(|c| c.set(self.0));
+            TEST_LEGACY_MUL.with(|c| c.set(self.1));
+        }
+    }
+    let _reset = Reset(TEST_FAST_MED3.with(|c| c.replace(Some(med3))), TEST_LEGACY_MUL.with(|c| c.replace(Some(mul))));
+    f()
+}
+
+fn parse_legacy_mul(value: Option<&str>) -> bitcode::opt::LegacyMul {
+    use bitcode::opt::LegacyMul;
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => LegacyMul::Guarded,
+        Some("exact") => LegacyMul::Exact,
+        _ => LegacyMul::Finite,
+    }
 }
 
 /// D2 module-level optimization passes (`LARP_SHADER_D2`, from larp-more-better

@@ -24,9 +24,17 @@
 //! so a process ended while writing (the title's watchdog, during a long
 //! `full` dump) leaves no cut-off file that looks like a dump. The newest
 //! [`KEEP`] dumps are kept; older ones, and leftover parts, are deleted.
+//!
+//! One dump per process. A second thread that crashes meanwhile stands until
+//! the first is done ([`over`]), as long as a dump may take at the most: its
+//! filter's return ends the process, and with it a dump half written (seen on
+//! 24 December 2026: two threads faulted at the same place in the card's
+//! driver, and the dump was left as an empty part). After that it leaves the
+//! end of the process to the first ([`leave_the_end`]): the title's filter
+//! writes a dump of its own, and two threads must not be in there at once.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -97,14 +105,14 @@ impl Kind {
 
 /// A Win32 event, auto-reset; never closed (it lives for the process).
 #[derive(Clone, Copy)]
-struct Event(HANDLE);
+pub(crate) struct Event(HANDLE);
 // SAFETY: an event handle may be used from any thread.
 unsafe impl Send for Event {}
 // SAFETY: as above.
 unsafe impl Sync for Event {}
 
 impl Event {
-    fn new() -> Result<Event, String> {
+    pub(crate) fn new() -> Result<Event, String> {
         // SAFETY: no name, no security attributes: a fresh unnamed event.
         let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if handle.is_null() {
@@ -113,13 +121,13 @@ impl Event {
         Ok(Event(handle))
     }
 
-    fn set(self) {
+    pub(crate) fn set(self) {
         // SAFETY: our own live event.
         unsafe { SetEvent(self.0) };
     }
 
     /// Whether it was set within `ms`.
-    fn wait(self, ms: u32) -> bool {
+    pub(crate) fn wait(self, ms: u32) -> bool {
         // SAFETY: as above.
         unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
     }
@@ -132,6 +140,8 @@ struct Worker {
     ask: Event,
     /// Set by the dump thread: written, or not.
     done: Event,
+    /// The dump thread's id, once it runs.
+    writer: AtomicU32,
     /// The faulting thread, and its `EXCEPTION_POINTERS`.
     thread: AtomicU32,
     info: AtomicUsize,
@@ -146,6 +156,7 @@ impl Worker {
             kind,
             ask: Event::new()?,
             done: Event::new()?,
+            writer: AtomicU32::new(0),
             thread: AtomicU32::new(0),
             info: AtomicUsize::new(0),
             result: Mutex::new(None),
@@ -154,6 +165,8 @@ impl Worker {
             .name("larp-crash-dump".into())
             .stack_size(STACK)
             .spawn(move || {
+                // SAFETY: a plain query.
+                worker.writer.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
                 loop {
                     worker.ask.wait(INFINITE);
                     let thread = worker.thread.load(Ordering::Acquire);
@@ -205,10 +218,64 @@ pub(crate) fn prepare(folder: &Path) {
     });
 }
 
+/// When the first crash's dump was written or given up, and said so, by
+/// [`tick`]; 0: not yet.
+static OVER: AtomicU64 = AtomicU64::new(0);
+
+/// How long the threads that crashed after the first leave the end of the
+/// process to it, from [`over`] on: the title's filter wrote its own dump
+/// within 2 s (24 December 2026); a slow disk takes longer.
+const END_MS: u64 = 30_000;
+
+/// Milliseconds since Windows' start, never 0.
+fn tick() -> u64 {
+    // SAFETY: no arguments.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }.max(1)
+}
+
+/// Called by a thread that has said what became of its dump: the threads that
+/// crashed meanwhile may say so of theirs.
+pub(crate) fn over() {
+    let _ = OVER.compare_exchange(0, tick(), Ordering::AcqRel, Ordering::Relaxed);
+}
+
+/// Called by each thread that crashed, last of all: one that was not the
+/// first stands here while the first ends the process, [`END_MS`] at most.
+/// So a first one that hangs in the title's filter does not keep it alive.
+pub(crate) fn leave_the_end() {
+    let Some(Ok(worker)) = WORKER.get() else { return };
+    // SAFETY: no arguments.
+    let me = unsafe { GetCurrentThreadId() };
+    if me != worker.writer.load(Ordering::Acquire) && me != worker.thread.load(Ordering::Acquire) {
+        stand_from(OVER.load(Ordering::Acquire), END_MS);
+    }
+}
+
+/// Stands until `ms` after `since` (0: not at all), or until the process ends
+/// otherwise.
+fn stand_from(since: u64, ms: u64) {
+    while since != 0 && tick().saturating_sub(since) < ms && !crate::crash_out::ending() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Stands until [`over`], `limit_ms` at most, or until the process ends
+/// otherwise. No lock and no heap; whether it was over in time.
+fn wait_over(over: &AtomicU64, limit_ms: u32) -> bool {
+    let start = std::time::Instant::now();
+    while over.load(Ordering::Acquire) == 0 {
+        if start.elapsed().as_millis() >= u128::from(limit_ms) || crate::crash_out::ending() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
 /// Writes a dump for the exception `info` on the thread [`prepare`] made,
 /// once per process (a second fault while dumping, or the title's filter
-/// after ours, writes none). Returns the file and its size, or why there is
-/// none.
+/// after ours, writes none; another thread's crash waits for the first's).
+/// Returns the file and its size, or why there is none.
 ///
 /// # Safety
 /// `info` is null or comes from the system, for an exception being
@@ -220,12 +287,24 @@ pub(crate) unsafe fn write(info: *const EXCEPTION_POINTERS) -> Result<(PathBuf, 
         Some(Err(why)) => return Err(why.clone()),
         None => return Err("no crash log set up".into()),
     };
-    if DONE.swap(true, Ordering::AcqRel) {
-        return Err("one already written by this process".into());
+    if crate::crash_out::ending() {
+        return Err("the process was ending, the dump's thread is gone".into());
     }
     // The dump names the faulting thread: this one.
     // SAFETY: no arguments.
     let thread = unsafe { GetCurrentThreadId() };
+    if DONE.swap(true, Ordering::AcqRel) {
+        // Not a fault of the two that the dump depends on: they would wait
+        // for themselves.
+        if thread == worker.writer.load(Ordering::Acquire) || thread == worker.thread.load(Ordering::Acquire) {
+            return Err("one already written by this process".into());
+        }
+        return Err(if wait_over(&OVER, worker.kind.wait_ms()) {
+            "the one of this process is another thread's, which crashed first".into()
+        } else {
+            "another thread crashed first, and its dump was not done in time".into()
+        });
+    }
     // SAFETY: forwarded from the caller; the exception is being dispatched
     // on this thread, which waits in `dump`.
     unsafe { worker.dump(thread, info, worker.kind.wait_ms()) }
@@ -322,12 +401,6 @@ mod tests {
     /// tests dumping this process at once can hang it (seen as an
     /// intermittent hang of the whole test run). Each test that dumps holds
     /// this for its whole body. The runtime dumps once, from its one thread.
-    static ONE_DUMP_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn one_dump_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-        ONE_DUMP_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("larp-dump-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -339,7 +412,7 @@ mod tests {
     /// minidump file ("MDMP").
     #[test]
     fn writes_a_minidump() {
-        let _one = one_dump_at_a_time();
+        let _one = crate::alone();
         let dir = folder("write");
         // SAFETY: no exception pointers.
         let (path, size) = unsafe { write_to(&dir, Kind::Small, GetCurrentThreadId(), std::ptr::null()) }.unwrap();
@@ -355,7 +428,7 @@ mod tests {
     /// On the parked thread, naming this one, as often as asked.
     #[test]
     fn writes_on_its_own_thread() {
-        let _one = one_dump_at_a_time();
+        let _one = crate::alone();
         let dir = folder("thread");
         let worker = Worker::start(dir.clone(), Kind::Small).unwrap();
         for _ in 0..2 {
@@ -371,7 +444,7 @@ mod tests {
     /// thread still finishes and names its file.
     #[test]
     fn waits_a_bounded_time() {
-        let _one = one_dump_at_a_time();
+        let _one = crate::alone();
         let dir = folder("bounded");
         let worker = Worker::start(dir.clone(), Kind::Small).unwrap();
         // SAFETY: no exception pointers.
@@ -384,6 +457,24 @@ mod tests {
             .collect();
         assert!(names.len() == 1 && names[0].ends_with(".dmp"), "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_crash_waits_for_the_first_ones_dump_and_not_for_ever() {
+        static DONE: AtomicU64 = AtomicU64::new(0);
+        let start = std::time::Instant::now();
+        assert!(!wait_over(&DONE, 50));
+        assert!(start.elapsed().as_millis() >= 50);
+        let waits = std::thread::spawn(|| wait_over(&DONE, 60_000));
+        DONE.store(tick(), Ordering::Release);
+        assert!(waits.join().unwrap());
+        // The end is left to the first for a time, counted from its dump.
+        let start = std::time::Instant::now();
+        stand_from(0, 60_000);
+        stand_from(tick().saturating_sub(20_000).max(1), 20_000);
+        assert!(start.elapsed().as_millis() < 10_000);
+        stand_from(tick(), 100);
+        assert!(start.elapsed().as_millis() >= 80);
     }
 
     #[test]

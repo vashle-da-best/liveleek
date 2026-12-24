@@ -64,6 +64,11 @@ fn folder(value: Option<PathBuf>, disabled: bool) -> Result<Option<PathBuf>, Str
 pub fn dir() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
+        // A benchmark run's flight hook, laid out as a profile; the player's
+        // own mods are off then (`LARP_NO_MODS=1`).
+        if let Some(hook) = crate::benchmark::hook_folder() {
+            return Some(hook.to_owned());
+        }
         let disabled = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
         folder(std::env::var_os("LARP_MOD_PROFILE").map(PathBuf::from), disabled).unwrap_or_else(|why| {
             tracing::warn!("{why}");

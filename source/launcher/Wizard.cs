@@ -66,11 +66,14 @@ namespace Liveleek {
             var preset = wizRec.Presets[wizPresetIndex];
             bool hasRrDll = File.Exists(Path.Combine(install.Full(profile.Dlss), "nvngx_dlssd.dll"));
             wizRayRecon = preset.RecommendRayReconstruction && hasRrDll;
-            wizDevModeRequested = !hw.DeveloperModeEnabled;
+            wizDevModeRequested = false; // not needed (step 4), and applying never asked for it
         }
 
         void RebuildWizardCard(Panel container) {
             if (container == null || container.IsDisposed) return;
+            // The keyboard stays on the control of the same name, or goes to the step that is shown now.
+            bool here = !webBackend && ActiveControl != null && container.Contains(ActiveControl);
+            string was = here ? Called(ActiveControl) : null;
             container.SuspendLayout();
             while (container.Controls.Count > 0) container.Controls[0].Dispose();
             var card = new DashboardCard { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(1) };
@@ -79,7 +82,9 @@ namespace Liveleek {
             PopulateWizardRows(rows, container);
             card.Controls.Add(rows);
             container.Controls.Add(card);
+            FitNow(card);
             container.ResumeLayout();
+            if (here) ActiveControl = Named(card, was) ?? Every(card).OfType<PillButton>().FirstOrDefault(b => b.TabNavigation && b.Selected);
         }
 
         void PopulateWizardRows(TableLayoutPanel rows, Panel container) {
@@ -94,9 +99,11 @@ namespace Liveleek {
                 "1. Hardware Detection",
                 "2. Target Base FPS (No FG)",
                 "3. Frame Generation",
-                "4. Windows & Developer Mode",
+                "4. Windows",
                 "5. Review & Apply"
             };
+            // The classic window shows the five in one line; the full launcher's page places them itself.
+            if (!webBackend) stepNames = new[] { "1. Hardware", "2. Base FPS", "3. Frame generation", "4. Windows", "5. Review & apply" };
             var stepBar = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true, AutoSize = true, Padding = new Padding(0, 4, 0, 4) };
             for (int i = 0; i < stepNames.Length; i++) {
                 int idx = i;
@@ -104,11 +111,12 @@ namespace Liveleek {
                 b.TabNavigation = true;
                 b.Selected = wizStep == idx;
                 b.Font = Theme.Font(8f, true);
-                b.MinimumSize = new Size(110, 32);
-                b.Margin = new Padding(0, 0, 6, 4);
+                b.MinimumSize = new Size(webBackend ? 110 : 60, 32);
+                b.Margin = new Padding(0, 0, webBackend ? 6 : 2, 4);
                 stepBar.Controls.Add(b);
             }
-            Row(rows, "Wizard step", stepBar);
+            if (webBackend) Row(rows, "Wizard step", stepBar);
+            else { int at = rows.RowCount++; rows.RowStyles.Add(new RowStyle(SizeType.AutoSize)); rows.Controls.Add(stepBar, 0, at); rows.SetColumnSpan(stepBar, 3); }
 
             if (wizStep == 0) {
                 Row(rows, "Detected GPU", WizardInfoLabel(
@@ -153,7 +161,7 @@ namespace Liveleek {
                     }
                 });
                 var next = Action("Next: Target FPS  →", () => { wizStep = 1; RebuildWizardCard(container); }, true);
-                Row(rows, "Continue", WizardInfoLabel("Estimates are hypothetical base FPS without Frame Generation until real benchmarks are collected."), Buttons(rescan, next));
+                WizardRow(rows, "Continue", WizardInfoLabel("Estimates are hypothetical base FPS without Frame Generation until real benchmarks are collected."), Buttons(rescan, next));
             } else if (wizStep == 1) {
                 Row(rows, "Your hardware ceiling", WizardInfoLabel(
                     rec.CapabilityHeadline + Environment.NewLine +
@@ -194,7 +202,7 @@ namespace Liveleek {
 
                 var back = Action("← Back", () => { wizStep = 0; RebuildWizardCard(container); });
                 var next = Action("Next: Frame Gen  →", () => { wizStep = 2; RebuildWizardCard(container); }, true);
-                Row(rows, "Continue", WizardInfoLabel("Next step asks whether you want Frame Generation on top of this base framerate."), Buttons(back, next));
+                WizardRow(rows, "Continue", WizardInfoLabel("Next step asks whether you want Frame Generation on top of this base framerate."), Buttons(back, next));
             } else if (wizStep == 2) {
                 Row(rows, "Selected base preset", WizardInfoLabel(
                     preset.Title + "  (" + preset.BaseFpsLabel + ") — base framerate BEFORE Frame Generation."));
@@ -223,15 +231,14 @@ namespace Liveleek {
                     false));
 
                 var back = Action("← Back", () => { wizStep = 1; RebuildWizardCard(container); });
-                var next = Action("Next: Windows Boost  →", () => { wizStep = 3; RebuildWizardCard(container); }, true);
-                Row(rows, "Continue", WizardInfoLabel("Frame generation can be changed at any time in Settings or the in-game F10 menu."), Buttons(back, next));
+                var next = Action("Next: Windows  →", () => { wizStep = 3; RebuildWizardCard(container); }, true);
+                WizardRow(rows, "Continue", WizardInfoLabel("Frame generation can be changed at any time in Settings or the in-game F10 menu."), Buttons(back, next));
             } else if (wizStep == 3) {
                 bool devOn = HardwareAdvisor.IsDeveloperModeEnabled();
                 hw.DeveloperModeEnabled = devOn;
 
                 Row(rows, "Windows Developer Mode", WizardInfoLabel(
-                    (devOn ? "Enabled — D3D12 background shader work is disabled during play for steadier frame times."
-                           : "Disabled — Enabling Windows Developer Mode lets Liveleek call D3D12 SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK) to prevent driver background tasks from stealing GPU/CPU time."),
+                    (devOn ? "Enabled" : "Disabled")+" — you do not need it. Liveleek already keeps the graphics driver's background shader work to one processor. Developer Mode is only needed for LARP_D3D12_BACKGROUND=0 on Advanced, which stops that work.",
                     false));
 
                 var enableDev = Action(devOn ? "Already enabled" : "Enable Developer Mode (Admin)", () => {
@@ -246,7 +253,7 @@ namespace Liveleek {
                     HardwareAdvisor.OpenDeveloperSettings();
                     message.Text = "Opened Windows Developer settings. Toggle Developer Mode on, then click Next.";
                 });
-                Row(rows, "Performance boost", WizardInfoLabel("Requires administrator approval once (or toggle manually in Windows Settings → For developers)."), Buttons(enableDev, openDevSettings));
+                WizardRow(rows, "Developer Mode (optional)", WizardInfoLabel("Asks for administrator approval once. It can also be switched in Windows Settings."), Buttons(enableDev, openDevSettings));
 
                 if (hw.SupportsDlss && preset.RayTracing) {
                     bool hasRr = File.Exists(Path.Combine(install.Full(profile.Dlss), "nvngx_dlssd.dll"));
@@ -263,7 +270,7 @@ namespace Liveleek {
                         wizRayRecon = rrCheck.Checked;
                         rrCheck.Text = wizRayRecon ? "Enabled (DLSS Ray Reconstruction)" : "Disabled (Standard DLSS SR)";
                     };
-                    Row(rows, "DLSS Ray Reconstruction", rrCheck,
+                    WizardRow(rows, "DLSS Ray Reconstruction", rrCheck,
                         WizardInfoLabel(hasRr ? "Replaces stock RT denoisers with NVIDIA RR transformer model." : "Requires nvngx_dlssd.dll in " + profile.Dlss + "."));
                 }
 
@@ -273,10 +280,12 @@ namespace Liveleek {
 
                 var back = Action("← Back", () => { wizStep = 2; RebuildWizardCard(container); });
                 var next = Action("Next: Review & Apply  →", () => { wizStep = 4; RebuildWizardCard(container); }, true);
-                Row(rows, "Continue", WizardInfoLabel("Review every change before anything is written to liveleek.json."), Buttons(back, next));
+                WizardRow(rows, "Continue", WizardInfoLabel("Review every change before anything is written to liveleek.json."), Buttons(back, next));
             } else {
                 var sel = BuildCurrentWizardSelection(hw, preset, fg);
                 var lines = HardwareAdvisor.DescribeSelection(sel, hw);
+                string limit = LimitName(Install.LimitOf(profile));
+                if (limit != LimitOff) lines.Add("Frame-rate limit: Off (now: " + limit + "). It can be set again on Settings, Launch.");
                 Row(rows, "Hardware detected", WizardInfoLabel(hw.SummaryLine, false));
                 Row(rows, "Settings to apply", WizardInfoLabel(string.Join(Environment.NewLine, lines), false));
                 if (!string.IsNullOrEmpty(wizStatusNote)) {
@@ -291,8 +300,24 @@ namespace Liveleek {
                     RebuildWizardCard(container);
                 }), true);
                 var goPlay = Action("Go to Play  →", () => ShowPage("Play"));
-                Row(rows, "Save profile", WizardInfoLabel("Preserves your game folder, saves, caches, and controls INI."), Buttons(back, apply, goPlay));
+                WizardRow(rows, "Save profile", WizardInfoLabel("Preserves your game folder, saves, caches, and controls INI."), Buttons(back, apply, goPlay));
             }
+        }
+
+        /// A row with its buttons. In the classic window they stand under the text: beside it, three of
+        /// them left the text a column of a few letters.
+        void WideRow(TableLayoutPanel rows, string label, Control input, Control action) { WizardRow(rows, label, input, action, 2); }
+        void WizardRow(TableLayoutPanel rows, string label, Control input, Control action, int span = 1) {
+            if (webBackend) { Row(rows, label, input, action); return; }
+            Row(rows, label, input);
+            if (span > 1 && input is Label) rows.SetColumnSpan(input, span);
+            int at = rows.RowCount++;
+            rows.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            if (action is Label words) { words.AutoSize = true; words.MaximumSize = words.MinimumSize = Size.Empty; } else action.AutoSize = true;
+            if (action is FlowLayoutPanel several) several.WrapContents = true;
+            if (action is PillButton) action.Anchor = AnchorStyles.Left; else action.Dock = DockStyle.Fill;
+            action.Margin = new Padding(0, 0, 9, 8);
+            rows.Controls.Add(action, 1, at); if (span > 1) rows.SetColumnSpan(action, span);
         }
 
         WizardSelection BuildCurrentWizardSelection(HardwareSnapshot hw, TargetPreset preset, FrameGenChoice fg) {
@@ -301,8 +326,7 @@ namespace Liveleek {
                 FrameGen = fg,
                 EnableRayReconstruction = wizRayRecon && preset.RayTracing && hw.SupportsDlss,
                 EnableDeveloperMode = !hw.DeveloperModeEnabled && wizDevModeRequested,
-                RefreshHz = HardwareAdvisor.RecommendedRefresh(hw),
-                MaxFpsLimit = "Off"
+                RefreshHz = HardwareAdvisor.RecommendedRefresh(hw)
             };
         }
 
@@ -313,11 +337,9 @@ namespace Liveleek {
             profile.RayTracing = p.RayTracing;
             profile.Resolution = p.Resolution;
             profile.TitleCap = p.TitleCap;
-            profile.Refresh = sel.RefreshHz ?? HardwareAdvisor.RecommendedRefresh(hw);
-            profile.MaxFps = sel.MaxFpsLimit ?? "Off";
             profile.Upscaler = p.Upscaler;
             profile.Quality = p.Quality;
-            profile.DlssPreset = p.DlssPreset ?? "M";
+            profile.DlssPreset = p.DlssPreset ?? Install.AutomaticPreset;
             profile.RayReconstruction = sel.EnableRayReconstruction && p.RayTracing && hw.SupportsDlss &&
                 File.Exists(Path.Combine(install.Full(profile.Dlss), "nvngx_dlssd.dll"));
 
@@ -342,10 +364,14 @@ namespace Liveleek {
             profile.MipEviction = p.MipEviction;
             profile.TexturePressure = p.TexturePressure;
 
+            // The rates on the wizard's pages are without a limit; one left over would lower the
+            // frame generation chosen here.
+            SetLimit(LimitOff);
+
             // Remove hardware-specific keys that should not linger when switching tiers (e.g. RT OMM or NO_RT).
             foreach (string transient in new[] {
                 "LARP_RT_OMM_REPLACE", "LARP_RT_OWN_COMPACTION", "LARP_ALLOW_NO_RT",
-                "LARP_AMBIENT", "LARP_TEXTURE_DETAIL", "LARP_REBAR_FED_HEAP", "LARP_CVV"
+                "LARP_AMBIENT", "LARP_TEXTURE_DETAIL", "LARP_REBAR_FED_HEAP", "LARP_CVV", Profile.TextureAutoKey
             }) {
                 profile.Advanced.Remove(transient);
             }

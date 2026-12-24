@@ -440,16 +440,16 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             Ok(path) => {
                 applied += controls_count;
                 restart |= controls_restart;
-                println!("settings       import: controls saved to {}", path.display());
+                larp_core::say!("settings       import: controls saved to {}", path.display());
             }
             Err(e) => plan.skipped.push((format!("{CONTROLS_SECTION}.*"), format!("controls.ini not saved ({e})"))),
         }
     }
     for (key, why) in &plan.skipped {
-        println!("settings       import: skipped {key}: {why}");
+        larp_core::say!("settings       import: skipped {key}: {why}");
     }
     for key in &plan.ignored {
-        println!("settings       import: ignored unknown key {key}");
+        larp_core::say!("settings       import: ignored unknown key {key}");
     }
     Outcome { applied, skipped: plan.skipped, ignored: plan.ignored.len(), restart }
 }
@@ -467,7 +467,7 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
     })();
     match result {
         Ok(outcome) => {
-            println!(
+            larp_core::say!(
                 "settings       import: {}: {} applied, {} skipped, {} ignored{}",
                 path.display(),
                 outcome.applied,
@@ -478,7 +478,7 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
             outcome.note()
         }
         Err(e) => {
-            println!("settings       import: {} not imported ({e})", path.display());
+            larp_core::say!("settings       import: {} not imported ({e})", path.display());
             larp_core::i18n::format("share.import_failed", &[&e])
         }
     }
@@ -527,14 +527,14 @@ pub(super) fn export(s: &State) -> String {
     match save(&path, &render(&entries)) {
         Ok(()) => {
             let full = absolute_clean(&path);
-            println!("settings       export: {} values written to {}", entries.len(), full.display());
+            larp_core::say!("settings       export: {} values written to {}", entries.len(), full.display());
             show_in_explorer(&full);
             // One line of the classic panel (74 columns): the path's end if it does not fit.
             let room = NOTE_COLUMNS.saturating_sub(larp_core::i18n::display_width(&larp_core::i18n::format("share.exported", &[&entries.len(), &""])));
             larp_core::i18n::format("share.exported", &[&entries.len(), &shorten_tail(&full.to_string_lossy(), room)])
         }
         Err(e) => {
-            println!("settings       export: {} not written ({e})", path.display());
+            larp_core::say!("settings       export: {} not written ({e})", path.display());
             larp_core::i18n::format("share.export_failed", &[&e])
         }
     }

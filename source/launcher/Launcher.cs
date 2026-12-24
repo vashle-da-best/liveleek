@@ -14,13 +14,15 @@ namespace Liveleek {
         readonly Panel main = new Panel();
         Panel headerPanel, sidebar;
         CaptionButton maximize;
-        readonly Label message = new Label();
+        readonly Label message = new MessageLine();
         readonly Dictionary<string,PillButton> nav = new Dictionary<string,PillButton>();
         readonly Timer timer = new Timer { Interval=500 };
         Process child;
         string logFile, targetScreen, activityText;
         bool positioned, targetBorderless;
         string page = "Play";
+        /// The Settings tab last shown, so coming back to Settings opens it again.
+        string settingsTab;
         Label status, statusReason, consoleValue, pacingValue, resolutionValue, renderingValue;
         Button play;
         TextBox logView;
@@ -39,6 +41,7 @@ namespace Liveleek {
         public Launcher(Install install,Profile profile,string notice, bool webBackend=false) {
             this.install=install; this.profile=profile; this.webBackend=webBackend;
             if(webBackend) {
+                DarkCombo.Headless=true;
                 Text="Liveleek logic host"; ShowInTaskbar=false; Size=new Size(1200,684);
                 main.Dock=DockStyle.Fill; Controls.Add(main); Controls.Add(message);
                 message.Text=notice ?? "Launcher ready.";
@@ -81,11 +84,11 @@ namespace Liveleek {
             brandSub.TextAlign=ContentAlignment.MiddleCenter;
             brand.Controls.AddRange(new Control[]{brandLogo,brandName,brandSub});
             Action placeBrand=()=> {
-                int imageHeight=brand.Height<170?67:87;
-                int y=brand.Height<170?10:25;
-                brandLogo.Bounds=new Rectangle((brand.Width-106)/2,y,106,imageHeight);
-                brandName.Bounds=new Rectangle(0,y+imageHeight+1,brand.Width,28);
-                brandSub.Bounds=new Rectangle(0,y+imageHeight+29,brand.Width,20);
+                int imageHeight=Px(brand.Height<Px(170)?67:87);
+                int y=Px(brand.Height<Px(170)?10:25);
+                brandLogo.Bounds=new Rectangle((brand.Width-Px(106))/2,y,Px(106),imageHeight);
+                brandName.Bounds=new Rectangle(0,y+imageHeight+Px(1),brand.Width,Px(28));
+                brandSub.Bounds=new Rectangle(0,y+imageHeight+Px(29),brand.Width,Px(20));
             };
             brand.Resize+=(s,e)=>placeBrand(); placeBrand();
             var sideFooter=new Panel { Dock=DockStyle.Bottom, Height=78, BackColor=Theme.Side };
@@ -121,7 +124,12 @@ namespace Liveleek {
             }
             sidebar.Controls.Add(navigation); sidebar.Controls.Add(sideFooter); sidebar.Controls.Add(brand);
             Theme.DarkScrollBars(navigation);
-            sidebar.Resize+=(s,e)=> { brand.Height=sidebar.Height<625?142:204; };
+            // The rows keep clear of the scroll bar, which is there only in a low window.
+            navigation.ClientSizeChanged+=(s,e)=> {
+                int width=Math.Max(60,navigation.ClientSize.Width-navigation.Padding.Horizontal);
+                foreach(Control row in navigation.Controls) if(row.Width!=width) row.Width=width;
+            };
+            sidebar.Resize+=(s,e)=> { brand.Height=Px(sidebar.Height<Px(690)?130:204); };
             sidebar.Paint+=(s,e)=> { using(var p=new Pen(Theme.Line)) e.Graphics.DrawLine(p,sidebar.Width-1,0,sidebar.Width-1,sidebar.Height); };
             var caption=new FlowLayoutPanel { Dock=DockStyle.Right, Width=138, WrapContents=false, BackColor=Color.Transparent, Padding=Padding.Empty, Margin=Padding.Empty };
             var close=new CaptionButton(CaptionButton.Kind.Close);
@@ -153,6 +161,7 @@ namespace Liveleek {
             footBrand.Padding=new Padding(0,0,15,0);
             var footerMark=new Panel { Dock=DockStyle.Left, Width=23 }; footerMark.Controls.Add(new LauncherGlyph("Dot") { Bounds=new Rectangle(15,13,8,8), ForeColor=Theme.Cyan }); footer.Controls.Add(message); footer.Controls.Add(footBrand); footer.Controls.Add(footerMark);
             footer.Controls.Add(new Panel { Dock=DockStyle.Top, Height=1, BackColor=Theme.Line });
+            if(!webBackend) WholeMessage(footer);
             workspace.Controls.Add(main); workspace.Controls.Add(footer);
             Controls.Add(workspace); Controls.Add(sidebar); Controls.Add(header);
             timer.Tick+=Tick; timer.Start();
@@ -161,6 +170,7 @@ namespace Liveleek {
                     e.Cancel=true; WindowState=FormWindowState.Minimized;
                 }
             };
+            ScaleWindow();
             ShowPage("Play");
             controllerTimer.Tick+=PollController;
             controllerTimer.Start();
@@ -238,7 +248,7 @@ namespace Liveleek {
 
         bool Running { get { return child!=null && !child.HasExited; } }
         static Label Label(string text,float size,bool bold=false,Color? color=null) {
-            return new Label { Text=text, Font=Theme.Font(size,bold), ForeColor=color ?? Theme.Text, AutoEllipsis=true };
+            return new Words { Text=text, Font=Theme.Font(size,bold), ForeColor=color ?? Theme.Text, AutoEllipsis=true, UseMnemonic=false };
         }
         static PillButton Action(string name,Action action,bool accent=false) {
             var button=new PillButton { Text=name, Accent=accent, AutoSize=true, MinimumSize=new Size(108,36),
@@ -254,11 +264,18 @@ namespace Liveleek {
         }
         static FlowLayoutPanel Buttons(params Control[] children) {
             var panel=new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false, Padding=new Padding(0,4,0,0) };
+            // The web window's logic host never shows these: no layout pass for each control added.
+            // The classic window: as in Rows.
+            panel.SuspendLayout();
             panel.Controls.AddRange(children);
             return panel;
         }
         static TableLayoutPanel Rows() {
             var table=new TableLayoutPanel { Dock=DockStyle.Top, AutoSize=true, BackColor=Theme.Card, ColumnCount=3, Padding=new Padding(16,8,16,8) };
+            // Hidden logic host (1.3.58): a table that lays itself out again for every row added
+            // took 30 ms a row with buttons in it (Files: 100 ms, measured with --bench).
+            // The classic window lays it out once, when the page is complete (Fit).
+            table.SuspendLayout();
             table.CellPaint+=(sender,args)=> {
                 if(args.Row<table.RowCount-1) using(var pen=new Pen(Theme.Line))
                     args.Graphics.DrawLine(pen,args.CellBounds.Left,args.CellBounds.Bottom-1,args.CellBounds.Right,args.CellBounds.Bottom-1);
@@ -277,29 +294,59 @@ namespace Liveleek {
                 input=new InputFrame(input);
                 if(minimum>0) input.MinimumSize=new Size(0,minimum+10);
             }
+            // A text takes the lines it needs at the width there is.
+            if(!DarkCombo.Headless && input is Label words) { words.AutoSize=true; words.MaximumSize=Size.Empty; words.AutoEllipsis=false; words.TextAlign=ContentAlignment.MiddleLeft; }
             input.Dock=DockStyle.Fill; input.Margin=new Padding(0,7,9,5);
             table.Controls.Add(caption,0,row); table.Controls.Add(input,1,row);
             if(action!=null) { if(action is FlowLayoutPanel) action.AutoSize=true; table.Controls.Add(action,2,row); }
         }
+        /// One plain sentence under a row's name. The web page shows it (WebBridge.DescribeWeb);
+        /// the WinForms window, kept for --legacy-ui, has no room for it. `back`: 0 is the last
+        /// row added, -1 the one before it.
+        static void Hint(TableLayoutPanel table,string text,int back=0) {
+            var caption=table.GetControlFromPosition(0,table.RowCount-1+back);
+            if(caption!=null) caption.AccessibleDescription=text;
+        }
         static void Columns(TableLayoutPanel table) {
-            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,204));
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,176));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         }
         void Apply(Action action) {
             try { message.Text=""; action(); UpdateStatus(); }
-            catch(Exception error) { message.Text=error.Message; }
+            catch(Exception error) {
+                message.Text=error.Message; applyFailed=true;
+                // Not now: the row that was changed may be the one that called. The web page: WebDispatch.
+                if(install.Reread && !webBackend && IsHandleCreated) BeginInvoke(new Action(ShowReread));
+            }
         }
+        /// The profile was read anew (Install.Unchanged): the page is drawn again with it, but not over
+        /// text that is typed and not saved.
+        void ShowReread() {
+            install.Reread=false;
+            if(Unsaved(main)) return;
+            string said=message.Text; ShowPage(page); message.Text=said;
+        }
+        /// The last Apply failed and the web page has not been told yet (WebSnapshot tells it once).
+        bool applyFailed;
         void Save() { install.Save(profile); UpdateStatus(); }
+        /// Rows whose sentence depends on other rows, written again at every change.
+        Action notes;
+        void Note(TableLayoutPanel table,Func<string> text) {
+            var caption=table.GetControlFromPosition(0,table.RowCount-1);
+            notes+=()=>caption.AccessibleDescription=text();
+            caption.AccessibleDescription=text();
+        }
         void ShowPage(string name) {
-            page=name; status=null; statusReason=null; consoleValue=null; pacingValue=null; resolutionValue=null; renderingValue=null; play=null; logView=null;
+            page=name; notes=null; status=null; statusReason=null; consoleValue=null; pacingValue=null; resolutionValue=null; renderingValue=null; play=null; logView=null;
             foreach(var item in nav) {
                 item.Value.Selected=item.Key==name;
                 item.Value.Invalidate();
             }
+            NoLongerSaved();
             main.SuspendLayout();
             while(main.Controls.Count>0) main.Controls[0].Dispose();
-            main.Padding=name=="Play"?Padding.Empty:new Padding(28,22,28,18);
+            main.Padding=name=="Play"?Padding.Empty:new Padding(Px(28),Px(22),Px(28),Px(18));
             Control body;
             switch(name) {
                 case "Settings": body=Settings(); break;
@@ -307,12 +354,14 @@ namespace Liveleek {
                 case "Files": body=Files(); break;
                 case "Activity": body=Activity(); break;
                 case "Updates": body=Updates(); break;
-                case "Mods": body=new Panel(); Mods.Refresh(false); break;
+                case "Mods": body=webBackend ? new Panel() : ModsPage(); Mods.Refresh(false); break;
                 default: body=webBackend ? new Panel() : PlayPage(); break;
             }
-            body.Dock=DockStyle.Fill; Theme.DarkScrollBars(body); main.Controls.Add(body); main.ResumeLayout();
+            body.Dock=DockStyle.Fill; Theme.DarkScrollBars(body); main.Controls.Add(body); Fit(body); main.ResumeLayout();
             UpdateStatus();
         }
+        /// "Saved" is about the page it was said on.
+        void NoLongerSaved() { if(!webBackend && message.Text=="Saved") message.Text=""; }
         Control Page(string title,string description,Control body) {
             var layout=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=3, Margin=Padding.Empty, BackColor=Color.Transparent };
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute,48));
@@ -346,12 +395,7 @@ namespace Liveleek {
             box.CheckedChanged+=(s,e)=>Apply(()=>{ box.Text=box.Checked?"Enabled":"Disabled"; profile.SmallVramMargin=box.Checked; Save(); });
             return box;
         }
-        CheckBox TexturePressure() {
-            var box=new DarkCheck { Text=profile.TexturePressure?"Enabled":"Disabled", AccessibleName="Lower texture detail when VRAM is full", Checked=profile.TexturePressure, AutoSize=true, Font=Theme.Font(8.75f), SwitchStyle=true };
-            box.CheckedChanged+=(s,e)=>Apply(()=>{ box.Text=box.Checked?"Enabled":"Disabled"; profile.TexturePressure=box.Checked; Save(); });
-            return box;
-        }
-        ComboBox Choice(string value,IEnumerable<string> options,Action<string> save,bool editable=false) {
+        ComboBox Choice(string value,IEnumerable<string> options,Action<string> save,bool editable=false,bool inProfile=true) {
             var box=new DarkCombo { DropDownStyle=editable ? ComboBoxStyle.DropDown : ComboBoxStyle.DropDownList,
                 BackColor=Theme.Input, ForeColor=Theme.Text, Font=Theme.Font(8.75f), FlatStyle=FlatStyle.Flat, MaxDropDownItems=12 };
             var items=options.ToList();
@@ -363,7 +407,12 @@ namespace Liveleek {
                 // DarkCombo itself clears the native selection safely after handle creation.
                 box.Leave+=(s,e)=>box.SelectionLength=0;
             }
-            box.SelectionChangeCommitted+=(s,e)=>Apply(()=>{ value=box.Text.Trim(); save(value); Save(); });
+            box.SelectionChangeCommitted+=(s,e)=>Apply(()=>{
+                // Refused: the choice goes back to what is still in force.
+                try { save(box.Text.Trim()); } catch { box.SelectedItem=value; throw; }
+                value=box.Text.Trim();
+                if(inProfile) Save();
+            });
             if(editable) {
                 box.Validated+=(s,e)=>Apply(()=>{ if(box.Text.Trim()!=value) { value=box.Text.Trim(); save(value); Save(); } });
                 box.KeyDown+=(s,e)=>{ if(e.KeyCode==Keys.Enter) { e.SuppressKeyPress=true; Apply(()=>{ value=box.Text.Trim(); save(value); Save(); }); } };
@@ -385,20 +434,20 @@ namespace Liveleek {
             item.Bounds=new Rectangle(x,y,width,height);
             card.Controls.Add(item);
         }
-        static DashboardCard Metric(string name,out Label value) {
+        DashboardCard Metric(string name,out Label value) {
             var card=new DashboardCard { Dock=DockStyle.Fill, Margin=Padding.Empty };
-            string glyph=name=="Console profile"?"Console":name=="Output resolution"?"Monitor":name=="Frame-rate target"?"Pace":"Chip";
+            string glyph=name=="Console profile"?"Console":name=="Output resolution"?"Monitor":name=="Frame rate"?"Pace":"Chip";
             var icon=new LauncherGlyph(glyph) { ForeColor=Theme.Violet };
             var caption=DashboardText(name,6.5f,false,Theme.Muted);
             var metricValue=Label("",8f,true); metricValue.BackColor=Color.Transparent;
             value=metricValue;
             card.Controls.AddRange(new Control[]{icon,caption,metricValue});
             Action arrange=()=> {
-                bool showIcon=card.Width>=152;
-                icon.Visible=showIcon; icon.Bounds=new Rectangle(12,16,18,18);
-                int x=showIcon?40:10;
-                caption.Bounds=new Rectangle(x,10,Math.Max(0,card.Width-x-6),18);
-                metricValue.Bounds=new Rectangle(x,29,Math.Max(0,card.Width-x-6),24);
+                bool showIcon=card.Width>=Px(152);
+                icon.Visible=showIcon; icon.Bounds=new Rectangle(Px(12),Px(16),Px(18),Px(18));
+                int x=Px(showIcon?40:10);
+                caption.Bounds=new Rectangle(x,Px(10),Math.Max(0,card.Width-x-Px(6)),Px(18));
+                metricValue.Bounds=new Rectangle(x,Px(29),Math.Max(0,card.Width-x-Px(6)),Px(24));
             };
             card.Resize+=(s,e)=>arrange(); arrange();
             return card;
@@ -418,24 +467,27 @@ namespace Liveleek {
             var game=Label("Grand Theft Auto VI",7.5f,true,Theme.Text); game.BackColor=Color.Transparent;
             var gameDot=new LauncherGlyph("Dot") { ForeColor=Theme.Cyan };
             hero.Controls.AddRange(new Control[]{kicker,tag,sub,logo,desc,game,gameDot});
+            bool gameFits=true;
             Action arrangeHero=()=> {
-                int x=hero.Width<800?24:36;
-                int y=Math.Max(63,hero.Height-203);
-                int logoWidth=Math.Min(365,Math.Max(160,hero.Width*52/100));
-                kicker.Bounds=new Rectangle(x+30,23,Math.Min(280,Math.Max(0,hero.Width-x-32)),24);
-                tag.Visible=hero.Width>570;
-                tag.Bounds=new Rectangle(Math.Max(0,hero.Width-148),24,122,25);
-                sub.Bounds=new Rectangle(x,y,Math.Max(0,hero.Width-x),23);
-                logo.Bounds=new Rectangle(x-2,y+25,logoWidth+4,55);
-                desc.Bounds=new Rectangle(x,y+94,Math.Min(390,Math.Max(0,hero.Width-x-10)),52);
-                gameDot.Bounds=new Rectangle(x,y+153,9,16);
-                game.Bounds=new Rectangle(x+15,y+151,TextRenderer.MeasureText(game.Text,game.Font).Width,23);
+                int x=Px(hero.Width<Px(800)?24:36);
+                int y=Math.Max(Px(63),hero.Height-Px(203));
+                int logoWidth=Math.Min(Px(365),Math.Max(Px(160),hero.Width*52/100));
+                kicker.Bounds=new Rectangle(x+Px(30),Px(23),Math.Min(Px(280),Math.Max(0,hero.Width-x-Px(32))),Px(24));
+                tag.Visible=hero.Width>Px(570);
+                tag.Bounds=new Rectangle(Math.Max(0,hero.Width-Px(148)),Px(24),Px(122),Px(25));
+                sub.Bounds=new Rectangle(x,y,Math.Max(0,hero.Width-x),Px(23));
+                logo.Bounds=new Rectangle(x-2,y+Px(25),logoWidth+4,Px(55));
+                desc.Bounds=new Rectangle(x,y+Px(94),Math.Min(Px(390),Math.Max(0,hero.Width-x-Px(10))),Px(52));
+                gameDot.Bounds=new Rectangle(x,y+Px(153),Px(9),Px(16));
+                game.Bounds=new Rectangle(x+Px(15),y+Px(151),TextRenderer.MeasureText(game.Text,game.Font).Width,Px(23));
+                // A tall fallback bar in the smallest window leaves no room for this line: not half of it.
+                gameFits=game.Top+Px(18)<=hero.Height; game.Visible=gameDot.Visible=gameFits;
             };
             hero.Resize+=(s,e)=>arrangeHero(); arrangeHero();
             hero.Paint+=(s,e)=> {
-                int x=hero.Width<800?24:36;
-                using(var p=new Pen(Theme.Cyan)) e.Graphics.DrawLine(p,x,35,x+22,35);
-                using(var p=new Pen(Theme.Frame)) e.Graphics.DrawLine(p,game.Right+4,game.Top+12,game.Right+32,game.Top+12);
+                int x=Px(hero.Width<Px(800)?24:36);
+                using(var p=new Pen(Theme.Cyan)) e.Graphics.DrawLine(p,x,Px(35),x+Px(22),Px(35));
+                if(gameFits) using(var p=new Pen(Theme.Frame)) e.Graphics.DrawLine(p,game.Right+Px(4),game.Top+Px(12),game.Right+Px(32),game.Top+Px(12));
             };
 
             var launchArea=new Panel { Dock=DockStyle.Bottom, Height=182, BackColor=Theme.LaunchSurface };
@@ -447,8 +499,8 @@ namespace Liveleek {
             settings.AccessibleName="Launch settings";
             status=Label("",8.5f,true); status.BackColor=Color.Transparent;
             status.TextAlign=ContentAlignment.MiddleLeft;
-            statusReason=Label("",7f,false,Theme.Muted); statusReason.BackColor=Color.Transparent;
-            statusReason.TextAlign=ContentAlignment.MiddleLeft; statusReason.Cursor=Cursors.Hand;
+            statusReason=new LinkWords { Font=Theme.Font(7f), ForeColor=Theme.Muted }; statusReason.BackColor=Color.Transparent;
+            statusReason.TextAlign=ContentAlignment.MiddleLeft;
             var liveStatus=status; var liveReason=statusReason;
             liveReason.Click+=(s,e)=>{ var tab=FixingTab(liveReason.Text); if(tab!=null) ShowPage(tab); };
             var dot=new LauncherGlyph("Dot") { ForeColor=Theme.Cyan };
@@ -460,24 +512,24 @@ namespace Liveleek {
             for(int i=0;i<4;i++) metrics.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,25));
             metrics.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             var cards=new[]{Metric("Console profile",out consoleValue),Metric("Output resolution",out resolutionValue),
-                Metric("Frame-rate target",out pacingValue),Metric("Upscaler / FG",out renderingValue)};
+                Metric("Frame rate",out pacingValue),Metric("Upscaler / FG",out renderingValue)};
             for(int i=0;i<cards.Length;i++) {
                 cards[i].Margin=new Padding(i==0?0:5,0,i==3?0:5,0); metrics.Controls.Add(cards[i],i,0);
             }
             launchArea.Controls.AddRange(new Control[]{launchButton,settings,dot,status,statusReason,profileLabel,profileChoice,metrics});
             Action arrangeLaunch=()=> {
-                int w=launchArea.Width, pad=w<800?16:28;
-                int buttonWidth=w<800?160:218, profileWidth=w<800?139:163;
+                int w=launchArea.Width; bool narrow=w<Px(800); int pad=Px(narrow?16:28);
+                int buttonWidth=Px(narrow?160:218), profileWidth=Px(narrow?139:163);
                 int profileX=Math.Max(pad,w-pad-profileWidth);
-                launchButton.Bounds=new Rectangle(pad,21,buttonWidth,60);
-                settings.Bounds=new Rectangle(launchButton.Right+14,21,44,60);
-                int infoX=settings.Right+16;
-                dot.Bounds=new Rectangle(infoX,33,9,16);
-                liveStatus.Bounds=new Rectangle(infoX+15,29,Math.Max(0,profileX-infoX-25),26);
-                liveReason.Bounds=new Rectangle(infoX,55,Math.Max(0,profileX-infoX-10),23);
-                profileLabel.Bounds=new Rectangle(profileX,21,profileWidth,20);
-                profileChoice.Bounds=new Rectangle(profileX,42,profileWidth,37);
-                metrics.Bounds=new Rectangle(pad,99,Math.Max(0,w-pad*2),60);
+                launchButton.Bounds=new Rectangle(pad,Px(21),buttonWidth,Px(60));
+                settings.Bounds=new Rectangle(launchButton.Right+Px(14),Px(21),Px(44),Px(60));
+                int infoX=settings.Right+Px(16);
+                dot.Bounds=new Rectangle(infoX,Px(33),Px(9),Px(16));
+                liveStatus.Bounds=new Rectangle(infoX+Px(15),Px(29),Math.Max(0,profileX-infoX-Px(25)),Px(26));
+                liveReason.Bounds=new Rectangle(infoX,Px(55),Math.Max(0,profileX-infoX-Px(10)),Px(23));
+                profileLabel.Bounds=new Rectangle(profileX,Px(21),profileWidth,Px(20));
+                profileChoice.Bounds=new Rectangle(profileX,Px(42),profileWidth,Px(37));
+                metrics.Bounds=new Rectangle(pad,Px(99),Math.Max(0,w-pad*2),Px(60));
             };
             launchArea.Resize+=(s,e)=>arrangeLaunch(); arrangeLaunch();
             launchArea.Paint+=(s,e)=> { using(var p=new Pen(Theme.Line)) e.Graphics.DrawLine(p,0,0,launchArea.Width,0); };
@@ -490,12 +542,19 @@ namespace Liveleek {
             layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             var choices=new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false, Padding=new Padding(0,1,0,7) };
             var content=new Panel { Dock=DockStyle.Fill, BackColor=Theme.Base };
+            // 1.3.58: Display is new, and Performance and Controls gained cards: the runtime's
+            // plain switches, which were only on Advanced (QuickSettings.cs). In the web window
+            // Game and Advanced are drawn by the page itself from the catalog (WebCatalog).
             var actions=new Dictionary<string,Func<Control>> {
-                {"Launch",LaunchSettings},{"Performance",PerformanceSettings},{"Game",()=>Catalog(false)},{"Advanced",()=>Catalog(true)},{"Controls",ControlsEditor}
+                {"Launch",LaunchSettings},{"Display",()=>Cards(QuickCards("Display"))},{"Performance",PerformanceSettings},
+                {"Game",()=>webBackend ? new WebCatalog(false) : Catalog(false)},{"Controls",ControlsSettings},
+                {"Advanced",()=>webBackend ? new WebCatalog(true) : Catalog(true)}
             };
             Action<string> select=name=>{
+                NoLongerSaved();
                 while(content.Controls.Count>0) content.Controls[0].Dispose();
-                var tab=actions[name](); tab.Dock=DockStyle.Fill; content.Controls.Add(tab);
+                var tab=actions[name](); tab.Dock=DockStyle.Fill; content.Controls.Add(tab); FitNow(tab);
+                settingsTab=name;
                 foreach(PillButton button in choices.Controls) { button.Selected=button.Text==name; button.Invalidate(); }
             };
             foreach(string name in actions.Keys) {
@@ -507,8 +566,8 @@ namespace Liveleek {
             }
             choices.Paint+=(s,e)=> { using(var p=new Pen(Theme.Line)) e.Graphics.DrawLine(p,0,choices.Height-1,choices.Width,choices.Height-1); };
             layout.Controls.Add(choices,0,0); layout.Controls.Add(content,0,1);
-            select("Launch");
-            return Page("Settings","Launch options, game settings, runtime overrides, and input.",layout);
+            select(settingsTab!=null && actions.ContainsKey(settingsTab) ? settingsTab : "Launch");
+            return Page("Settings","How the game starts, looks, runs and is controlled.",layout);
         }
         static Control Scrolling(Control control) {
             var card=new DashboardCard { Dock=DockStyle.Fill, Padding=new Padding(9) };
@@ -521,47 +580,106 @@ namespace Liveleek {
                 new[]{"Selective","Report only","Full warmup"},v=>profile.Warmup=v));
             Row(rows,"Texture eviction",Choice(profile.MipEviction,
                 new[]{"Report only","Title-guided","Title-guided + report","Least recently used"},v=>profile.MipEviction=v));
+            Hint(rows,"Selective learns from past sessions which shaders to prepare before play.",-1);
+            Hint(rows,"Report only compares the policies in the session log and changes nothing.");
             Row(rows,"Diagnostic mode",DiagnosticMode());
-            var description=Label("Selective warmup learns from past draws. Report-only eviction compares policies in the session log. Diagnostic mode records where the GPU stopped if it hangs and logs every slow frame; it costs a few percent, so leave it off for play.",10,false,Theme.Muted);
-            description.MaximumSize=new Size(510,0); description.AutoSize=true;
-            Row(rows,"How it works",description);
-            return Scrolling(rows);
+            Hint(rows,"Records where the GPU stopped if it hangs, and logs slow frames: the worst of every two seconds, and freezes of 95 ms or more at once. Costs a few percent, so leave it off for play.");
+            rows.AccessibleName="Shaders and diagnostics";
+            if(!webBackend) {
+                var description=Label("Selective warmup learns from past draws. Report-only eviction compares policies in the session log. Diagnostic mode records where the GPU stopped if it hangs and logs slow frames: the worst of every two seconds, and freezes of 95 ms or more at once. It costs a few percent, so leave it off for play.",10,false,Theme.Muted);
+                Row(rows,"How it works",description);
+            }
+            return Cards(new Control[]{rows}.Concat(QuickCards("Performance")));
+        }
+        const string LimitOff="Off", LimitScreen="Just under the screen's refresh rate";
+        static readonly string[] Limits={LimitOff,LimitScreen,"30","60","90","120","144","165","180","200","240"};
+        /// The limit in force as its row names it, whichever way the runtime's variable spells it.
+        static string LimitName(string set) {
+            set=(set ?? "").Trim().ToLowerInvariant();
+            return set=="" || set=="off" || set=="0" || set=="none" ? LimitOff : set=="auto" ? LimitScreen : set;
+        }
+        void SetLimit(string name) {
+            // Set for every program in Windows, "Off" has to be said; otherwise it is no entry at all.
+            string value=name==LimitScreen ? "auto" : name!=LimitOff ? name : String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(Install.LimitKey)) ? null : "off";
+            install.RefuseVariable(profile,Install.LimitKey,value);
+            if(value==null) profile.Advanced.Remove(Install.LimitKey); else profile.Advanced[Install.LimitKey]=value;
+        }
+        /// A setting the game keeps in its own settings file, shown beside what belongs to it: the
+        /// same entry as its row on the Game tab, with the same reasons for not taking a change.
+        void GameRow(TableLayoutPanel rows,string key,string label,string hint) {
+            const string standard="Default";
+            var field=install.GameFields.FirstOrDefault(f=>f.Key==key);
+            if(field==null) return;
+            string now=null, why=null;
+            try { Install.ReadIni(install.SettingsFile(profile)).TryGetValue(key,out now); } catch(IOException) { } catch(UnauthorizedAccessException) { }
+            string set=profile.Advanced.TryGetValue(field.Env,out var own) ? own : Environment.GetEnvironmentVariable(field.Env);
+            if(!String.IsNullOrWhiteSpace(set)) { now=set.Trim(); why="Set by "+field.Env+(own!=null ? " on Advanced." : " in Windows."); }
+            else if(install.GameExe(profile).Length==0) why="Choose the game folder in Game files first: this is saved in the game's own settings file.";
+            else if(Running) why="Close the game before changing this: it saves its own settings when it closes.";
+            var box=Choice(String.IsNullOrWhiteSpace(now) || now=="default" ? standard : now,new[]{standard}.Concat(field.Choices.Select(c=>c.Trim())),v=>{
+                if(Running) throw new InvalidOperationException("Close the game before changing its saved settings.");
+                Install.UpdateIni(install.SettingsFile(profile),new Dictionary<Field,string>{{field,v==standard ? "default" : v}});
+                message.Text="Saved";
+            },false,false);
+            box.AccessibleName=label; box.Enabled=why==null;
+            Row(rows,label,box); Hint(rows,why ?? hint);
         }
         Control LaunchSettings() {
+            notes=null;
             var t=Rows(); Columns(t);
+            t.AccessibleName="Session";
             Row(t,"Console profile",ConsoleChoice());
+            Hint(t,"The console the game believes it runs on. Its own output is 2560x1440 as Series X and 1920x1080 as Series S.");
+            PlayerNameRow(t);
             Row(t,"Ray tracing",RayTracing());
-            Row(t,"Lower texture detail when VRAM is full",TexturePressure());
+            Hint(t,"The game's ray-traced effects.");
+            var brake=Choice(profile.TextureBrake,new[]{"Automatic","On","Off"},v=>profile.TextureBrake=v);
+            brake.AccessibleName="Lower texture detail when VRAM is full";
+            Row(t,"Lower texture detail when VRAM is full",brake);
+            Hint(t,"Loads the sharpest textures later instead of stuttering when the card's memory is full. Automatic uses it on NVIDIA cards that leave the game less than 16 GB, with a lighter form for those up to 8 GB, and does nothing on other cards.");
             Row(t,"Use more VRAM (small safety margin)",SmallVramMargin());
+            Note(t,Install.VramNote);
             Row(t,"Output resolution",Choice(profile.Resolution,new[]{"Profile default","1920x1080","2560x1440","2560x1080","3440x1440","3840x2160","5120x1440"},v=>profile.Resolution=v,true));
+            Hint(t,"Profile default follows the console profile. You can type another size.");
             Row(t,"Window mode",Choice(profile.Display,new[]{"borderless","windowed"},v=>profile.Display=v));
-            Row(t,"Display",Choice(profile.Monitor,new[]{"Primary"}.Concat(Screen.AllScreens.Select(x=>x.DeviceName)),v=>profile.Monitor=v));
-            Row(t,"Host pacing (Hz)",Choice(profile.Refresh,new[]{"Automatic","60","75","90","100","120","144","155","160","165","170","175","180","200","240","280","300","360","480","500"},v=>profile.Refresh=v,true),Action("Windows display",()=>Apply(()=>Process.Start(new ProcessStartInfo("ms-settings:display-advanced") { UseShellExecute=true }))));
-            Row(t,"Title frame cap",Choice(profile.TitleCap,new[]{"Title default","30","60"},v=>profile.TitleCap=v));
+            Row(t,"Display",Choice(profile.Monitor,new[]{"Primary"}.Concat(Screen.AllScreens.Select(x=>x.DeviceName)),v=>profile.Monitor=v),Action("Windows display",()=>Apply(()=>Process.Start(new ProcessStartInfo("ms-settings:display-advanced") { UseShellExecute=true }))));
+            Hint(t,"The game opens on this screen. Whether HDR is used, and a limit just under the refresh rate, go by it.");
+            Row(t,"Title frame cap",Choice(profile.TitleCap,new[]{"Title default","30","40","60"},v=>profile.TitleCap=v));
+            Hint(t,"The most frames a second the game itself makes, without generated ones. 40 is even on a 120 Hz screen.");
             var graphics=Rows(); Columns(graphics);
+            graphics.AccessibleName="Upscaling and frame generation";
             Row(graphics,"Upscaler",Choice(profile.Upscaler,new[]{"off","dlss","fsr","dittosr"},v=>profile.Upscaler=v));
             Row(graphics,"Upscaling quality",Choice(profile.Quality,new[]{"native","ultra quality","quality","balanced","performance","ultra performance"},v=>profile.Quality=v));
-            var preset=Choice(profile.DlssPreset ?? "M",new[]{"M","L","K","J"},v=>profile.DlssPreset=v);
+            var preset=Choice(String.IsNullOrWhiteSpace(profile.DlssPreset) ? "M" : profile.DlssPreset,new[]{Install.AutomaticPreset,"J","K","L","M"},v=>profile.DlssPreset=v);
             preset.AccessibleName="DLSS model preset";
             preset.Enabled=File.Exists(Path.Combine(install.Full(profile.Dlss),"nvngx_dlss.dll"));
             Row(graphics,"DLSS model preset",preset);
+            Note(graphics,()=>Install.PresetNote(profile));
             Row(graphics,"DLSS Ray Reconstruction",RayReconstruction());
-            Row(graphics,"Frame generation",Choice(profile.FrameGen,new[]{"off","2x","3x","4x"},v=>profile.FrameGen=v));
-            Row(graphics,"Frame-rate limit (fps)",Choice(profile.MaxFps ?? "Off",new[]{"Off","60","90","120","144","165","180","200","240"},v=>profile.MaxFps=v));
+            GameRow(graphics,"upscaler_sharpening","Sharpening","Sharpens the upscaled picture under DLSS and FSR. DittoSR has its own.");
+            Row(graphics,"Frame generation",Choice(profile.FrameGen,new[]{"off","2x","3x","4x","5x","6x"},v=>profile.FrameGen=v));
+            Note(graphics,()=>"Adds pictures between the game's own frames. DLSS goes as high as your card and driver offer, MVFG up to 6x on any card, FSR and DittoSR 2x."+Install.FactorNote(profile));
             Row(graphics,"Frame generator",Choice(profile.Generator,new[]{"dlss","fsr","mvfg","ditto"},v=>profile.Generator=v));
+            var limit=Choice(LimitName(Install.LimitOf(profile)),Limits,SetLimit);
+            limit.AccessibleName="Frame-rate limit (fps)";
+            Row(graphics,"Frame-rate limit (fps)",limit);
+            Note(graphics,()=>"The most pictures shown each second, generated ones included. The limit never holds the game itself under 30: frame generation is lowered at the start for that. If you raise it again in the F10 menu, or move the game to a slower screen, more than the limit is shown."+Install.LimitNote(profile));
+            GameRow(graphics,"reflex","NVIDIA Reflex","Starts each frame as late as the card can take it, so your input shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.");
             Row(graphics,"Stream budget (MiB)",Choice(profile.StreamBudget,new[]{"Profile default","Automatic","2000","2500","3000","4096"},v=>profile.StreamBudget=v,true));
             Row(graphics,"GPU budget (MiB)",Choice(profile.CardBudget,new[]{"Automatic","6144","8192","10240","12288"},v=>profile.CardBudget=v,true));
-            var scroll=new Panel { AutoScroll=true, Dock=DockStyle.Fill, BackColor=Theme.Base };
-            var groups=new TableLayoutPanel { ColumnCount=1, Dock=DockStyle.Top, AutoSize=true, AutoSizeMode=AutoSizeMode.GrowAndShrink };
-            groups.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            foreach(var rows in new[]{t,graphics}) {
-                var group=new DashboardCard { Dock=DockStyle.Top, AutoSize=true, AutoSizeMode=AutoSizeMode.GrowAndShrink,
-                    Padding=new Padding(1), Margin=new Padding(0,0,0,14) };
-                group.Controls.Add(rows);
-                groups.Controls.Add(group,0,groups.RowCount++);
-            }
-            scroll.Controls.Add(groups);
-            return scroll;
+            return Cards(new[]{t,graphics});
+        }
+        /// The devices card above the controls.ini editor.
+        Control ControlsSettings() {
+            var layout=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=2 };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            // The window without WebView2 shares its height: a fixed 230 px for the card left the
+            // editor about five lines at 125% scaling. The card scrolls.
+            layout.RowStyles.Add(new RowStyle(webBackend ? SizeType.AutoSize : SizeType.Percent,webBackend ? 0 : 40));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent,webBackend ? 100 : 60));
+            layout.Controls.Add(Cards(QuickCards("Controls")),0,0);
+            layout.Controls.Add(ControlsEditor(),0,1);
+            return layout;
         }
     }
 }

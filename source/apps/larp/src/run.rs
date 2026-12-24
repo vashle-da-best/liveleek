@@ -114,6 +114,8 @@ pub fn run(
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+        // And while one waits for NGX (`LARP_DLSS_INIT`).
+        larp_hle::dlss::feed_watchdog_at(heartbeat);
     }
 
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -176,7 +178,7 @@ pub fn run(
     // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
     let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
-        println!(
+        larp_core::say!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,
             report.host,
@@ -184,7 +186,7 @@ pub fn run(
             report.missing.len()
         );
         for m in &report.missing {
-            println!("  missing      {}!{}", m.dll, m.symbol);
+            larp_core::say!("  missing      {}!{}", m.dll, m.symbol);
         }
     };
     for (name, dll) in &dlls {
@@ -306,10 +308,21 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    // Where every thread is, a thousand times a second (`LARP_SAMPLE=1` only).
+    larp_loader::sampling::start(
+        temp.parent().unwrap_or(&temp),
+        larp_loader::sampling::Sources {
+            frame: larp_gpu::frame::current,
+            groups: larp_hle::modules::placement::sorted_threads,
+        },
+    );
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // (After it: two calls aimed at timers, which addresses no array it moves.)
+    crate::subrender::waves::install(&hash, image.base());
+    crate::subrender::first::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -325,10 +338,31 @@ pub fn run(
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    // The world's stands and the placing thread's turn (build 1.0.2.1 only).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::stands::install(&hash, image.base()) };
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    dlss(&hash, &image)?;
+    // NGX's init may run on a thread of its own from here on
+    // (`LARP_DLSS_INIT`). Should the start fail after this, the process ends
+    // by returning from `main`, which stops that thread where it stands and
+    // then runs every library's detach code: not while it is inside NGX's
+    // loading of its libraries. So leaving this function waits for NGX to
+    // settle (30 s at most; nothing in a run whose NGX has settled, or that
+    // ends by `TerminateProcess`, as `larp_hle`'s lifecycle ends one).
+    struct NgxSettledGuard;
+    impl Drop for NgxSettledGuard {
+        fn drop(&mut self) {
+            larp_hle::dlss::settled_before_exit();
+        }
+    }
+    let _ngx_settled = NgxSettledGuard;
+    // Where a start that made NGX ready is remembered for the next. Without
+    // the folder the title waits for NGX, as at a first start.
+    let ngx_memory =
+        cfg.cache_subdir("ngx").inspect_err(|e| tracing::warn!("DLSS: no folder to remember NGX in: {e:#}")).ok();
+    dlss(&hash, &image, ngx_memory.as_deref())?;
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
@@ -342,6 +376,7 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::reflection_rays(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -373,6 +408,8 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // From when the lines about NGX's thread count the title's running.
+    larp_hle::dlss::title_starts();
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
@@ -380,7 +417,7 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
-    println!("title exited with {code}");
+    larp_core::say!("title exited with {code}");
     Ok(())
 }
 
@@ -512,7 +549,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
 /// each one missing is said, and with none the title is left as it is.
-fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+fn dlss(hash: &str, image: &larp_loader::LoadedImage, ngx_memory: Option<&Path>) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
@@ -547,8 +584,18 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
     let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
+    // NGX may be readied on a thread of its own while the start goes on
+    // (`LARP_DLSS_INIT`): its init took 5.4 to 5.8 seconds of every start
+    // (runs of 22 December 2026). DLSS's line then says so and counts as
+    // ready here: the hooks below cannot wait for it, they have to be placed
+    // before the title runs. What the start decides after this is sent to
+    // that thread when it is decided (`decided`), and the thread goes by it
+    // once NGX has settled (`ngx_settled_late`).
+    let (decided, decision) = std::sync::mpsc::channel::<UpscalerStart>();
+    let mut another_ready = false;
+    let settled: dlss::Settled = Box::new(move |settled| ngx_settled_late(settled, decision));
     for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::DLSS, "DLSS", dlss::begin(ngx_memory, settled)),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
     ] {
@@ -556,6 +603,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
                 ready = true;
+                another_ready |= upscaler != dlss::DLSS;
             }
             Err(why) => {
                 println!("dlss           {name} not there: {why}");
@@ -580,16 +628,116 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
-    if crate::hooks::upscaler_mode(image.base(), &mode) {
+    let frame_generation = crate::hooks::upscaler_mode(image.base(), &mode);
+    if frame_generation {
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
         // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
+        // (NGX's own comes from its thread where it is still being readied.)
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
     }
+    // The signal NGX's thread waits for before it goes by any of the above:
+    // the other upscalers are asked, the camera source is set and frame
+    // generation's answers are asked. (Nobody listens where NGX was readied
+    // before this, or is not there.)
+    let _ = decided.send(UpscalerStart { another_ready, frame_generation });
     Ok(())
+}
+
+/// What the start decided about the upscaler after NGX was given a thread of
+/// its own, for that thread (`ngx_settled_late`).
+struct UpscalerStart {
+    /// FSR or DittoSR is ready: NGX failing leaves one of them.
+    another_ready: bool,
+    /// The title's upscaler is detoured, and each frame generator was asked
+    /// after the title's camera source was set: DLSS's can be asked.
+    frame_generation: bool,
+}
+
+/// NGX has settled on its own thread, after the start went on without it
+/// (`LARP_DLSS_INIT=thread`): what the start does with DLSS's answer where
+/// it has it at once. Called on NGX's thread (`larp_gpu::dlss::begin`), most
+/// often seconds after the title started.
+///
+/// It waits for the start's decisions first. NGX's init takes seconds and
+/// the start's hooks milliseconds, but the order must not rest on that: the
+/// other upscalers' answers, the camera source and the frame generators'
+/// answers are there when `decision` has them, not before.
+fn ngx_settled_late(settled: Result<String, String>, decision: std::sync::mpsc::Receiver<UpscalerStart>) {
+    // None: the start ended before its decisions (an import not hooked).
+    let decided = decision.recv().ok();
+    // DLSS's frame generation before any line: the answer is what counts.
+    let frame_generation = match &decided {
+        Some(start) if start.frame_generation => larp_hle::dlssfg::ngx_settled(),
+        _ => Vec::new(),
+    };
+    match &settled {
+        Ok(line) => larp_core::say!("dlss           DLSS: {line}"),
+        Err(why) => {
+            // (NGX's thread has told `dlss::missing` why.)
+            larp_core::say!("dlss           DLSS not there: {why}");
+            if decided.as_ref().is_some_and(|start| !start.another_ready) {
+                // As the start says it where none is there. The title's
+                // upscaler stays detoured: with no upscaler of the layer's
+                // asked for any more, the title's frame reset takes its own
+                // (`larp_gpu::dlss` `render_frame_begins`), which is where a
+                // run stands that chose the title's own in the menu.
+                larp_core::say!("dlss           not used: neither DLSS, FSR nor DittoSR is there");
+                larp_hle::dlss::not_used_late("neither DLSS, FSR nor DittoSR is there");
+                larp_core::say!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
+                if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
+                    larp_core::say!("dlss           {hint}");
+                }
+            }
+        }
+    }
+    for line in frame_generation {
+        larp_core::say!("dlss           {line}");
+    }
+}
+
+#[cfg(test)]
+mod ngx_settled_late_tests {
+    /// A real process (this test again) whose output nobody reads any more:
+    /// NGX settles seconds after the title started, and the launcher may be
+    /// gone by then. `println!` would panic before the layer is told.
+    #[test]
+    fn it_is_said_with_the_launcher_gone() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "LARP_TEST_NGX_LATE_CHILD";
+        const READY: &str = "ready to settle";
+        if std::env::var_os(CHILD).is_some() {
+            // The test program's own lines are out; then until our output is closed.
+            larp_core::say!("{READY}");
+            let _ = std::io::stdin().read(&mut [0]);
+            for settled in [Ok("ready".to_owned()), Err("on purpose".to_owned())] {
+                // The start's side is gone, so nothing further is asked.
+                let (_, decision) = std::sync::mpsc::channel();
+                super::ngx_settled_late(settled, decision);
+            }
+            std::process::exit(5);
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "run::ngx_settled_late_tests::it_is_said_with_the_launcher_gone", "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut out, mut said, mut byte) = (child.stdout.take().unwrap(), Vec::new(), [0]);
+        while !said.ends_with(READY.as_bytes()) {
+            assert_eq!(out.read(&mut byte).unwrap(), 1, "the child did not start");
+            said.push(byte[0]);
+        }
+        drop(out);
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(5));
+    }
 }
 
 /// What to say where neither the `fsr` nor the `dlss` folder is in
@@ -678,7 +826,7 @@ impl LateDlls {
                 // As at startup: Bink imports of DLLs loaded later too.
                 let resolver = larp_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
-                    println!(
+                    larp_core::say!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );

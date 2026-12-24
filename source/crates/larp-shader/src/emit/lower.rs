@@ -42,6 +42,9 @@ pub(super) mod bit_native;
 /// Batching consecutive one-half LDS accesses in wave64-on-wave32 compute shaders.
 #[path = "lower/lds_batch.rs"]
 mod lds_batch;
+/// Native 16-bit float (`half`) lowering, a child module likewise.
+#[path = "lower/fp16.rs"]
+mod fp16;
 
 type Why = &'static str;
 
@@ -300,6 +303,9 @@ fn direct_budget(stage: HwStage) -> u32 {
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
+
+/// The farthest byte of a view table a short list address names ([`Lower::list_slot`]).
+const LIST_FAR: u32 = 1 << 16;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
@@ -737,6 +743,9 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    /// Phis of `half` beside phis of dwords, by dword phi, half (`true`: high), and
+    /// whether guarded NaN payloads are kept (`keep_nan_payload`): see [`Module::packed_half`].
+    half_phis: super::bitcode::FxHashMap<(V, bool, bool), V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -4776,6 +4785,16 @@ pub fn set_host_hw_f16_rtz(on: bool) {
     HOST_HW_F16_RTZ.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// See [`set_host_native16`].
+static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether shaders may compute 16-bit floats in SM 6.2 `half`: the host device has native 16-bit
+/// operations and rounds them as the console does, which its feature bit alone does not say
+/// ([`super::fp16_probe`] asks the device). Off until a host is known.
+pub fn set_host_native16(on: bool) {
+    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HW_F16_RTZ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -4792,6 +4811,36 @@ pub(super) fn with_host_hw_f16_rtz<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let prev = TEST_HW_F16_RTZ.with(|c| c.replace(Some(on)));
     let _guard = Reset(prev);
     f()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The answer of [`set_host_native16`].
+pub fn host_native16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE16.with(std::cell::Cell::get) {
+        return on;
+    }
+    HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `f` as on a host whose native 16-bit operations may (`on`) or may not be used, with the
+/// opt-in pass bit set when on.
+#[cfg(test)]
+pub(super) fn with_host_native16<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NATIVE16.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_NATIVE16.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    let bit = if on { super::bitcode::opt::NATIVE_F16 } else { 0 };
+    super::with_shader_opt(super::shader_opt() | bit, f)
 }
 
 thread_local! {
@@ -5598,6 +5647,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            half_phis: Default::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -6230,11 +6280,10 @@ impl<'a> Lower<'a> {
     /// ([`Self::f16_narrow`]).
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        let f32t = self.s.t.f32;
         let low = self.s.m.i32(0xFFFF);
         let wide = |l: &mut Self, x: V| {
             let h = l.s.m.bin(c, Bin::And, x, low);
-            l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
+            l.f16_to_f32(h)
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
@@ -7877,8 +7926,12 @@ impl<'a> Lower<'a> {
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
-        let rtz = self.mode16 == Some(3);
-        self.f16_bits(f, rtz)
+        match self.mode16 {
+            Some(0) => self.f16_bits(f, false),
+            Some(3) => self.f16_bits(f, true),
+            // Not known to be to nearest: no native operation either ([`Self::native_rne`]).
+            _ => self.f16_bits_nearest(f),
+        }
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) on the bits, else to
@@ -7888,6 +7941,9 @@ impl<'a> Lower<'a> {
     /// the largest half; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if !rtz {
+            if let Some(h) = self.f16_bits_native(f) {
+                return h;
+            }
             return self.f16_bits_nearest(f);
         }
         if !rtz {
@@ -8145,6 +8201,16 @@ impl<'a> Lower<'a> {
                 let raised = self.binary(35, v, lo);
                 return self.binary(36, raised, hi);
             }
+        }
+        if super::fast_med3() {
+            // The least of the pairwise maximums: a NaN is skipped by both maximums it is
+            // in, which leaves the least of the other operands, as the console gives.
+            // (LarpCity 6213361c5; no integer NaN tests and no select.)
+            let ab = self.binary(35, a, b);
+            let bc = self.binary(35, b, third);
+            let ac = self.binary(35, a, third);
+            let lower = self.binary(36, ab, bc);
+            return self.binary(36, lower, ac);
         }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -12386,9 +12452,7 @@ impl<'a> Lower<'a> {
                             self.s.m.bin(c, Bin::Shl, field, sh)
                         }
                     };
-                    let f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+                    let f = self.f16_to_f32(h);
                     float(self, f)
                 }
             };
@@ -13230,12 +13294,21 @@ impl<'a> Lower<'a> {
             if rp.root != RootType::Table {
                 continue;
             }
-            let fixed = matches!(leaf, Source::Loaded { .. })
-                && a.dynamic.is_none()
-                && !self.x.res.waterfall.loads.contains(load);
-            let entry = if fixed { (a.offset / 4 + u32::from(*first)) / 8 } else { super::EVERY_ENTRY };
+            let entry = if self.place_fixed(leaf) { (a.offset / 4 + u32::from(*first)) / 8 } else { super::EVERY_ENTRY };
             self.slot_entries.insert((rp.slot, entry));
         }
+    }
+
+    /// Whether the load `leaf` names reads one place fixed in the code.
+    fn place_fixed(&self, leaf: &Source) -> bool {
+        let Source::Loaded { load, .. } = leaf else { return false };
+        self.scalar.get(load).is_some_and(|a| a.dynamic.is_none()) && !self.x.res.waterfall.loads.contains(load)
+    }
+
+    /// Whether every descriptor `src` picks from is read at a place fixed in the code
+    /// ([`Self::place_fixed`]): the host writes those words for every list.
+    fn places_fixed(&self, src: &Source) -> bool {
+        src.leaves().into_iter().all(|leaf| self.place_fixed(leaf))
     }
 
     /// A table list's word `entry` read either way, in the current block:
@@ -13753,6 +13826,7 @@ impl<'a> Lower<'a> {
                 let offset = self.s.m.bin(c, Bin::Shl, index, four);
                 let packed = self.packed_shift(index);
                 let v = self.s.m.select(c, in_heap, offset, packed);
+                let v = if self.places_fixed(src) { v } else { self.s.held_shift(c, v) };
                 (v, super::shader::CONSTANTS_REACH as u32)
             }
         } else if let Some((_, k)) = self.s.m.int_k(index) {
@@ -13780,6 +13854,7 @@ impl<'a> Lower<'a> {
                 let four = self.s.m.i32(4);
                 let offset = self.s.m.bin(c, Bin::Shl, index, four);
                 let v = self.s.m.select(c, in_heap, offset, shift);
+                let v = if self.places_fixed(src) { v } else { self.s.held_shift(c, v) };
                 (v, super::shader::CONSTANTS_REACH as u32)
             }
         };
@@ -13820,22 +13895,10 @@ impl<'a> Lower<'a> {
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
-    /// early (bounded by `shift_max`), in the current block: `off + shift`, or
-    /// `off` itself where the sum passes 2^32.
+    /// early (bounded by `shift_max`), in the current block
+    /// (`shader.rs` `Shader::shifted`).
     fn shifted_bounded(&mut self, off: V, shift: V, shift_max: u32) -> V {
-        // (no shift: the offset itself; tequila 9c7bb0883)
-        if self.s.m.int_value(shift) == Some(0) {
-            return off;
-        }
-        let c = self.cur;
-        let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        // `off <= u32::MAX - shift_max` guarantees `off + shift <= u32::MAX`
-        // (cannot wrap 32 bits).
-        if self.s.m.known_u32_max(off, 12) <= u32::MAX - shift_max {
-            return biased;
-        }
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        self.s.shifted(self.cur, off, shift, shift_max)
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -13987,16 +14050,38 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
         let mut addr = self.i32_of(base)?;
-        let k = self
-            .s
-            .m
-            .i32((*offset as u32).wrapping_add(4 * u32::from(first)));
+        let k = (*offset as u32).wrapping_add(4 * u32::from(first));
+        let plain = matches!(soffset, Operand::Scalar { code: NULL, .. });
+        if plain && root == RootType::Table && !sampler && k % 32 == 0 && k <= LIST_FAR && super::list_forms().addr {
+            return Ok(self.list_slot(addr, k));
+        }
+        let k = self.s.m.i32(k);
         addr = self.s.m.bin(c, Bin::Add, addr, k);
-        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+        if !plain {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         Ok(self.heap_slot(root, addr, sampler))
+    }
+
+    /// The slot of the table entry at byte `at + k` of a view table (`k` whole entries), in the
+    /// current block: the word [`Self::heap_slot`] reads, `((at + k) >> 5) << 2`, by way of
+    /// `((at >> 5) << 2) + k / 8`. The two are the same number while `at + k` does not wrap:
+    /// `at` is the place of a list in its buffer, eight times over, and `k` at most
+    /// [`LIST_FAR`]. So written, the reads of one table share their base, and the clean-up
+    /// sees which stand next to each other.
+    fn list_slot(&mut self, at: V, k: u32) -> V {
+        let c = self.cur;
+        let (five, two) = (self.s.m.i32(5), self.s.m.i32(2));
+        let index = self.s.m.bin(c, Bin::LShr, at, five);
+        let mut byte = self.s.m.bin(c, Bin::Shl, index, two);
+        if k != 0 {
+            let k = self.s.m.i32(k / 8);
+            byte = self.s.m.bin(c, Bin::Add, byte, k);
+        }
+        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+        let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
+        self.s.m.extract(c, r, 0)
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
@@ -14807,8 +14892,7 @@ impl<'a> Lower<'a> {
                         } else {
                             x
                         };
-                        self.s
-                            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
+                        self.f16_to_f32(h)
                     } else {
                         let x = self.operand(inst, op)?;
                         self.as_float(x)
@@ -14902,9 +14986,7 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_f32_f16" if v.opsel == 0 => {
                 let a = s(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[a]);
+                let r = self.f16_to_f32(a);
                 float(self, r)
             }
             "v_cndmask_b32" => {
@@ -15460,10 +15542,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let h = self.half_src(inst, k)?;
-        let f32t = self.s.t.f32;
-        let mut f = self
-            .s
-            .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+        let mut f = self.f16_to_f32(h);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -15503,7 +15582,11 @@ impl<'a> Lower<'a> {
             _ => self.s.m.i32(0),
         };
         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-        let x = self.s.m.bin(c, Bin::And, x, low);
+        let x = if self.native_f16() && self.s.m.is_low_half(x) {
+            x
+        } else {
+            self.s.m.bin(c, Bin::And, x, low)
+        };
         let r = if high {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
@@ -15597,7 +15680,13 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         if name == "v_cvt_f32_f16" {
-            let f = self.half_fsrc(inst, 0)?;
+            let f = if self.native_f16() && (v.abs | v.neg) & 1 != 0 {
+                // (the sign moved on the bits: no f32 negation of a zero for a host to fold)
+                let h = self.half_f16_src(inst, 0)?;
+                self.s.m.cast(c, Cast::FpExt, h, f32t)
+            } else {
+                self.half_fsrc(inst, 0)?
+            };
             return self.write_f(inst, f, guard);
         }
         let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
@@ -15619,6 +15708,10 @@ impl<'a> Lower<'a> {
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
+        }
+        if let Some(h) = self.half_result(inst, name)? {
+            let x = self.half_dword(h);
+            return self.write_half(inst, x, guard);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -15647,14 +15740,14 @@ impl<'a> Lower<'a> {
                     let m = self.s.m.i32(0xFFFF);
                     self.s.m.bin(c, Bin::And, x, m)
                 };
-                self.s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                self.f16_to_f32(x)
             } else {
                 self.half_fsrc(inst, 2)?
             };
             let r = match name {
                 // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
+                // product is exact; the sum rounds twice), except in
+                // `half_result`, where the host fuses them in 16 bits.
                 "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
@@ -15909,16 +16002,17 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
-        let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
+            if float && let Some(h) = self.packed_half_result(inst, op, high)? {
+                halves.push(h);
+                continue;
+            }
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
                 if float {
-                    let mut f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+                    let mut f = self.f16_to_f32(h);
                     let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
                         let z = self.s.m.f32(0x8000_0000);
@@ -16526,7 +16620,9 @@ impl<'a> Lower<'a> {
                     self.lane(inst, Some(op == "tru"));
                     return Ok(());
                 }
-                let (a, b) = if ty == "f16" {
+                let (a, b) = if ty == "f16" && self.native_f16() {
+                    (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?)
+                } else if ty == "f16" {
                     (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
@@ -17168,9 +17264,7 @@ impl<'a> Lower<'a> {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
-                    let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    self.f16_to_f32(x)
                 } else {
                     self.float_of(v)?
                 });
@@ -17305,8 +17399,7 @@ impl<'a> Lower<'a> {
             // With a16, sampling coordinates, gradients, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
-                    let f = l.s.t.f32;
-                    l.s.op(l.cur, "legacyF16ToF32", Attr::ReadNone, f, 131, &[x])
+                    l.f16_to_f32(x)
                 } else {
                     l.as_float(x)
                 }
@@ -18337,10 +18430,7 @@ impl<'a> Lower<'a> {
                         wide.push(self.s.m.bin(c, Bin::And, x, low));
                         continue;
                     }
-                    let f32t = self.s.t.f32;
-                    let f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    let f = self.f16_to_f32(x);
                     let mut w = self.as_int(f);
                     if let Some((int, signed)) = integer {
                         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
@@ -18791,10 +18881,7 @@ impl<'a> Lower<'a> {
                     let k16 = self.s.m.i32(16);
                     x = self.s.m.bin(c, Bin::LShr, x, k16);
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                let f = self.f16_to_f32(x);
                 x = self.as_int(f);
             }
             let el = &mut elements(self, primitive)[id];
@@ -19720,7 +19807,6 @@ const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
 const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
 
 /// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
-#[cfg(test)]
 pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
     let a = x & 0x7FFF_FFFF;
@@ -19732,6 +19818,21 @@ pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
     let h = if a > 0x7F80_0000 { nan } else { h };
     h.wrapping_add(((x >> 16) & 0x8000).wrapping_add(F16_RNE_K.wrapping_neg()))
+}
+
+#[cfg(test)]
+mod list_slot_tests {
+    use super::LIST_FAR;
+
+    /// [`super::Lower::list_slot`]'s place is [`super::Lower::heap_slot`]'s.
+    #[test]
+    fn the_short_place_is_the_long_one() {
+        for base in (0u32..4096).chain([(1 << 26) - 32, (1 << 26) - 1, u32::MAX - LIST_FAR]) {
+            for k in (0..=LIST_FAR).step_by(32) {
+                assert_eq!(((base + k) >> 5) << 2, ((base >> 5) << 2) + k / 8, "{base} + {k}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -20805,5 +20906,115 @@ mod first_lane_width_tests {
         // No first-lane reads, or widths not known yet: nothing declared.
         assert!(!pins_first_lane_width(false, 32, 32, 64));
         assert!(!pins_first_lane_width(true, 32, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod mad_mac_f16_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{Fixed, Lower, Parts, with_host_native16};
+    use crate::emit::bitcode::Term;
+    use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    #[test]
+    fn mad_and_mac_f16_use_single_f32_fmad_even_when_native16_on() {
+        let fma_w0 = 0x35u32 << 26 | 0x34b << 16 | 0; // v_fma_f16 v0, v1, v2, v3
+        let fma_w1 = 257 | (258 << 9) | (259 << 18);
+        let fmac_w = 0x36u32 << 25 | 0 << 17 | 2 << 9 | 257; // v_fmac_f16 v0, v1, v2
+        let words = [
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_0280, // v_mov_b32 v3, 0
+            fma_w0,
+            fma_w1,
+            fmac_w,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [1, 1, 1],
+            }),
+            postfx: Vec::new(),
+            code,
+        };
+        let p = ir::build(&native.code, false, 4).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let fixed = Fixed::new(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = super::Direct { places: HashMap::new(), clash: Default::default() };
+
+        for (native16, op_idx, op_name) in [
+            (true, 4usize, "v_mad_f16"),
+            (true, 5usize, "v_mac_f16"),
+            (false, 4usize, "v_mad_f16"),
+            (false, 5usize, "v_mac_f16"),
+        ] {
+            with_host_native16(native16, || {
+                let mut l = Lower::new(&parts, &fixed, &bad, &empty, &empty, &empty, &direct);
+                l.cur = l.s.entry;
+                l.block[0] = Some(l.s.entry);
+                let zero = l.s.m.i32(0);
+                for &(_, val) in &p.inputs {
+                    l.vals.insert(val, super::Val::I32(zero));
+                }
+                for i in 0..4 {
+                    let inst = &p.blocks[0].insts[i];
+                    for &(_, w) in &inst.writes {
+                        l.vals.insert(w, super::Val::I32(zero));
+                    }
+                }
+                let inst = &p.blocks[0].insts[op_idx];
+                for &(_, r) in &inst.reads {
+                    l.vals.entry(r).or_insert(super::Val::I32(zero));
+                }
+                l.valu16(inst, op_name, None)
+                    .expect("handled")
+                    .expect("lowers");
+                l.s.m.terminate(l.cur, Term::Ret);
+                let listing = l.s.m.listing();
+                let fop_lines: Vec<&str> = listing
+                    .lines()
+                    .take_while(|line| !line.contains("Cast(Bitcast,"))
+                    .collect();
+                let has_fmad = fop_lines
+                    .iter()
+                    .any(|line| line.contains("Call(") && line.contains("[Int(46),"));
+                let has_mul_or_add = fop_lines
+                    .iter()
+                    .any(|line| line.contains("Bin(Mul,") || line.contains("Bin(Add,"));
+                assert!(
+                    has_fmad,
+                    "native16={native16} {op_name} must emit f32 FMad:\n{listing}"
+                );
+                assert!(
+                    !has_mul_or_add,
+                    "native16={native16} {op_name} must not split into f32 Mul+Add:\n{listing}"
+                );
+            });
+        }
     }
 }

@@ -16,8 +16,13 @@
 //! `present` (swap chain).
 
 mod submitzones;
+pub mod benchrec;
+pub mod cpuline;
+pub mod driverbg;
 mod recordpool;
 pub mod framewaits;
+mod above;
+mod screen;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -74,6 +79,9 @@ pub mod fsr;
 mod fsrfg;
 mod mvfg;
 mod rrguide;
+mod rrlayout;
+mod rrsave;
+mod rrrays;
 mod hitch;
 pub mod capture;
 pub mod console;
@@ -110,6 +118,7 @@ mod host;
 pub mod nvapi;
 mod indirect;
 pub mod list;
+pub mod listcount;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
@@ -163,9 +172,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    GpuCaps, gpu_caps,
-    WindowMessageHandler, alt_enter, build_name, dispatch_presenter_message, on_alt_enter,
-    on_background_thread, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless, borderless_at_creation, starts_borderless,
+    GpuCaps, gpu_caps, apply_host_native16, native16_env_override, probe_device_native16,
+    WindowMessageHandler, alt_enter, build_name, commit_pressure_stage, dispatch_presenter_message, on_alt_enter, on_close,
+    on_background_thread, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, on_wine, set_borderless, borderless_at_creation, starts_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

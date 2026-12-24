@@ -103,6 +103,8 @@ pub(crate) fn note_own(queue: &ID3D12CommandQueue) {
 /// As `ID3D12CommandQueue::ExecuteCommandLists`: closed lists, kept with what
 /// they name until they have run.
 pub(crate) unsafe fn run(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    // (The longest of a title frame: `crate::hitch::frames_line`.)
+    let began = crate::cpuline::on().then(std::time::Instant::now);
     match OWN.get() {
         // (Another table is another kind of queue, a wrapper's: its own call.)
         Some(&(table, own)) if table == execute_of(queue).0 => {
@@ -112,6 +114,9 @@ pub(crate) unsafe fn run(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12Comma
         }
         // SAFETY: as the caller promises.
         _ => unsafe { queue.ExecuteCommandLists(lists) },
+    }
+    if let Some(began) = began {
+        crate::cpuline::parts::executed(began.elapsed(), lists.len());
     }
 }
 
@@ -136,11 +141,13 @@ pub(crate) fn for_kind(kind: u32) -> usize {
     if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
 }
 
-/// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
+/// One host queue unless `LARP_ONE_QUEUE=0`. A second direct queue hides none of the compute
+/// work on an RTX 5070 and its waits cost 1.4 ms a frame (flown 23 December), so it is only for
+/// comparing. With one, the title's compute queues' submissions run on
 /// the graphics host queue too, in the order they are submitted, to tell
 /// whether a fault needs the two queues.
 fn parse_one_queue(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
+    value.is_none_or(|value| value.trim() != "0")
 }
 
 fn one() -> bool {
@@ -148,7 +155,7 @@ fn one() -> bool {
     *ON.get_or_init(|| {
         let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
         if on {
-            tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
+            tracing::info!("host queues: one (LARP_ONE_QUEUE=0 for two); the title's compute queues' submissions run on the graphics host queue");
         }
         on
     })
@@ -512,8 +519,8 @@ mod tests {
     fn one_queue_flag_trims_environment_whitespace() {
         assert!(parse_one_queue(Some("1")));
         assert!(parse_one_queue(Some(" 1 \r\n")));
-        assert!(!parse_one_queue(None));
+        assert!(parse_one_queue(None));
+        assert!(parse_one_queue(Some("true")));
         assert!(!parse_one_queue(Some("0 ")));
-        assert!(!parse_one_queue(Some("true")));
     }
 }

@@ -50,7 +50,8 @@ pub fn frame_begins() {
     let request = RESET_REQUEST.load(Ordering::Acquire);
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
-    if request == 0 { return; }
+    // Not before the title can take a reset; asked again at every frame.
+    if request == 0 || !larp_hle::dlss::reset_safe() { return; }
     let desired = u64::from(stage.0) | u64::from(stage.1) << 32;
     // SAFETY: the aligned atomic storage and the game's reset byte remain
     // allocated for the process lifetime.

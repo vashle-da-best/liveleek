@@ -709,11 +709,14 @@ fn changed_impl(start: u64, end: u64, affects_buffers: bool) {
     if end <= start {
         return;
     }
-    if affects_buffers {
-        BUFFER_SEQ.fetch_add(1, SeqCst);
-    }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock too, and first: who reads this count new finds the
+        // change in the log, and who reads [`SEQ`] new reads this one new
+        // ([`met_since`] asked once this count moved).
+        if affects_buffers {
+            BUFFER_SEQ.fetch_add(1, SeqCst);
+        }
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
@@ -1357,6 +1360,44 @@ pub(crate) fn quick_decoded(r: &Record, decoded: &DecodedCarried) -> Option<Quic
             None
         }
         _ => None,
+    }
+}
+
+/// Brings the table entry the record words `words` name near, for a look at
+/// it soon ([`quick_decoded`]). The words may be torn or carry another
+/// record's number: nothing is read, and a number past the table is none.
+#[inline]
+pub(crate) fn look_ahead(words: &[u64; 4]) {
+    // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
+    let [tag, i, generation, w0, _, _, position, _]: [u32; 8] = unsafe { std::mem::transmute(*words) };
+    if tag != super::VIEW_TAG {
+        return;
+    }
+    let entry = match generation >> KIND_SHIFT {
+        0 => TABLE.made(i),
+        PLACED | MIP if position == ENTRY => PLACED_TABLE.made(w0),
+        _ => None,
+    };
+    #[cfg(target_arch = "x86_64")]
+    if let Some(e) = entry {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: a hint for an address of ours.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>((&raw const e.key).cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = entry;
+}
+
+/// A list names the slot [`quick_decoded`] found in a table for `r`: the use
+/// is noted at its entry, as at a take of its view ([`take_decoded`]), or the
+/// view would be let go as idle.
+pub(crate) fn used_quick(r: &Record, decoded: &DecodedCarried) {
+    let entry = match *decoded {
+        DecodedCarried::Entry(i, _) => PLACED_TABLE.made(i),
+        _ => entry_made(r.i),
+    };
+    if let Some(e) = entry {
+        touch(&e.used, now());
     }
 }
 
@@ -2866,6 +2907,42 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::TestRegion;
+
+/// Tests: the entry that answers for `r` ([`quick_decoded`]).
+#[cfg(test)]
+fn test_entry(r: &Record) -> Option<&'static Entry> {
+    match decode_carried(r) {
+        DecodedCarried::Entry(i, _) => PLACED_TABLE.made(i),
+        _ if r.generation >> KIND_SHIFT == 0 => entry_made(r.i),
+        _ => None,
+    }
+}
+
+/// Tests: the staged view of `r` ends, as a change that met it ends one.
+#[cfg(test)]
+pub(crate) fn test_end_view(r: &Record) {
+    test_entry(r).expect("an entry").key.store(0, SeqCst);
+    moved_now();
+}
+
+/// Tests: the word that says when `r`'s entry was last used.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn test_used(r: &Record) -> &'static AtomicU64 {
+    &test_entry(r).expect("an entry").used
+}
+
+/// Tests: what the record words `i`, `generation` carry for an entry of the
+/// placed views' table, as [`carry`] gives a placed texture's.
+#[cfg(test)]
+pub(crate) fn test_entry_words(i: u32, generation: u32, place: u64) -> [u32; 5] {
+    let r = Record { i, generation, carried: [0; 5] };
+    let (entry, at) = named(u64::from(generation) << 32 | u64::from(i), place).expect("an entry");
+    entry_words(&r, entry, at)
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Barrier;
 
@@ -2903,6 +2980,56 @@ mod tests {
 
     static TEST_MINES_LOCK: Mutex<()> = Mutex::new(());
 
+    /// The staging region of `host`'s own heap, for the calling thread while
+    /// it is held, whichever heap the process's region is of: views are
+    /// staged in it as in the title's.
+    pub(crate) struct TestRegion(TestHeapGuard);
+
+    impl TestRegion {
+        pub(crate) fn over(host: &super::super::host::HostHeap) -> Option<Self> {
+            let (heap, cpu, step, base, slots) = host.test_staged()?;
+            Some(Self(TestHeapGuard::install(Heap {
+                _heap: Some(heap),
+                cpu: cpu + base as usize * step as usize,
+                step: step as usize,
+                base,
+                slots,
+                next: Apart(AtomicU32::new(0)),
+                shifts: None,
+                free: Apart(Mutex::new(Vec::new())),
+                owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+                framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+            })))
+        }
+    }
+
+    impl Drop for TestRegion {
+        /// Every view staged here names a slot of this heap: it ends with it.
+        fn drop(&mut self) {
+            debug_assert!(!self.0.ptr.is_null());
+            for table in [&TABLE, &PLACED_TABLE] {
+                for page in table.0.iter().filter_map(OnceLock::get) {
+                    // (Those that answer no more too: they keep their view until it is
+                    // replaced or swept.)
+                    for e in page.iter() {
+                        let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+                        e.key.store(0, Release);
+                        e.view.store(std::ptr::null_mut(), Release);
+                        // (Not dropped: that writes a null view into the heap.)
+                        std::mem::forget(held.take());
+                    }
+                }
+            }
+            // The views kept by address too, or a later sweep would give their
+            // slots to the next test's heap.
+            for shared in &SHARED {
+                std::mem::forget(shared.write().unwrap_or_else(|e| e.into_inner()).take());
+            }
+            std::mem::forget(RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).take());
+            moved_now();
+        }
+    }
+
     struct TestHeapGuard {
         ptr: *mut Heap,
         prev: *mut Heap,
@@ -2911,8 +3038,7 @@ mod tests {
 
     impl TestHeapGuard {
         fn new(slots: u32) -> Self {
-            let lock = TEST_MINES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let heap = Box::new(Heap {
+            Self::install(Heap {
                 _heap: None,
                 cpu: 0,
                 step: 32,
@@ -2923,8 +3049,22 @@ mod tests {
                 free: Apart(Mutex::new(Vec::new())),
                 owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
                 framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
-            });
-            let ptr = Box::into_raw(heap);
+            })
+        }
+
+        fn install(heap: Heap) -> Self {
+            let lock = TEST_MINES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // What ended under the heap before names slots of that one, and
+            // so do those this thread took and did not use: given to this
+            // one, a slot would be handed out twice. (Not dropped: that
+            // writes a null view into the heap.)
+            with_mine(|m| m.slots.clear());
+            {
+                let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::forget(std::mem::take(&mut order.ended));
+                std::mem::forget(std::mem::take(&mut order.ready));
+            }
+            let ptr = Box::into_raw(Box::new(heap));
             let prev = TEST_HEAP.swap(ptr, AcqRel);
             assert!(prev.is_null(), "nested TestHeapGuard is not supported");
             see_test_heap(true);
@@ -2934,6 +3074,7 @@ mod tests {
 
     impl Drop for TestHeapGuard {
         fn drop(&mut self) {
+            with_mine(|m| m.slots.clear());
             see_test_heap(false);
             let cur = TEST_HEAP.swap(self.prev, AcqRel);
             assert!(std::ptr::eq(cur, self.ptr));

@@ -44,10 +44,33 @@
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
 //! virtual functions, whose layout is checked at start ([`Layout`]).
+//!
+//! NGX's init takes seconds (5.4 to 5.8 in the runs of 22 December 2026).
+//! From 1.3.58 it runs on a thread of its own while the title starts
+//! ([`begin`]; `LARP_DLSS_INIT=sync` readies it before the title, as up to
+//! 1.3.57). Until NGX has settled, DLSS counts as ready ([`ready`]): the
+//! hooks are placed on that, and where the same setup made NGX ready at the
+//! last start ([`remembered`]) the title's first question is answered on it
+//! too. Where the answer is needed for good, the caller waits for the thread
+//! ([`ngx_for`]): first of all the title's FidelityFX context
+//! ([`create_context`]), whose kind is fixed when it is made. Should NGX
+//! fail after the title started, what is asked is no longer what the title
+//! was answered, and its frame reset repairs that as it does a change in
+//! the menu ([`render_frame_begins`]), once the title has made its render
+//! targets for the first time ([`reset_safe`]): the one run that repaired
+//! before that died inside the reset (22 December 2026). Still, with a setup not known to work, or in a run without
+//! the repair (the reset or the render thread's frame begin is not hooked),
+//! nothing is answered on a guess: the title's question waits for NGX
+//! ([`answer_waits`]), and a failure is known before the title is told
+//! anything.
+
+mod remembered;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -114,6 +137,10 @@ static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 /// later than the start is then for the next start.
 static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 
+/// The title's byte that is 1 once it has made its render targets for the
+/// first time, as an address; 0 where the reset is not hooked.
+static TARGETS_MADE: AtomicUsize = AtomicUsize::new(0);
+
 /// The title's render thread tells its frames' begins
 /// ([`render_frame_begins`]); without them the request is not raised.
 static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
@@ -126,10 +153,13 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
 
-/// Whether `upscaler` can answer in this run.
+/// Whether `upscaler` can answer in this run. DLSS counts while NGX is
+/// still being readied on its own thread (`LARP_DLSS_INIT`): the title
+/// starts on that provisional answer, and whoever cannot go by one waits
+/// for the real one ([`ngx_for`]).
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => READIED.usable(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
@@ -194,9 +224,23 @@ pub fn ask_scale(scale: f64) {
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
-/// its request is the byte at `request`.
-pub fn reset_hooked(request: usize) {
+/// its request is the byte at `request`; the byte at `made` says that the
+/// title can take one ([`reset_safe`]).
+pub fn reset_hooked(request: usize, made: usize) {
+    TARGETS_MADE.store(made, Relaxed);
     RESET_REQUEST.store(request, Relaxed);
+}
+
+/// The title has made its render targets for the first time, so its frame
+/// reset can make them again. Before that a reset kills the title: one of its
+/// callbacks reads through the upscaler's object, which is still null (the
+/// crash of 22 December 2026). Whoever raises the request asks this first,
+/// and asks again at the next frame.
+pub fn reset_safe() -> bool {
+    let made = TARGETS_MADE.load(Relaxed);
+    // SAFETY: the title's global in its mapped image, a byte its own code
+    // writes once.
+    made != 0 && unsafe { (made as *const u8).read_volatile() } != 0
 }
 
 /// The begin of the render thread's frames is hooked
@@ -210,9 +254,45 @@ pub fn not_used(why: &str) {
     let _ = NOT_USED.set(why.to_owned());
 }
 
+/// [`not_used`]'s reason where it was found only after the title started
+/// ([`not_used_late`]), kept until the title's frame reset has taken its own
+/// upscaler.
+static NOT_USED_AT_RESET: OnceLock<String> = OnceLock::new();
+
+/// [`not_used`], found after the title started: NGX failed on its own thread
+/// (`LARP_DLSS_INIT`) and no other upscaler is there. The title's pick goes
+/// by [`answers`], and that changes only at the title's frame reset (module
+/// comment). So where the title was already answered with an upscaler of the
+/// layer's, the reason waits for the reset that takes the title's own
+/// ([`resetting`]; asked for at the render thread's next frame, since what
+/// is asked is the title's own by now); where it was not, it holds at once.
+pub fn not_used_late(why: &str) {
+    if !answered_by_the_layer(TAKEN.load(Relaxed)) {
+        return not_used(why);
+    }
+    let _ = NOT_USED_AT_RESET.set(why.to_owned());
+    // (The reset may have run between the look above and the reason kept.)
+    if !answered_by_the_layer(TAKEN.load(Relaxed)) {
+        not_used(why);
+    }
+}
+
+/// The title was answered, and with an upscaler of the layer's: its pick is
+/// the FidelityFX path until its next frame reset.
+fn answered_by_the_layer(taken: u64) -> bool {
+    taken != NOT_TAKEN && upscaler_of(taken) != OWN
+}
+
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
-    NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
+    NOT_USED.get().is_none() && repairable()
+}
+
+/// An answer the title was given can be taken back while it runs: its frame
+/// reset is hooked, and so is its render thread's frame begin, which asks
+/// for the reset ([`render_frame_begins`]).
+fn repairable() -> bool {
+    RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
 }
 
 /// For the settings menu: how the upscaler stands against what was asked
@@ -254,23 +334,80 @@ pub fn status() -> String {
 
 /// What the title is answered with: at its first question what is asked,
 /// from then on what its last frame reset took ([`resetting`]).
+///
+/// At the first question NGX may still be being readied on its own thread
+/// (`LARP_DLSS_INIT`). DLSS is then answered provisionally where the same
+/// setup made NGX ready at the last start and a failure could still be
+/// repaired: [`render_frame_begins`] sees that what was answered is no longer
+/// what is asked and raises the title's frame reset, as for a change in the
+/// menu. Everywhere else the question waits for NGX ([`answer_waits`]).
 fn taken() -> u64 {
-    let asked = asked_for();
+    let taken = TAKEN.load(Relaxed);
+    if taken != NOT_TAKEN {
+        return taken;
+    }
+    let asked = answer(&READIED, KNOWN.load(Relaxed), repairable(), asked_for, || wait_settled(Waiter::FirstQuestion));
     match TAKEN.compare_exchange(NOT_TAKEN, asked, Relaxed, Relaxed) {
-        Ok(_) => asked,
+        Ok(_) => {
+            // When the title first asks is in no other line, and it is the
+            // earliest point a late NGX can matter at.
+            tracing::info!(
+                "upscaler: the title's first upscaler question ({}): answered with {} at {} of the output{}",
+                since_title_started(),
+                name(upscaler_of(asked)),
+                f32::from_bits(asked as u32),
+                if upscaler_of(asked) == DLSS && pending() {
+                    "; provisionally, NGX is still being readied on its thread (a failure is repaired at the title's \
+                     frame reset)"
+                } else {
+                    ""
+                }
+            );
+            asked
+        }
         Err(taken) => taken,
     }
+}
+
+/// What the title is about to be answered with ([`taken`], [`resetting`]):
+/// what is asked, after `wait` for NGX where [`answer_waits`] says so.
+///
+/// NGX's state is read before what is asked, not after it: should NGX fail
+/// between the two reads, what is asked no longer names DLSS and nothing
+/// waits. Read the other way round, DLSS asked while NGX was being readied
+/// and a state read as failed would be taken without the wait.
+fn answer(ngx: &Readiness, known: bool, repairable: bool, asked: impl Fn() -> u64, wait: impl FnOnce()) -> u64 {
+    let now = ngx.now();
+    let first = asked();
+    if !answer_waits(now, upscaler_of(first), known, repairable) {
+        return first;
+    }
+    wait();
+    asked()
+}
+
+/// Whether that answer has to wait for NGX: while NGX is still being readied
+/// and DLSS is what would be answered, unless the same setup is known to have
+/// made NGX ready at the last start ([`KNOWN`]) and a wrong answer could be
+/// repaired while the title runs ([`repairable`]).
+///
+/// That FSR or DittoSR is ready makes no difference: NGX failing then changes
+/// what is asked from DLSS to that (or to the title's own), and the title is
+/// told by the same frame reset at the same early time. What makes that reset
+/// unsafe is how far the title's start has come, not the upscaler it takes.
+fn answer_waits(ngx: Readied, answer: u32, known: bool, repairable: bool) -> bool {
+    ngx == Readied::Pending && answer == DLSS && !(known && repairable)
 }
 
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it; not before the title can take one ([`reset_safe`]).
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request != 0 && taken != NOT_TAKEN && taken != asked_for() && reset_safe() {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -286,6 +423,16 @@ pub(crate) fn upscaler() -> u32 {
         NOT_TAKEN => asked_for(),
         taken => taken,
     })
+}
+
+/// [`upscaler`]'s name, and the title's render size as a part of its output
+/// (`crate::benchrec`).
+pub(crate) fn answering() -> (&'static str, f32) {
+    let taken = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    (name(upscaler_of(taken)), f32::from_bits(taken as u32))
 }
 
 /// DLSS or FSR answers as the title was last told, or as asked before it
@@ -307,7 +454,9 @@ pub fn resetting() {
             tracing::info!(dropped_mb = dropped >> 20, "mips: kept store emptied at the title's frame reset");
         }
     }
-    let asked = asked_for();
+    // As at the title's first question ([`taken`]): this reset waits for NGX
+    // where DLSS may not be taken before it has settled.
+    let asked = answer(&READIED, KNOWN.load(Relaxed), repairable(), asked_for, || wait_settled(Waiter::Reset));
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
@@ -317,6 +466,23 @@ pub fn resetting() {
             scale = f32::from_bits(asked as u32),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
+        if upscaler_of(asked) == DLSS && pending() {
+            tracing::info!(
+                "upscaler: DLSS taken provisionally at the title's frame reset ({}): NGX is still being readied on \
+                 its thread (a failure is repaired at another frame reset)",
+                since_title_started()
+            );
+        }
+    }
+    // No upscaler of the layer's was left when NGX failed after the title
+    // started ([`not_used_late`]): the title's own is taken now, and from
+    // here on the run stands as one that never had one.
+    if upscaler_of(asked) == OWN
+        && NOT_USED.get().is_none()
+        && let Some(why) = NOT_USED_AT_RESET.get()
+    {
+        not_used(why);
+        tracing::info!("upscaler: the title's own taken at its frame reset, no other is there ({why})");
     }
 }
 
@@ -789,6 +955,641 @@ pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How NGX is readied (`LARP_DLSS_INIT`, read once).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitMode {
+    /// On a thread of its own while the title starts (the default, from
+    /// 1.3.58): NGX's init took 5.4 to 5.8 seconds of every start, all of
+    /// them before the title's code began (runs of 22 December 2026).
+    Thread,
+    /// Before the title starts, on the thread that starts it, as up to
+    /// 1.3.57.
+    Sync,
+    /// A test: as `Thread`, but NGX's answer is thrown away once it has come,
+    /// so that the run goes the way of a failure after the title started.
+    ThreadFail,
+}
+
+fn init_mode() -> InitMode {
+    static MODE: OnceLock<InitMode> = OnceLock::new();
+    *MODE.get_or_init(|| init_mode_for(std::env::var_os("LARP_DLSS_INIT").as_deref()))
+}
+
+/// [`init_mode`] for the variable's value, as [`larp_core::switch::word`]
+/// reads it: unset, empty or a word it does not know (said by the reader)
+/// is the default.
+fn init_mode_for(value: Option<&std::ffi::OsStr>) -> InitMode {
+    match larp_core::switch::word_in("LARP_DLSS_INIT", value, &["thread", "sync", "thread-fail"]) {
+        Some("sync") => InitMode::Sync,
+        Some("thread-fail") => InitMode::ThreadFail,
+        _ => InitMode::Thread,
+    }
+}
+
+/// How far something readied once has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Readied {
+    /// Not begun, or given up before the slow part (for NGX: no core).
+    None = 0,
+    /// Being readied on its thread.
+    Pending = 1,
+    Ready = 2,
+    Failed = 3,
+}
+
+/// The state of something readied once, maybe on a thread of its own. It is
+/// read without a lock ([`Readiness::now`]: the frame's paths read it), and
+/// whoever cannot go on without the answer waits for it
+/// ([`Readiness::wait`]).
+struct Readiness {
+    state: AtomicU8,
+    /// Held to settle and to wait, so that no waiter misses the settling.
+    settling: Mutex<()>,
+    settled: Condvar,
+}
+
+/// A waiter is told at each of these that it still waits.
+const STILL_WAITING: Duration = Duration::from_secs(10);
+
+impl Readiness {
+    const fn new() -> Self {
+        Readiness { state: AtomicU8::new(Readied::None as u8), settling: Mutex::new(()), settled: Condvar::new() }
+    }
+
+    fn now(&self) -> Readied {
+        match self.state.load(Acquire) {
+            1 => Readied::Pending,
+            2 => Readied::Ready,
+            3 => Readied::Failed,
+            _ => Readied::None,
+        }
+    }
+
+    /// Ready, or still being readied: what a provisional answer goes by.
+    fn usable(&self) -> bool {
+        matches!(self.now(), Readied::Pending | Readied::Ready)
+    }
+
+    /// Settles it and wakes whoever waits.
+    fn settle(&self, ready: bool) {
+        let _held = self.settling.lock().unwrap_or_else(|e| e.into_inner());
+        self.state.store(if ready { Readied::Ready } else { Readied::Failed } as u8, Release);
+        self.settled.notify_all();
+    }
+
+    /// Waits while it is pending: what it settled as, and how long the wait
+    /// was (zero where there was none). `still` is told the time waited so
+    /// far at every [`STILL_WAITING`].
+    fn wait(&self, still: impl FnMut(Duration)) -> (Readied, Duration) {
+        self.wait_at_most(None, still)
+    }
+
+    /// [`Readiness::wait`], given up after `limit` where there is one: it
+    /// is then still pending.
+    fn wait_at_most(&self, limit: Option<Duration>, mut still: impl FnMut(Duration)) -> (Readied, Duration) {
+        let now = self.now();
+        if now != Readied::Pending {
+            return (now, Duration::ZERO);
+        }
+        let start = Instant::now();
+        let mut held = self.settling.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let (now, waited) = (self.now(), start.elapsed());
+            if now != Readied::Pending || limit.is_some_and(|limit| waited >= limit) {
+                return (now, waited);
+            }
+            let slice = limit.map_or(STILL_WAITING, |limit| STILL_WAITING.min(limit - waited));
+            let (again, timed_out) = self.settled.wait_timeout(held, slice).unwrap_or_else(|e| e.into_inner());
+            held = again;
+            let waited = start.elapsed();
+            if timed_out.timed_out() && self.now() == Readied::Pending && limit.is_none_or(|limit| waited < limit) {
+                still(waited);
+            }
+        }
+    }
+
+    /// Runs `work` on a thread named `name`, pending from this call on, and
+    /// settles by what it returns; then `after` is given the outcome, on
+    /// that thread, when nobody waits any more. A panic of `work` is a
+    /// failure like any other. Err: no thread could be started, and nothing
+    /// was begun.
+    fn on_thread<T: Send + 'static>(
+        &'static self,
+        name: &str,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        after: impl FnOnce(Result<T, String>) + Send + 'static,
+    ) -> std::io::Result<()> {
+        // Pending before the thread exists: whoever asks from here on is
+        // answered provisionally or waits, never told "not there".
+        self.state.store(Readied::Pending as u8, Release);
+        let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            let _exit = SettledAtExit(self);
+            // A panic unwinds this thread alone (no profile aborts on one).
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|panic| Err(format!("its thread panicked: {}", panic_text(panic.as_ref()))));
+            self.settle(outcome.is_ok());
+            after(outcome);
+        });
+        if spawned.is_err() {
+            self.state.store(Readied::None as u8, Release);
+        }
+        spawned.map(drop)
+    }
+}
+
+/// The thread's last resort: whatever way it ends without having settled,
+/// it settles as failed, so that nobody waits for an answer that never
+/// comes.
+struct SettledAtExit(&'static Readiness);
+
+impl Drop for SettledAtExit {
+    fn drop(&mut self) {
+        if self.0.now() == Readied::Pending {
+            self.0.settle(false);
+        }
+    }
+}
+
+/// What a panic said, where it said it in words.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("no message")
+}
+
+/// How far NGX is ([`prepare`], [`begin`]).
+static READIED: Readiness = Readiness::new();
+
+/// The last start that tried made NGX ready with the setup this one has
+/// ([`remembered`]): DLSS may be answered before NGX has settled
+/// ([`answer_waits`]). Set before NGX gets its thread.
+static KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// NGX was given a thread of its own in this run ([`begin`]): the callers
+/// that wait for it say how long they did.
+static ON_THREAD: AtomicBool = AtomicBool::new(false);
+
+/// When the title's code was started ([`title_starts`]).
+static TITLE_STARTED: OnceLock<Instant> = OnceLock::new();
+
+/// How long NGX's init call took, and how much of that its thread was on a
+/// processor; there once the call has returned.
+static INIT_TOOK: OnceLock<[Duration; 2]> = OnceLock::new();
+
+/// The title's code starts now (`apps/larp`, right before it does): the
+/// lines about NGX's thread say how long the title had been running.
+pub fn title_starts() {
+    let _ = TITLE_STARTED.set(Instant::now());
+}
+
+/// "1234 ms after the title started", or that it had not.
+fn since_title_started() -> String {
+    match TITLE_STARTED.get() {
+        Some(started) => format!("{} ms after the title started", started.elapsed().as_millis()),
+        None => "before the title started".to_owned(),
+    }
+}
+
+/// NGX is still being readied on its own thread: what it can do is not
+/// known yet, and nothing asked of it now may be kept as its answer.
+pub(crate) fn pending() -> bool {
+    READIED.now() == Readied::Pending
+}
+
+/// Who cannot go on before NGX has settled ([`ngx_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waiter {
+    /// The title's first upscaler question, where it may not be answered
+    /// before NGX has settled ([`answer_waits`]).
+    FirstQuestion,
+    /// The title's frame reset, likewise ([`resetting`]).
+    Reset,
+    /// The title's FidelityFX context ([`create_context`]): its kind is
+    /// fixed there. This is where a title thread waits in an ordinary run.
+    Context,
+    /// The rest are the last line of defence, and are not expected to find
+    /// NGX pending: a context is made before any dispatch, and frame
+    /// generation is offered only once NGX has settled.
+    Dispatch,
+    FrameGenerationFeature,
+    FrameGenerationEvaluation,
+}
+
+impl Waiter {
+    fn name(self) -> &'static str {
+        match self {
+            Waiter::FirstQuestion => "the title's first upscaler question",
+            Waiter::Reset => "the title's frame reset",
+            Waiter::Context => "the title's FidelityFX context",
+            Waiter::Dispatch => "an upscaler dispatch",
+            Waiter::FrameGenerationFeature => "frame generation's feature",
+            Waiter::FrameGenerationEvaluation => "a frame generation evaluation",
+        }
+    }
+
+    /// One of the places a wait is expected at. The context is asked at
+    /// every one made, and says how long it waited even when that was
+    /// nothing, so that the log shows whether NGX's own thread cost the title
+    /// any time; the other two are asked only where they have to wait.
+    fn expected(self) -> bool {
+        matches!(self, Waiter::FirstQuestion | Waiter::Reset | Waiter::Context)
+    }
+
+    /// Said once for each: how long it waited.
+    fn say(self, waited: Duration) {
+        static SAID: [AtomicBool; 6] = [const { AtomicBool::new(false) }; 6];
+        if SAID[self as usize].swap(true, Relaxed) {
+            return;
+        }
+        let (who, when) = (self.name(), since_title_started());
+        if !self.expected() {
+            // (Zero: NGX settled between the caller's look and its wait.)
+            tracing::warn!(
+                "DLSS: {who} found NGX still being readied and waited {} ms for it ({when}); it was not expected to \
+                 come before NGX had settled (said once)",
+                waited.as_millis()
+            );
+        } else if waited.is_zero() {
+            tracing::info!("DLSS: {who} did not have to wait for NGX, it had settled ({when}; said once)");
+        } else {
+            tracing::info!(
+                "DLSS: {who} waited {} ms for NGX to settle on its thread ({when}; said once)",
+                waited.as_millis()
+            );
+        }
+    }
+}
+
+/// The title's watchdog heartbeat (`larp_loader::watchdog_heartbeat`), as an
+/// address; 0: not known for this build.
+static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's watchdog heartbeat is at `at`: it is fed while a title thread
+/// waits for NGX ([`feed_watchdog`]). The mapped title outlives its threads.
+pub fn feed_watchdog_at(at: usize) {
+    HEARTBEAT.store(at, Relaxed);
+}
+
+/// A title thread has waited `so_far` for NGX: the title's watchdog, which
+/// ends the process after 30 seconds without a change of its heartbeat, is
+/// told that it goes on. The pipelines' feeder does not cover this wait: at
+/// the title's first question no pipeline is asked for yet. Without it a PC
+/// on which NGX's init takes longer than that would be ended at every start,
+/// since no such start is ever remembered as one that worked. Not for ever:
+/// an init that hangs is left to the watchdog.
+fn feed_watchdog(so_far: Duration) {
+    const AT_MOST: Duration = Duration::from_secs(300);
+    let at = HEARTBEAT.load(Relaxed);
+    if at != 0 && so_far < AT_MOST {
+        // SAFETY: an aligned 8-byte value in the mapped title's data, in
+        // which the title only stores times and compares them (as
+        // `pipeline::make`'s feeder writes it).
+        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Relaxed) };
+    }
+}
+
+/// Waits for NGX's thread where it still runs; nothing but one read where
+/// NGX has settled or never had a thread.
+fn wait_settled(waiter: Waiter) {
+    if READIED.now() != Readied::Pending {
+        if waiter.expected() && ON_THREAD.load(Relaxed) {
+            waiter.say(Duration::ZERO);
+        }
+        return;
+    }
+    let (_, waited) = READIED.wait(|so_far| {
+        tracing::warn!(
+            "DLSS: {} has waited {} s for NGX to settle on its thread, and waits on",
+            waiter.name(),
+            so_far.as_secs()
+        );
+        feed_watchdog(so_far);
+    });
+    waiter.say(waited);
+}
+
+/// NGX as it settled, for a caller that must not take "still being
+/// readied" for "not there": it waits for NGX's thread first, and says so
+/// in the log if it had to.
+pub(crate) fn ngx_for(waiter: Waiter) -> Option<&'static Ngx> {
+    wait_settled(waiter);
+    NGX.get()
+}
+
+/// The process is about to end by returning from `main` (`apps/larp`: the
+/// start failed after [`begin`], or the title's main thread returned).
+/// Ending that way stops every other thread where it stands and then runs
+/// each library's detach code; NGX's thread is not stopped inside NGX's
+/// loading of its libraries, with their locks held: it is waited for, though
+/// not for ever. Nothing where NGX has settled or never had a thread.
+pub fn settled_before_exit() {
+    /// Five times the longest init measured (5.8 seconds, 22 December 2026).
+    const AT_MOST: Duration = Duration::from_secs(30);
+    if !pending() {
+        return;
+    }
+    match READIED.wait_at_most(Some(AT_MOST), |_| {}) {
+        (Readied::Pending, waited) => tracing::warn!(
+            "DLSS: the process ends while NGX is still being readied on its thread, after {} s of waiting for it",
+            waited.as_secs()
+        ),
+        (_, waited) => {
+            tracing::info!("DLSS: the process's end waited {} ms for NGX to settle on its thread", waited.as_millis())
+        }
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::{
+        DITTO, DLSS, FSR, InitMode, OWN, Readied, Readiness, SettledAtExit, UPSCALER_SHIFT, answer, answer_waits,
+        init_mode_for, upscaler_of,
+    };
+    use std::ffi::OsStr;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Long enough for a thread to be started and to end on a busy machine.
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// What a waiter is told, waiting on a thread of its own: one never
+    /// woken fails the test where it would have hung it.
+    fn settles_as(readiness: &'static Readiness) -> Readied {
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || tell.send(readiness.wait(|_| {}).0));
+        told.recv_timeout(PATIENCE).expect("a waiter was never woken")
+    }
+
+    #[test]
+    fn a_worker_that_succeeds_publishes_ready_and_every_waiter_returns() {
+        static STATE: Readiness = Readiness::new();
+        assert_eq!(STATE.now(), Readied::None);
+        assert!(!STATE.usable());
+        let (go, gone) = mpsc::channel::<()>();
+        let (tell, told) = mpsc::channel();
+        let work = move || {
+            gone.recv().map_err(|e| e.to_string())?;
+            Ok("NGX core".to_owned())
+        };
+        STATE.on_thread("test-ngx-ready", work, move |outcome| tell.send(outcome).unwrap()).unwrap();
+        // Pending from the call on, and counted on meanwhile.
+        assert_eq!(STATE.now(), Readied::Pending);
+        assert!(STATE.usable());
+        let waiters: Vec<_> = (0..4).map(|_| std::thread::spawn(|| STATE.wait(|_| {}).0)).collect();
+        go.send(()).unwrap();
+        assert_eq!(settles_as(&STATE), Readied::Ready);
+        for waiter in waiters {
+            assert_eq!(waiter.join().unwrap(), Readied::Ready);
+        }
+        assert_eq!(told.recv_timeout(PATIENCE).unwrap(), Ok("NGX core".to_owned()));
+        // Settled: one read, no wait.
+        assert_eq!(STATE.wait(|_| {}), (Readied::Ready, Duration::ZERO));
+        assert!(STATE.usable());
+    }
+
+    #[test]
+    fn a_worker_that_fails_publishes_failed_with_its_reason() {
+        static STATE: Readiness = Readiness::new();
+        let (tell, told) = mpsc::channel();
+        let work = || Err::<String, _>("NGX init refused".to_owned());
+        STATE.on_thread("test-ngx-failed", work, move |outcome| tell.send(outcome).unwrap()).unwrap();
+        assert_eq!(settles_as(&STATE), Readied::Failed);
+        assert!(!STATE.usable());
+        assert_eq!(told.recv_timeout(PATIENCE).unwrap(), Err("NGX init refused".to_owned()));
+    }
+
+    #[test]
+    fn a_worker_that_panics_publishes_failed_and_nobody_waits_forever() {
+        static STATE: Readiness = Readiness::new();
+        let (tell, told) = mpsc::channel();
+        let work = || -> Result<String, String> { panic!("the core's table has no entry {}", 17) };
+        STATE.on_thread("test-ngx-panicked", work, move |outcome| tell.send(outcome).unwrap()).unwrap();
+        assert_eq!(settles_as(&STATE), Readied::Failed);
+        assert!(!STATE.usable());
+        // What follows the settling is still told, with the panic's words.
+        let why = told.recv_timeout(PATIENCE).unwrap().unwrap_err();
+        assert_eq!(why, "its thread panicked: the core's table has no entry 17");
+        // A panic's plain words, and one that has none.
+        let plain = std::panic::catch_unwind(|| panic!("plain words")).unwrap_err();
+        assert_eq!(super::panic_text(plain.as_ref()), "plain words");
+        let wordless = std::panic::catch_unwind(|| std::panic::panic_any(7u32)).unwrap_err();
+        assert_eq!(super::panic_text(wordless.as_ref()), "no message");
+    }
+
+    #[test]
+    fn a_thread_that_ends_without_settling_settles_as_failed() {
+        static STATE: Readiness = Readiness::new();
+        STATE.state.store(Readied::Pending as u8, std::sync::atomic::Ordering::Release);
+        let ended = std::thread::spawn(|| drop(SettledAtExit(&STATE)));
+        assert_eq!(settles_as(&STATE), Readied::Failed);
+        ended.join().unwrap();
+        // One that did settle is left as it settled.
+        static SETTLED: Readiness = Readiness::new();
+        SETTLED.settle(true);
+        drop(SettledAtExit(&SETTLED));
+        assert_eq!(SETTLED.now(), Readied::Ready);
+    }
+
+    #[test]
+    fn a_waiter_that_comes_as_it_settles_is_woken_every_time() {
+        // No gate here: each waiter's look at the state races the worker's
+        // settling on purpose. A wake-up lost between a waiter's look and
+        // its sleep would leave it waiting, which fails below after
+        // `PATIENCE` where it would have hung the title's thread.
+        for round in 0..300 {
+            let state: &'static Readiness = Box::leak(Box::new(Readiness::new()));
+            let fails = round % 3 == 0;
+            let work = move || if fails { Err("NGX init refused".to_owned()) } else { Ok(()) };
+            let (tell, told) = mpsc::channel();
+            let waiter = |tell: mpsc::Sender<Readied>| std::thread::spawn(move || tell.send(state.wait(|_| {}).0));
+            // One waiter before the worker exists, the others beside it.
+            waiter(tell.clone());
+            state.on_thread("test-ngx-race", work, |_| {}).unwrap();
+            waiter(tell.clone());
+            waiter(tell);
+            // (The first may have looked before anything was begun.)
+            let settled = if fails { Readied::Failed } else { Readied::Ready };
+            for _ in 0..3 {
+                let found = told.recv_timeout(PATIENCE).expect("a waiter was never woken");
+                assert!(found == settled || found == Readied::None, "round {round}: {found:?}");
+            }
+            assert_eq!(state.now(), settled, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_waiter_is_told_while_it_still_waits_only_after_the_interval() {
+        static STATE: Readiness = Readiness::new();
+        let (go, gone) = mpsc::channel::<()>();
+        let work = move || {
+            gone.recv().map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        STATE.on_thread("test-ngx-slow", work, |_| {}).unwrap();
+        let waiter = std::thread::spawn(|| {
+            let mut told = 0;
+            let (settled, waited) = STATE.wait(|_| told += 1);
+            (settled, waited, told)
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        go.send(()).unwrap();
+        let (settled, waited, told) = waiter.join().unwrap();
+        assert_eq!(settled, Readied::Ready);
+        // (Far below the interval: nothing was said.)
+        assert!(waited < super::STILL_WAITING, "{waited:?}");
+        assert_eq!(told, 0);
+    }
+
+    #[test]
+    fn a_long_wait_feeds_the_titles_watchdog_but_not_for_ever() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        // Fed at least twice in the watchdog's 30 seconds.
+        assert!(super::STILL_WAITING * 2 < Duration::from_secs(30));
+        static BEAT: AtomicU64 = AtomicU64::new(7);
+        // Another build of the title: nothing is written anywhere.
+        super::feed_watchdog(super::STILL_WAITING);
+        super::feed_watchdog_at(&raw const BEAT as usize);
+        super::feed_watchdog(super::STILL_WAITING);
+        super::feed_watchdog(super::STILL_WAITING * 2);
+        assert_eq!(BEAT.load(Relaxed), 9);
+        // An init that hangs is left to the watchdog.
+        super::feed_watchdog(Duration::from_secs(300));
+        super::feed_watchdog_at(0);
+        assert_eq!(BEAT.load(Relaxed), 9);
+    }
+
+    #[test]
+    fn a_wait_with_a_limit_gives_up_still_pending_and_one_without_goes_on() {
+        static STATE: Readiness = Readiness::new();
+        let (go, gone) = mpsc::channel::<()>();
+        let work = move || {
+            gone.recv().map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        STATE.on_thread("test-ngx-limit", work, |_| {}).unwrap();
+        let limit = Duration::from_millis(40);
+        let (settled, waited) = STATE.wait_at_most(Some(limit), |_| panic!("told before the interval"));
+        assert_eq!(settled, Readied::Pending);
+        assert!(waited >= limit && waited < PATIENCE, "{waited:?}");
+        go.send(()).unwrap();
+        assert_eq!(settles_as(&STATE), Readied::Ready);
+        // Settled: a limit changes nothing.
+        assert_eq!(STATE.wait_at_most(Some(limit), |_| {}), (Readied::Ready, Duration::ZERO));
+    }
+
+    #[test]
+    fn the_init_switch_is_thread_unless_sync_is_asked() {
+        let mode = |value: Option<&str>| init_mode_for(value.map(OsStr::new));
+        for thread in [None, Some(""), Some("  "), Some("thread"), Some(" THREAD\r\n")] {
+            assert_eq!(mode(thread), InitMode::Thread, "{thread:?}");
+        }
+        for sync in ["sync", " Sync ", "SYNC\t"] {
+            assert_eq!(mode(Some(sync)), InitMode::Sync, "{sync:?}");
+        }
+        assert_eq!(mode(Some("thread-fail")), InitMode::ThreadFail);
+        // A word it does not know is the default (the reader warns).
+        for unknown in ["1", "0", "off", "async", "synchronous", "thread fail"] {
+            assert_eq!(mode(Some(unknown)), InitMode::Thread, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_is_provisional_only_with_a_known_setup_and_a_repair() {
+        for (known, repairable) in [(false, false), (false, true), (true, false), (true, true)] {
+            // Pending and DLSS would be answered: both, or a wait.
+            assert_eq!(
+                answer_waits(Readied::Pending, DLSS, known, repairable),
+                !(known && repairable),
+                "{known} {repairable}"
+            );
+            // Another answer does not hang on NGX.
+            for other in [OWN, FSR, DITTO] {
+                assert!(!answer_waits(Readied::Pending, other, known, repairable), "{other} {known} {repairable}");
+            }
+            // Settled, or never begun: nothing to wait for.
+            for settled in [Readied::None, Readied::Ready, Readied::Failed] {
+                assert!(!answer_waits(settled, DLSS, known, repairable), "{settled:?} {known} {repairable}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_answer_of_a_setup_not_known_is_what_is_left_once_ngx_has_failed() {
+        /// What a title whose NGX fails late is answered with, and what is
+        /// asked in the end.
+        fn answered(known: bool) -> (u32, u32) {
+            let state: &'static Readiness = Box::leak(Box::new(Readiness::new()));
+            let asked = || u64::from(if state.usable() { DLSS } else { OWN }) << UPSCALER_SHIFT;
+            let (go, gone) = mpsc::channel::<()>();
+            let work = move || {
+                gone.recv().map_err(|e| e.to_string())?;
+                Err::<(), _>("NGX init refused".to_owned())
+            };
+            state.on_thread("test-ngx-answer", work, |_| {}).unwrap();
+            // The failure comes only once the title waits for it, or after
+            // it was answered without waiting.
+            let first = answer(state, known, true, asked, || {
+                go.send(()).unwrap();
+                assert_eq!(settles_as(state), Readied::Failed);
+            });
+            let _ = go.send(());
+            assert_eq!(settles_as(state), Readied::Failed);
+            (upscaler_of(first), upscaler_of(asked()))
+        }
+        // Not known: the first answer stands, no frame reset has to change it.
+        assert_eq!(answered(false), (OWN, OWN));
+        // Known, and failed all the same: DLSS first, for a reset to take back.
+        assert_eq!(answered(true), (DLSS, OWN));
+    }
+
+    #[test]
+    fn a_late_not_used_holds_at_once_only_where_the_title_is_not_on_the_layers_path() {
+        use super::{NOT_TAKEN, answered_by_the_layer};
+        let taken = |upscaler: u32| u64::from(0.5f32.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT;
+        // Not asked yet, or answered with its own: nothing the reset has to take back first.
+        assert!(!answered_by_the_layer(NOT_TAKEN));
+        assert!(!answered_by_the_layer(taken(OWN)));
+        // Answered with one of the layer's: the reason waits for the reset.
+        for upscaler in [DLSS, FSR, DITTO] {
+            assert!(answered_by_the_layer(taken(upscaler)), "{upscaler}");
+        }
+    }
+
+    #[test]
+    fn every_waiter_has_a_name_and_a_place_to_say_it_once() {
+        use super::Waiter;
+        let all = [
+            Waiter::FirstQuestion,
+            Waiter::Reset,
+            Waiter::Context,
+            Waiter::Dispatch,
+            Waiter::FrameGenerationFeature,
+            Waiter::FrameGenerationEvaluation,
+        ];
+        // (`say` keeps one flag for each, by its number.)
+        for (i, waiter) in all.into_iter().enumerate() {
+            assert_eq!(waiter as usize, i);
+            assert!(!waiter.name().is_empty());
+        }
+        let names: std::collections::HashSet<_> = all.into_iter().map(Waiter::name).collect();
+        assert_eq!(names.len(), all.len());
+        // The last line of defence is not where a wait is expected.
+        assert!(all[..3].iter().all(|w| w.expected()) && all[3..].iter().all(|w| !w.expected()));
+    }
+
+    #[test]
+    fn pending_counts_as_ready_and_failed_does_not() {
+        static STATE: Readiness = Readiness::new();
+        let usable = |state: Readied| {
+            STATE.state.store(state as u8, std::sync::atomic::Ordering::Release);
+            (STATE.now(), STATE.usable())
+        };
+        assert_eq!(usable(Readied::None), (Readied::None, false));
+        assert_eq!(usable(Readied::Pending), (Readied::Pending, true));
+        assert_eq!(usable(Readied::Ready), (Readied::Ready, true));
+        assert_eq!(usable(Readied::Failed), (Readied::Failed, false));
+    }
+}
+
 /// A UTF-16 string, terminated.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -966,14 +1767,213 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
-/// Makes NGX ready on the host device, before the title runs: loads the
+/// What the start's line says of the preset: `preset` is Super
+/// Resolution's, which Ray Reconstruction (`rr`: asked for and usable) does
+/// not take; its feature is made with NGX's own default (`make_feature`).
+fn preset_said(preset: u32, rr: bool) -> String {
+    let preset = preset_name(preset);
+    if rr {
+        format!(
+            "Ray Reconstruction with NGX's default preset (preset {preset} is Super Resolution's, for where it answers \
+             instead)"
+        )
+    } else {
+        format!("preset {preset}")
+    }
+}
+
+/// Makes NGX ready on the host device, before the caller goes on: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
-/// Err: why DLSS is not used.
+/// Err: why DLSS is not used. (The start of a run goes through [`begin`],
+/// which may give the slow part a thread of its own.)
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
+    // Each step timed (1.3.58): the start's silent 5.6 seconds end at this
+    // function's lines (runs of 22 December 2026), and nothing said which
+    // step holds them.
+    let mut steps = Steps::start();
+    let (host, core) = find_core(&mut steps)?;
+    readied_here(host, &core, &mut steps)
+}
+
+/// What `apps/larp` does when NGX has settled on its own thread: it is
+/// given the line to print, or why DLSS is not used, on that thread.
+pub type Settled = Box<dyn FnOnce(Result<String, String>) + Send>;
+
+/// [`prepare`] for the start of a run. The first part (the host device, the
+/// core, its exports) is done before this returns, so a machine without an
+/// NVIDIA core is told so at once, as ever. The slow part, NGX's init (5.4
+/// to 5.8 seconds in the runs of 22 December 2026), goes on a thread of its
+/// own unless `LARP_DLSS_INIT=sync` or the Streamline backend keeps it here.
+/// The title then starts while it runs: DLSS counts as ready until NGX has
+/// settled ([`ready`]), whoever needs NGX itself waits ([`ngx_for`]), and
+/// `settled` is called with the outcome.
+///
+/// `memory` is the folder of the layer's cache in which a start that made NGX
+/// ready is remembered ([`remembered`]); None: none is, and the title's
+/// question waits for NGX.
+///
+/// Ok: the line to print, which says so while NGX is still being readied;
+/// Err: why DLSS is not used. `settled` is called only where NGX got its
+/// thread.
+pub fn begin(memory: Option<&std::path::Path>, settled: Settled) -> Result<String, String> {
+    let _zone = larp_tracy::zone!("upscaler: prepare");
+    let mut steps = Steps::start();
+    let (host, core) = find_core(&mut steps)?;
+    // Before NGX's init, on whichever thread that runs: from here until NGX
+    // has settled as ready nothing vouches for this setup.
+    let setup = remembered::setup_now(host, &core.path, model_folder().as_deref());
+    let (attempt, same) = remembered::attempt(memory, setup);
+    let mode = init_mode();
+    // Streamline calls NGX from inside itself, where the layer's lock does
+    // not reach: with it NGX's init stays alone on this thread, done before
+    // anything of Streamline's can run beside it.
+    let here = if mode == InitMode::Sync {
+        Some(" (LARP_DLSS_INIT=sync)")
+    } else if crate::slfg::backend_streamline() {
+        Some(
+            ", whatever LARP_DLSS_INIT says: the Streamline frame generation backend is chosen, and Streamline calls \
+             NGX outside the layer's lock",
+        )
+    } else {
+        None
+    };
+    if let Some(why) = here {
+        tracing::info!("DLSS: NGX is readied before the title starts{why}");
+        let outcome = readied_here(host, &core, &mut steps);
+        attempt.settled(outcome.is_ok());
+        return outcome;
+    }
+    KNOWN.store(same.is_ok(), Relaxed);
+    match &same {
+        Ok(()) => tracing::info!(
+            "DLSS: the title may be answered DLSS before NGX has settled: the last start made NGX ready with the \
+             same driver, card, core and models"
+        ),
+        Err(why) => tracing::info!(
+            "DLSS: the title's first upscaler question waits for NGX to settle, so that a failure is known before the \
+             title is answered: {why}"
+        ),
+    }
+    let (path, so_far) = (core.path.clone(), steps.text());
+    // (Should no thread be had, the slow part is done here after all.)
+    let kept = (core.clone(), steps.clone(), attempt.clone());
+    let fail = mode == InitMode::ThreadFail;
+    let work = move || {
+        let _zone = larp_tracy::zone!("upscaler: NGX readied on its thread");
+        steps.done("its thread started");
+        let outcome = ready_core(host, &core, &mut steps).and_then(|(ngx, line)| {
+            if fail {
+                tracing::warn!(
+                    "DLSS: NGX was ready ({line}); its answer is thrown away as LARP_DLSS_INIT=thread-fail asks, to \
+                     test a failure after the title started"
+                );
+                return Err("LARP_DLSS_INIT=thread-fail asked for a failure after the title started".to_owned());
+            }
+            let _ = NGX.set(ngx);
+            Ok(line)
+        });
+        // Why, before anyone waiting is woken: they may ask at once.
+        if let Err(why) = &outcome {
+            missing(DLSS, why);
+        }
+        outcome
+    };
+    let began = Instant::now();
+    let after = move |outcome: Result<String, String>| {
+        // Settled, and nobody waits any more: now it is remembered, or not.
+        attempt.settled(outcome.is_ok());
+        settled_on_thread(outcome, began, settled);
+    };
+    ON_THREAD.store(true, Relaxed);
+    match READIED.on_thread("larp-ngx-init", work, after) {
+        Ok(()) => {
+            tracing::info!(
+                "DLSS: NGX is being readied on its own thread (larp-ngx-init) while the title starts \
+                 (LARP_DLSS_INIT={}; sync readies it before the title starts): so far {so_far}",
+                if fail { "thread-fail, a test: its answer will be thrown away" } else { "thread" }
+            );
+            Ok(format!(
+                "being readied on its own thread while the title starts (NGX core {path}; LARP_DLSS_INIT=sync \
+                 readies it first)"
+            ))
+        }
+        Err(e) => {
+            ON_THREAD.store(false, Relaxed);
+            tracing::warn!("DLSS: no thread to ready NGX on ({e}): it is readied before the title starts");
+            let (core, mut steps, attempt) = kept;
+            let outcome = readied_here(host, &core, &mut steps);
+            attempt.settled(outcome.is_ok());
+            outcome
+        }
+    }
+}
+
+/// The slow part of making NGX ready on the calling thread, which goes on
+/// only when NGX has settled.
+fn readied_here(host: &crate::host::Host, core: &Core, steps: &mut Steps) -> Result<String, String> {
+    let outcome = ready_core(host, core, steps).map(|(ngx, line)| {
+        let _ = NGX.set(ngx);
+        line
+    });
+    READIED.settle(outcome.is_ok());
+    outcome
+}
+
+/// On NGX's thread, once NGX has settled and nobody waits for it any more:
+/// the line that says whether the thread paid, then what `apps/larp` does
+/// with the outcome.
+fn settled_on_thread(outcome: Result<String, String>, began: Instant, then: Settled) {
+    // (A panic's failure was not told by the work itself.)
+    if let Err(why) = &outcome {
+        missing(DLSS, why);
+    }
+    let init = match INIT_TOOK.get() {
+        Some([took, busy]) => {
+            format!("its init took {} ms ({} ms of them on a processor)", took.as_millis(), busy.as_millis())
+        }
+        None => "its init did not return".to_owned(),
+    };
+    let title = match TITLE_STARTED.get() {
+        Some(started) => format!("the title had been running for {} ms", started.elapsed().as_millis()),
+        None => "the title had not started yet".to_owned(),
+    };
+    tracing::info!(
+        "DLSS: NGX settled on its own thread: {}; {init}, {} ms after the thread was asked for; {title}",
+        match &outcome {
+            Ok(_) => "ready".to_owned(),
+            Err(why) => format!("failed ({why})"),
+        },
+        began.elapsed().as_millis()
+    );
+    then(outcome);
+}
+
+/// NGX's core and its exports: what the first, fast part of making NGX
+/// ready finds ([`find_core`]).
+#[derive(Clone)]
+struct Core {
+    /// Where the core was loaded from, for the lines.
+    path: String,
+    init: InitProjectId,
+    capability: GetParams,
+    allocate: GetParams,
+    destroy: DestroyParams,
+    create: CreateFeature,
+    evaluate: EvaluateFeature,
+    release: ReleaseFeature,
+}
+
+/// The first, fast part of making NGX ready: the host device (made here
+/// where nothing made it yet), the core loaded and its exports found. A
+/// machine without an NVIDIA core fails here, within milliseconds of the
+/// device.
+fn find_core(steps: &mut Steps) -> Result<(&'static crate::host::Host, Core), String> {
     let host = crate::host::host().ok_or("no host D3D12 device")?;
+    steps.done("the host device");
     let (module, core) = load_core()?;
+    steps.done("NGX's core loaded");
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
     let allocate = export(module, c"NVSDK_NGX_D3D12_AllocateParameters")?;
@@ -1001,6 +2001,17 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
+    Ok((host, Core { path: core, init, capability: get_capability, allocate, destroy, create, evaluate, release }))
+}
+
+/// The slow part of making NGX ready: initialises the core on the host
+/// device, checks its parameter maps' layout and asks what it can do, on
+/// whichever thread calls ([`prepare`], [`begin`]). Ok: NGX, for the caller
+/// to make known, and the line to print; Err: why DLSS is not used.
+fn ready_core(host: &crate::host::Host, core: &Core, steps: &mut Steps) -> Result<(Ngx, String), String> {
+    // (`core` is the core's path from here on, as the lines say it.)
+    let Core { path: core, init, capability: get_capability, allocate, destroy, create, evaluate, release } =
+        core.clone();
     // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
     let model = model_folder();
     // Kept for the run: NGX may look in the folder after init returns.
@@ -1020,6 +2031,15 @@ pub fn prepare() -> Result<String, String> {
     let data = wide(&std::env::temp_dir().to_string_lossy());
     // A project identifier of ours (GUID form), engine "custom".
     const PROJECT: &std::ffi::CStr = c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10";
+    // Every call into NGX under its lock, from init to the capabilities'
+    // map destroyed. Up to 1.3.57 init went without it, which held only
+    // because nothing could reach NGX before this returned; on a thread of
+    // its own, beside the title's start, it has to hold by construction.
+    let held = lock();
+    // The thread's processor time over the call, beside the time it took:
+    // about as much means init computes (checks its libraries), far less
+    // means it waits (for the disk, another process, a lock).
+    let (called, busy) = (Instant::now(), thread_processor_time());
     // SAFETY: the export, with terminated strings, the live host device and
     // an information block that outlives the call.
     let result = unsafe {
@@ -1033,6 +2053,9 @@ pub fn prepare() -> Result<String, String> {
             info,
         )
     };
+    let busy = thread_processor_time().saturating_sub(busy);
+    let _ = INIT_TOOK.set([called.elapsed(), busy]);
+    steps.done_busy("NGX initialised", busy);
     if !succeeded(result) {
         return Err(format!(
             "NGX init refused ({}; core {core})",
@@ -1040,9 +2063,11 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
+    steps.done("its parameter maps probed");
     let mut caps = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { get_capability(&mut caps) };
+    steps.done("its capabilities asked");
     if !succeeded(result) || caps.is_null() {
         return Err(format!(
             "NGX gave no capability parameters ({})",
@@ -1064,6 +2089,9 @@ pub fn prepare() -> Result<String, String> {
     };
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
+    drop(held);
+    steps.done("the capabilities read");
+    steps.say();
     rr.log(ray_reconstruction_wanted(), model.as_deref());
     if old_driver.is_some_and(|v| v != 0) {
         return Err("DLSS needs a newer driver".to_owned());
@@ -1078,7 +2106,7 @@ pub fn prepare() -> Result<String, String> {
     }
     let preset = preset();
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
-    let _ = NGX.set(Ngx {
+    let ngx = Ngx {
         capability: get_capability,
         allocate,
         destroy,
@@ -1088,14 +2116,106 @@ pub fn prepare() -> Result<String, String> {
         layout,
         preset,
         negate_jitter,
-    });
-    Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+    };
+    let line = format!(
+        "NGX core {core}, model folder {}, {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset_said(preset, ray_reconstruction_wanted() && rr.usable()),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
-    ))
+    );
+    Ok((ngx, line))
+}
+
+/// The calling thread's processor time so far, user and kernel.
+fn thread_processor_time() -> Duration {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: our own thread and four valid out pointers.
+    unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    // (In units of 100 nanoseconds.)
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
+/// The time each step of [`prepare`] took, in the order they were done.
+/// From 1.3.58 the steps after the core's loading may be another thread's
+/// ([`begin`]); the times are those of the work either way.
+#[derive(Clone)]
+struct Steps {
+    /// When the step being done began.
+    began: std::time::Instant,
+    took: Vec<(&'static str, std::time::Duration)>,
+    /// The one step whose thread's processor time was measured, and that
+    /// time ([`Steps::done_busy`]).
+    busy: Option<(&'static str, Duration)>,
+}
+
+impl Steps {
+    /// The first step begins now.
+    fn start() -> Self {
+        Steps { began: std::time::Instant::now(), took: Vec::new(), busy: None }
+    }
+
+    /// The step that has just ended, by its name; the next begins.
+    fn done(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.took.push((name, now - std::mem::replace(&mut self.began, now)));
+    }
+
+    /// As [`Steps::done`], for the step whose thread was on a processor for
+    /// `busy` of its time.
+    fn done_busy(&mut self, name: &'static str, busy: Duration) {
+        self.done(name);
+        self.busy = Some((name, busy));
+    }
+
+    /// "a 12 ms, b 3400 ms (2100 ms of them on a processor)", every step.
+    fn text(&self) -> String {
+        let step = |&(name, took): &(&'static str, Duration)| match self.busy {
+            Some((of, busy)) if of == name => {
+                format!("{name} {} ms ({} ms of them on a processor)", took.as_millis(), busy.as_millis())
+            }
+            _ => format!("{name} {} ms", took.as_millis()),
+        };
+        self.took.iter().map(step).collect::<Vec<_>>().join(", ")
+    }
+
+    fn say(&self) {
+        let all: std::time::Duration = self.took.iter().map(|&(_, took)| took).sum();
+        tracing::info!("DLSS: readied in {} ms: {}", all.as_millis(), self.text());
+    }
+}
+
+#[cfg(test)]
+mod steps_tests {
+    #[test]
+    fn each_step_is_named_with_its_time_in_order() {
+        let mut steps = super::Steps::start();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        steps.done("first");
+        steps.done("second");
+        assert_eq!(steps.took.iter().map(|&(name, _)| name).collect::<Vec<_>>(), ["first", "second"]);
+        assert!(steps.took[0].1.as_millis() >= 14, "{:?}", steps.took[0].1);
+        assert!(steps.took[1].1 < steps.took[0].1);
+        assert!(steps.text().starts_with("first 1") && steps.text().ends_with(", second 0 ms"), "{}", steps.text());
+    }
+
+    #[test]
+    fn the_step_whose_processor_time_was_measured_says_it() {
+        let mut steps = super::Steps::start();
+        steps.done("first");
+        steps.done_busy("NGX initialised", std::time::Duration::from_millis(7));
+        steps.done("last");
+        let text = steps.text();
+        assert!(text.starts_with("first ") && text.contains(", NGX initialised "), "{text}");
+        assert!(text.contains(" ms (7 ms of them on a processor), last "), "{text}");
+        assert_eq!(text.matches("on a processor").count(), 1, "{text}");
+        // The copy kept for the case that no thread can be had says the same.
+        assert_eq!(steps.clone().text(), text);
+    }
 }
 
 /// `LARP_RAY_RECONSTRUCTION` (1.3.5.kangaroo, groundwork): DLSS Ray
@@ -1412,8 +2532,28 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
+    // The context's kind is fixed here for its life, and a DLSS context's
+    // warm-up below is the first call into NGX: this is where a title thread
+    // waits for whatever is left of NGX's init on its own thread
+    // (`LARP_DLSS_INIT`), before anything goes by a provisional answer.
+    wait_settled(Waiter::Context);
+    let first_ready = || [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS);
     let upscaler = match upscaler_of(taken()) {
-        OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        OWN => first_ready(),
+        // The title was answered DLSS while NGX was being readied, and NGX
+        // then failed: not a DLSS context with no NGX behind it, whose every
+        // dispatch fails, but the first upscaler that is ready. The title's
+        // frame reset, asked for at its render thread's next frame, then
+        // takes what is asked now and makes its context again.
+        DLSS if !ready(DLSS) => {
+            let instead = first_ready();
+            tracing::warn!(
+                "upscaler: the title was answered DLSS while NGX was being readied, and NGX failed: this context is \
+                 made for {}; the title's frame reset takes what is asked now",
+                if ready(instead) { name(instead) } else { "no upscaler (none is ready: its dispatches fail)" }
+            );
+            instead
+        }
         u => u,
     };
     let (fsr, code) = match upscaler {
@@ -1691,6 +2831,7 @@ fn make_feature(
         if rr {
             // Super Resolution from the next dispatch on.
             crate::rrguide::disable();
+            crate::rrrays::let_go();
             tracing::warn!(
                 result = format_args!("{result:#x}"),
                 "DLSS Ray Reconstruction: NGX did not make the feature; DLSS Super Resolution from the next frame on"
@@ -1792,8 +2933,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    // NGX for a DLSS context. One was made only after NGX had settled
+    // ([`create_context`]), so this is one read; should NGX ever be found
+    // still being readied here, the dispatch waits for it and says so,
+    // where "not there" would have lost the frame's picture.
+    let ngx = if ctx.fsr.is_none() { ngx_for(Waiter::Dispatch) } else { None };
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if ngx.is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -1851,16 +2997,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    let Some(ngx) = ngx else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let first = (dispatch == 1).then(std::time::Instant::now);
     let mut evaluate_us = None;
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_outside(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+        let title_color = color;
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1887,10 +3034,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // features). The pass sets our heap, root signature and pipeline:
         // the title's state is restored after, as for NGX's own.
         let mut recorded = false;
+        // The title's camera, read once for the guides and for NGX's
+        // matrices below.
+        let mut camera = None;
         let guides = if crate::rrguide::capturing() {
-            match crate::rrguide::prepare(list, render) {
+            let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+            camera = crate::dlssfg::ray_reconstruction_matrices(
+                [read(desc, 0x19C), read(desc, 0x1A0)],
+                read(desc, 0x1A4),
+                depth_inverted,
+            );
+            // SAFETY: the depth's live host copy, from `input` above.
+            let depth = unsafe { ID3D12Resource::from_raw_borrowed(&depth) };
+            let prepared = depth.ok_or("no depth".into()).and_then(|depth| {
+                crate::rrguide::prepare(list, render, &crate::rrguide::Seen { depth, depth_inverted, camera })
+            });
+            match prepared {
                 Ok(guides) => {
                     recorded = true;
+                    // SAFETY: the colour's live host copy, from `input` above.
+                    let host = unsafe { ID3D12Resource::from_raw_borrowed(&color) };
+                    crate::rrsave::take(list, &guides, title_color, host, render);
                     static SAID: AtomicBool = AtomicBool::new(false);
                     if !SAID.swap(true, Relaxed) {
                         tracing::info!(
@@ -1905,7 +3069,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     if SAID.fetch_add(1, Relaxed) < 3 {
                         tracing::warn!(dispatch, "DLSS Ray Reconstruction: no guides this frame: {why} (said 3 times at most)");
                     }
-                    crate::rrguide::existing(render)
+                    crate::rrguide::reused(render, &why)
                 }
             }
         } else {
@@ -1958,6 +3122,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        // For Ray Reconstruction alone: the picture with the title's raw
+        // reflection rays in place of its filtered ones (`crate::rrrays`,
+        // off by default); the title's colour where there is none, or where
+        // the guides are an earlier picture's.
+        let guides_now = guides.as_ref().filter(|_| feature.rr && recorded);
+        if guides_now.is_none() {
+            let why = if !crate::rrguide::capturing() {
+                "Ray Reconstruction does not answer the upscaler"
+            } else if !feature.rr {
+                "there were no guides for Ray Reconstruction (Super Resolution answered)"
+            } else {
+                "Ray Reconstruction's guides were an earlier picture's"
+            };
+            crate::rrrays::missed(list, why);
+        }
+        let raw_reflections = guides_now.and_then(|guides| {
+            // SAFETY: live host copies, from `input` above.
+            let (colour, depth) =
+                unsafe { (ID3D12Resource::from_raw_borrowed(&color)?, ID3D12Resource::from_raw_borrowed(&depth)?) };
+            crate::rrrays::swapped(list, colour, depth, ctx.flags & FFX_DEPTH_INVERTED != 0, guides, render)
+        });
+        let color = raw_reflections.as_ref().map_or(color, |picture| picture.as_raw());
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
@@ -1991,15 +3177,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // (Matrices read at the evaluation below: they live until then.)
-            let matrices = (feature.rr && guides.is_some())
-                .then(|| {
-                    crate::dlssfg::ray_reconstruction_matrices(
-                        [read(desc, 0x19C), read(desc, 0x1A0)],
-                        read(desc, 0x1A4),
-                        ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    )
-                })
-                .flatten();
+            let matrices = camera.filter(|_| feature.rr && guides.is_some());
             if feature.rr
                 && let Some(guides) = &guides
             {
@@ -2090,7 +3268,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, parse_negate_jitter, parse_preset, preset_said};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -2109,6 +3287,20 @@ mod tests {
     fn negate_jitter_word_ignores_case() {
         assert!(parse_negate_jitter(Some("NEGATE")));
         assert!(parse_negate_jitter(Some(" Negate\r")));
+    }
+
+    #[test]
+    fn a_reset_is_safe_only_once_the_title_has_made_its_targets() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // No other test touches this static.
+        assert!(!super::reset_safe());
+        let made = Box::leak(Box::new(0u8)) as *mut u8;
+        super::TARGETS_MADE.store(made as usize, Relaxed);
+        assert!(!super::reset_safe());
+        // SAFETY: the byte leaked above.
+        unsafe { made.write_volatile(1) };
+        assert!(super::reset_safe());
+        super::TARGETS_MADE.store(0, Relaxed);
     }
 
     #[test]
@@ -2147,6 +3339,14 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn the_start_does_not_give_super_resolutions_preset_as_ray_reconstructions() {
+        assert_eq!(preset_said(11, false), "preset K");
+        let with_rr = preset_said(11, true);
+        assert!(with_rr.starts_with("Ray Reconstruction with NGX's default preset"), "{with_rr}");
+        assert!(with_rr.contains("preset K is Super Resolution's"), "{with_rr}");
     }
 
     #[test]

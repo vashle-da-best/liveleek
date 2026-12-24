@@ -44,8 +44,15 @@ pub struct Object {
     functions: *const *const (),
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
+    /// The title's references in the low bits ([`TITLES`]), the layer's own
+    /// for calls written down above them ([`OURS`], [`hold`]): the title is
+    /// told of its own only, and the object lives while either is not 0.
     refs: AtomicU32,
 }
+
+/// One reference of the layer's own, and the bits that count the title's.
+const OURS: u32 = 1 << 17;
+const TITLES: u32 = OURS - 1;
 // SAFETY: the table is static and immutable; the count is atomic.
 unsafe impl Sync for Object {}
 
@@ -62,6 +69,13 @@ impl Object {
     pub(crate) fn table(&self) -> *const *const () {
         self.functions
     }
+
+    /// Gives the object another function table of its kind. Only for a command
+    /// list in its reset (`crate::list`): one thread has the list then, and the
+    /// title reads the table again for its next call.
+    pub(crate) fn set_table<const N: usize>(&mut self, table: &'static Table<N>) {
+        self.functions = table.0.as_ptr();
+    }
 }
 
 pub(crate) type This = *const Object;
@@ -73,14 +87,45 @@ unsafe impl<const N: usize> Sync for Table<N> {}
 
 pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
-    unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
+    (unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1) & TITLES
+}
+
+/// Whether `this` is an object of ours, whose count [`hold`] and [`let_go`]
+/// know (the tests' stand-ins have their own).
+#[inline]
+pub(crate) fn is_ours(this: This) -> bool {
+    // SAFETY: a live object: its first field is its function table, whose
+    // second entry every object has.
+    unsafe { (*this).functions.add(1).read() == add_ref as *const () }
+}
+
+/// A reference of the layer's own to object `this` of ours, which a call
+/// written down names: the title does not see it.
+pub(crate) fn hold(this: This) {
+    // SAFETY: `this` is one of our objects.
+    let was = unsafe { &*this }.refs.fetch_add(OURS, Ordering::Relaxed);
+    debug_assert!(was / OURS < u32::MAX / OURS, "too many references of the layer's own");
+}
+
+/// Gives a reference of [`hold`]'s back. True if it was the last of all: the
+/// caller has the object then, with one reference as the title's, to give
+/// back by its own release.
+pub(crate) fn let_go(this: This) -> bool {
+    // SAFETY: `this` is one of our objects.
+    let refs = &unsafe { &*this }.refs;
+    let was = refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| match n.checked_sub(OURS) {
+        Some(0) => Some(1),
+        left => left,
+    });
+    debug_assert!(was.is_ok(), "a reference of the layer's own given back twice");
+    was == Ok(OURS)
 }
 
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
-    let _ = refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-    refs.load(Ordering::Relaxed)
+    let _ = refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n & TITLES != 0).then(|| n - 1));
+    refs.load(Ordering::Relaxed) & TITLES
 }
 
 /// Answers an interface query (or any call handing out an object): a new
@@ -138,8 +183,9 @@ pub(crate) fn hand_out<T>(
 pub(crate) fn take_boxed_on_release<T>(this: This) -> (u32, Option<Box<T>>) {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
-    match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
+    match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n & TITLES != 0).then(|| n - 1)) {
         Ok(1) => {
+            crate::list::object_let_go();
             let addr = this as usize;
             if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
                 remove_private_data(addr);
@@ -150,7 +196,8 @@ pub(crate) fn take_boxed_on_release<T>(this: This) -> (u32, Option<Box<T>>) {
             // SAFETY: that was the last reference to a `Box<T>`.
             (0, Some(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) }))
         }
-        Ok(n) => (n - 1, None),
+        // (0 with one of ours left: the last of those frees it, [`let_go`].)
+        Ok(n) => ((n - 1) & TITLES, None),
         Err(_) => (0, None),
     }
 }
@@ -168,8 +215,9 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
-    match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
+    match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n & TITLES != 0).then(|| n - 1)) {
         Ok(1) => {
+            crate::list::object_let_go();
             let held = hold();
             let addr = this as usize;
             if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
@@ -183,9 +231,42 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
             drop(held);
             0
         }
-        Ok(n) => n - 1,
+        // (0 with one of ours left: the last of those frees it, [`let_go`].)
+        Ok(n) => (n - 1) & TITLES,
         Err(_) => 0,
     }
+}
+
+/// [`release_boxed`] for an object that something not told of may still name:
+/// while `waits` says so, or a call written down holds it, the title's last
+/// reference becomes one of ours and goes to `keep` (given back by
+/// [`free_kept`]), and the title is told 0 as if it were gone.
+pub(crate) fn release_boxed_or_keep<T>(this: This, waits: impl Fn() -> bool, keep: impl FnOnce(This)) -> u32 {
+    // SAFETY: `this` is the header of a boxed `T`.
+    let refs = &unsafe { &*this }.refs;
+    loop {
+        let n = refs.load(Ordering::Acquire);
+        if n == 1 && !waits() {
+            return release_boxed::<T>(this);
+        }
+        let (left, last) = match n & TITLES {
+            0 => return 0,
+            1 => (n - 1 + OURS, true),
+            _ => (n - 1, false),
+        };
+        if refs.compare_exchange_weak(n, left, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if last {
+                keep(this);
+            }
+            return left & TITLES;
+        }
+    }
+}
+
+/// Gives back the reference [`release_boxed_or_keep`] kept: the object goes
+/// if no call written down holds it any more (else with the last that does).
+pub(crate) fn free_kept<T>(this: This) -> u32 {
+    if let_go(this) { release_boxed::<T>(this) } else { 0 }
 }
 
 /// Private data of every object, by object address and id.

@@ -286,6 +286,63 @@ fn wait32_mask_on_guest_queues() {
     );
 }
 
+/// For `thin::split`'s test: one list of the title's on one queue, recorded
+/// as `way` says (written down or not) and as often reset without being
+/// submitted; each recording copies 4 KiB from a staging buffer into a buffer
+/// of the title's, and the title releases the staging buffer and writes over
+/// it right after the call. What arrives is what it held at the call.
+pub(super) fn copies_arrive(way: &dyn Fn(bool)) {
+    const LEN: usize = 4096;
+    let host = host().expect("a D3D12 device");
+    println!("D3D12 adapter: {}", adapter_name(host));
+    let queue = queue(DIRECT);
+    let list = list(DIRECT, crate::device::newer());
+    close(list.0);
+    let (buffer, bytes) = crate::resource::buffer_for_test(LEN as u64);
+    let buffer = GuestObject(buffer);
+    let staging = Box::leak(vec![0u8; 8 * LEN].into_boxed_slice());
+    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+    let mut arrived = [0; 2];
+    for turn in 0..240usize {
+        let written = turn % 4 != 0;
+        way(written);
+        let reset: extern "system" fn(This, This, This) -> i32 = unsafe { transmute(list.slot(10)) };
+        assert_eq!(reset(list.0, allocator, null()), S_OK);
+        assert_eq!(super::thin::is_front(list.0), written, "turn {turn}");
+        let (value, at) = (turn as u8 + 1, turn % 7 * LEN);
+        staging[at..at + LEN].fill(value);
+        let start = staging[at..].as_ptr() as usize;
+        let object = crate::bufobj::Object::new(start, LEN, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        crate::shadow::register_object(object.clone());
+        crate::bufobj::created(&object);
+        let copy: extern "system" fn(This, u64, u64, u64, u32) = unsafe { transmute(list.slot(60)) };
+        copy(list.0, bytes as u64, start as u64, LEN as u64, 0);
+        crate::wcheap::released(start, 0);
+        staging[at..at + LEN].fill(0xEE);
+        if turn % 4 == 2 {
+            // (Reset next, unsubmitted: this copy is not made.)
+            continue;
+        }
+        let close: extern "system" fn(This) -> i32 = unsafe { transmute(list.slot(9)) };
+        assert_eq!(close(list.0), S_OK);
+        let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
+        execute(queue.0, 1, &list.0);
+        let deadline = Instant::now() + TIMEOUT;
+        // SAFETY: the title buffer's memory, which the layer's copy-back writes.
+        let last = || unsafe { bytes.add(LEN - 1).read_volatile() };
+        while last() != value && Instant::now() < deadline {
+            pump();
+            sleep(Duration::from_micros(200));
+        }
+        // SAFETY: as above.
+        let all = unsafe { std::slice::from_raw_parts(bytes, LEN) };
+        assert!(all.iter().all(|&b| b == value), "turn {turn} (written down: {written}): {:?} and {:?}", &all[..4], last());
+        arrived[usize::from(written)] += 1;
+    }
+    println!("copies that arrived: {} made at once, {} written down", arrived[0], arrived[1]);
+    drop(buffer);
+}
+
 #[test]
 fn masks_the_observed_word_only() {
     let word = 0x0000_0002_ABCD_0001_u64;

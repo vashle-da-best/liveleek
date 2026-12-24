@@ -30,6 +30,11 @@ namespace Liveleek {
                 case "toggle": Mods.Toggle(id,Yes(request,"value")); break;
                 case "remove": Mods.Remove(id); break;
                 case "repair": Mods.Repair(); break;
+                // 1.3.58: the settings files of the mod that is open (ModConfig.cs).
+                case "config": Mods.Config(id,Given(request,"place")); break;
+                case "config-save": idle(); Mods.ConfigSave(id,Given(request,"place"),Given(request,"text")); break;
+                case "config-default": idle(); Mods.ConfigDefault(id,Given(request,"place")); break;
+                case "config-name": idle(); Mods.ConfigName(id); break;
                 case "switch": closed(); profile.ModsEnabled=Yes(request,"value"); install.Save(profile); break;
                 case "profile": closed(); idle(); Mods.Store.Profile(id); profile.ModProfile=id; install.Save(profile); break;
                 case "profile-new": closed(); idle(); profile.ModProfile=Mods.Store.Create(name).Id; install.Save(profile); break;
@@ -65,13 +70,23 @@ namespace Liveleek {
             var p=Mods.Active;
             return new { enabled=profile.ModsEnabled, name=p==null?null:p.Name, on=p==null?0:p.Mods.Count(x=>x.Enabled) };
         }
+        /// Said again when the game has ended: at the start the window goes away at once.
+        string modsNote;
         /// Before a start: the profile's folder as its mods are now.
         void PrepareMods() {
+            modsNote=null;
             if(!profile.ModsEnabled) return;
             if(mods!=null && mods.Busy) throw new InvalidOperationException("Wait for the mod that is installing now.");
             var p=Mods.Active; if(p==null) return;
             try { Mods.Store.Sync(p); }
             catch(Exception e) when(e is IOException || e is UnauthorizedAccessException) { throw new InvalidOperationException("The mod profile "+p.Name+" could not be prepared. "+e.Message); }
+            // 1.3.58: the player name of Settings, in the mods that keep one in a file (ModNames).
+            // A file that cannot be written leaves that mod its old name and does not stop the start.
+            string name=UsableName(profile);
+            if(!profile.NameInMods || name==null) return;
+            var failed=new List<string>();
+            Mods.Store.WriteNames(p,name,failed);
+            if(failed.Count>0) message.Text=modsNote=String.Join(" and ",failed)+(failed.Count==1 ? " keeps its" : " keep their")+" old player name: the settings file could not be read or written.";
         }
     }
 }

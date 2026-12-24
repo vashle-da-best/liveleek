@@ -160,6 +160,28 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// Aims the `call target` at `site` at `ours`, which is called in `target`'s
+/// place with its arguments and returns for it. Refuses (and changes
+/// nothing) unless the 5 bytes there are that call.
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet; `ours` has
+/// `target`'s signature and lives as long as the process.
+pub unsafe fn aim_call(site: usize, target: usize, ours: usize) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+    }
+    // jmp [rip]: `ours` may be out of rel32's reach.
+    let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+    jump.extend((ours as u64).to_le_bytes());
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, place(site, &jump)?)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
+}
+
 /// Turns the function entry at `entry`, whose first bytes must be
 /// `prologue` (whole instructions, position independent, at least 5
 /// bytes), into a jump to a thunk that runs `before`, then the prologue,
@@ -312,6 +334,34 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    extern "C" fn in_its_place(a: u64, b: u64, c: u64, d: u64) -> u64 {
+        target(a, b, c, d) + 1
+    }
+
+    #[test]
+    fn an_aimed_call_calls_ours_with_the_arguments_and_returns_its_answer() {
+        let t = target as *const () as usize;
+        // sub rsp,0x28; call target; add rsp,0x28; ret
+        let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+        let probe = crate::tls::near(t, 0).unwrap() as usize;
+        code[5..9].copy_from_slice(&rel32(probe + 9, t).unwrap());
+        // SAFETY: our fresh page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), probe as *mut u8, code.len()) };
+        let mut old = 0;
+        // SAFETY: our page.
+        unsafe { VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+        // SAFETY: our executable page with that four-argument Win64 routine.
+        let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(probe) };
+        let ours = in_its_place as *const () as usize;
+        // SAFETY: our page, not running.
+        assert!(unsafe { aim_call(probe + 4, t + 1, ours) }.is_err());
+        assert_eq!(f(1, 2, 3, 4), 1234, "refused: nothing changed");
+        // SAFETY: our page, not running.
+        unsafe { aim_call(probe + 4, t, ours) }.unwrap();
+        assert_eq!(f(1, 2, 3, 4), 1235);
+        assert_eq!(f(5, 6, 7, 8), 5679);
     }
 
     #[test]

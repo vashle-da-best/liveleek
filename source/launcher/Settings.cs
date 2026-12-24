@@ -9,8 +9,8 @@ using System.Text.RegularExpressions;
 using System.Xml;
 
 #if BUNNY1354
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3.54.1.bunny")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.54.1")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.58.ribbit")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.58")]
 #elif BUNNY1344
 [assembly: System.Reflection.AssemblyInformationalVersion("1.3.44.bunny")]
 [assembly: System.Reflection.AssemblyFileVersion("1.3.44.0")]
@@ -250,7 +250,7 @@ using System.Xml;
 namespace Liveleek {
     internal static class BuildIdentity {
 #if BUNNY1354
-        internal const string Version="1.3.54.1.bunny";
+        internal const string Version="1.3.58.ribbit";
 #elif BUNNY1344
         internal const string Version="1.3.44.bunny";
 #elif BUNNY1343
@@ -430,7 +430,9 @@ namespace Liveleek {
         public string Upscaler { get; set; }
         public string Quality { get; set; }
         public string FrameGen { get; set; }
-        /// Most frames a second shown, generated ones included ("Off": no limit): see Install.HostRate.
+        /// Not used from 1.3.58, and "Off" in every profile from then on: this limit and `Refresh`
+        /// (Host pacing) went to a variable the runtime never read. The limit that works is the
+        /// entry Install.LimitKey of Advanced. Both stay in the file for older launchers.
         public string MaxFps { get; set; }
         public string Generator { get; set; }
         public string Display { get; set; }
@@ -439,6 +441,34 @@ namespace Liveleek {
         public string Cache { get; set; }
         public string Pipelines { get; set; }
         public string Data { get; set; }
+        /// Liveleek's own data folder while `Data` is another build's, used in place (1.3.58, Saves
+        /// from another build): where Copy puts saves then, and what "Go back" restores. Null
+        /// otherwise, and emptied when the folder is changed on Game files. Set it after `Data`.
+        /// Kept as entries of Advanced for the reason given at NameInMods: an older launcher that
+        /// saved the profile would drop a property, and the other build's folder would then count
+        /// as Liveleek's own, with copies going into it. The second entry says which folder it was
+        /// said of: with another one in `Data`, chosen in such a launcher, it means nothing.
+        internal const string DataBeforeKey="LIVELEEK_DATA_BEFORE_USE", DataInPlaceKey="LIVELEEK_DATA_IN_PLACE";
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string DataBeforeUse {
+            get {
+                string before, place;
+                return Advanced!=null && Advanced.TryGetValue(DataBeforeKey,out before) && !String.IsNullOrWhiteSpace(before)
+                    && Advanced.TryGetValue(DataInPlaceKey,out place) && String.Equals(place,Data,StringComparison.OrdinalIgnoreCase) ? before : null;
+            }
+            set {
+                if(String.IsNullOrWhiteSpace(value)) { Advanced.Remove(DataBeforeKey); Advanced.Remove(DataInPlaceKey); Advanced.Remove(DataNotYetKey); }
+                else { Advanced[DataBeforeKey]=value; Advanced[DataInPlaceKey]=Data; }
+            }
+        }
+        /// With DataBeforeUse: that folder was never made, because the game had not been started with
+        /// Liveleek yet when the other one was chosen. So nothing is missing when it is not there.
+        internal const string DataNotYetKey="LIVELEEK_DATA_NOT_YET";
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool DataNotYet {
+            get { return DataBeforeUse!=null && Advanced.ContainsKey(DataNotYetKey); }
+            set { if(value) Advanced[DataNotYetKey]="1"; else Advanced.Remove(DataNotYetKey); }
+        }
         public string Logs { get; set; }
         public string Temp { get; set; }
         public string Dlss { get; set; }
@@ -448,6 +478,21 @@ namespace Liveleek {
         /// skipped is not offered again at start.
         public bool CheckUpdates { get; set; }
         public string SkippedUpdate { get; set; }
+        /// Pre-releases are offered too (PreRelease.cs). Off unless switched on. "On" is kept as an
+        /// entry of Advanced for the reason given at NameInMods; one that drops it has it off.
+        internal const string PreReleasesKey="LIVELEEK_PRE_RELEASES";
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool PreReleases {
+            get { string on; return Advanced!=null && Advanced.TryGetValue(PreReleasesKey,out on) && (on ?? "").Trim()=="1"; }
+            set { if(value) Advanced[PreReleasesKey]="1"; else Advanced.Remove(PreReleasesKey); }
+        }
+        /// The pre-release that was skipped, kept the same way. SkippedUpdate holds a full release only.
+        internal const string SkippedPreKey="LIVELEEK_SKIPPED_PRE_RELEASE";
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string SkippedPre {
+            get { string version; return Advanced!=null && Advanced.TryGetValue(SkippedPreKey,out version) ? version ?? "" : ""; }
+            set { if(String.IsNullOrWhiteSpace(value)) Advanced.Remove(SkippedPreKey); else Advanced[SkippedPreKey]=value; }
+        }
         public string StreamBudget { get; set; }
         public string CardBudget { get; set; }
         public string Warmup { get; set; }
@@ -455,8 +500,17 @@ namespace Liveleek {
         /// LARP_TEXTURE_PRESSURE (runtime 1.3.4.kangaroo): on, streamed textures are asked a level
         /// coarser while the card's memory use is over its Windows budget, and go back once clear.
         public bool TexturePressure { get; set; }
-        /// LARP_DLSS_PRESET: the DLSS model preset (J..M are the current transformer models; the
-        /// runtime's own default is M). Read at start.
+        /// "Automatic" (1.3.58): neither on nor off is passed on, and the runtime goes by the card:
+        /// on for NVIDIA cards with a budget under 16 GB, a lighter form for those up to 8 GB. Kept as an
+        /// entry of Advanced for the reason given at NameInMods; an older launcher then has it on.
+        internal const string TextureAutoKey = "LIVELEEK_TEXTURE_PRESSURE";
+        [System.Text.Json.Serialization.JsonIgnore]
+        public string TextureBrake {
+            get { string auto; return !TexturePressure ? "Off" : Advanced != null && Advanced.TryGetValue(TextureAutoKey,out auto) && auto == "auto" ? "Automatic" : "On"; }
+            set { TexturePressure = value != "Off"; if (value == "Automatic") Advanced[TextureAutoKey] = "auto"; else Advanced.Remove(TextureAutoKey); }
+        }
+        /// LARP_DLSS_PRESET: the DLSS model preset (J..M are the current transformer models), or
+        /// Install.AutomaticPreset for the one NVIDIA names for the upscaling quality. Read at start.
         public string DlssPreset { get; set; }
         /// LARP_RAY_RECONSTRUCTION (runtime 1.3.7.kangaroo): DLSS Ray Reconstruction (nvngx_dlssd.dll)
         /// answers the upscaler in place of DLSS Super Resolution, fed from the title's G-buffer.
@@ -464,16 +518,24 @@ namespace Liveleek {
         public bool RayReconstruction { get; set; }
         /// Diagnostic mode (1.3.45): LARP_D3D12_DRED=1 (device-removed data names the command the
         /// card stopped at; Microsoft puts its breadcrumbs at 2-5% of a frame) and LARP_HITCH_LOG=1
-        /// (every slow frame logged with what it waited on). Off by default; off leaves both to the
+        /// (slow frames logged with what they waited on). Off by default; off leaves both to the
         /// Advanced switches.
         public bool DiagnosticMode { get; set; }
-        /// Use more VRAM (1.3.51): LARP_VRAM_MARGIN_MB=small, a thirty-second of the budget kept
-        /// free in place of 1,536 MB on cards under 14 GB. The runtime goes back to the usual
-        /// margin the first time the use passes the budget. Off by default; off leaves the
-        /// margin to the Advanced switch.
+        /// Use more VRAM (1.3.51): a smaller LARP_VRAM_MARGIN_MB, from 1.3.58 the one the card can
+        /// stand (Install.VramMargin). Off by default; off leaves the margin to the Advanced switch.
         public bool SmallVramMargin { get; set; }
         /// The Mods switch (1.3.52): off, the runtime loads no mods from anywhere (LARP_NO_MODS=1).
         public bool ModsEnabled { get; set; }
+        /// The player name of Settings is also given to the profile's multiplayer mods (1.3.58,
+        /// ModNames). On unless switched off. "Off" is kept as an entry of Advanced that is no
+        /// LARP_ variable: an older launcher passes only those to the game and keeps the others,
+        /// where it would drop a property it does not know, and the switch would come back on.
+        internal const string NameInModsKey="LIVELEEK_NAME_IN_MODS";
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool NameInMods {
+            get { string off; return !(Advanced!=null && Advanced.TryGetValue(NameInModsKey,out off) && (off ?? "").Trim()=="0"); }
+            set { if(value) Advanced.Remove(NameInModsKey); else Advanced[NameInModsKey]="0"; }
+        }
         /// The mod profile in use, a folder in mods\profiles (ModStore); empty for none, and then
         /// the runtime looks in its own mods folders as before.
         public string ModProfile { get; set; }
@@ -486,6 +548,38 @@ namespace Liveleek {
         /// once to an older profile that does not name them (a value it has is kept, and one
         /// removed after that stays removed).
         internal const int AddedDefaultsSet = 69;
+        /// 1.3.55's set turns a saved LARP_DEFER_LISTS off, once: it was known to cause stutter. One set
+        /// again after that stays.
+        internal const int DeferListsOffSet = 155;
+        /// 1.3.58's set takes out, once, what did nothing or did harm: variables without a reader in
+        /// the runtime (a limit saved for one of them starts as Off, which is what it did), and the
+        /// LARP_XMA_PRIORITY=2 every new profile got, which took the game's sound decoder out of
+        /// Windows' class for sound threads. Another value of that one is somebody's own and stays.
+        internal const int CleanedSet = 158;
+        internal static readonly string[] Unread = { "LARP_KEEP_USED","LARP_QUAD_NO_WAIT","LARP_HOST_FRAME_RATE" };
+        /// Brings an older profile up to date; `text` is the file it came from. Whether the last
+        /// step, the cleaning, changed anything in it.
+        internal bool Renew(string text) {
+            if (DefaultsAdded < AddedDefaultsSet) {
+                foreach (var pair in AddedDefaults)
+                    if (!Advanced.ContainsKey(pair.Key)) Advanced[pair.Key] = pair.Value;
+                DefaultsAdded = AddedDefaultsSet;
+            }
+            if (DefaultsAdded < DeferListsOffSet) {
+                Advanced.Remove("LARP_DEFER_LISTS");
+                DefaultsAdded = DeferListsOffSet;
+            }
+            if (DefaultsAdded >= CleanedSet) return false;
+            DefaultsAdded = CleanedSet;
+            // A profile from before the preset had a row was sent M, not the new Automatic.
+            if (text.IndexOf("\"DlssPreset\"",StringComparison.Ordinal) < 0) DlssPreset = "M";
+            bool changed = !(String.IsNullOrEmpty(MaxFps) || MaxFps == "Off");
+            MaxFps = "Off";
+            foreach (string key in Unread) changed |= Advanced.Remove(key);
+            string sound;
+            if (Advanced.TryGetValue("LARP_XMA_PRIORITY",out sound) && (sound ?? "").Trim() == "2") changed |= Advanced.Remove("LARP_XMA_PRIORITY");
+            return changed;
+        }
         internal static readonly KeyValuePair<string,string>[] AddedDefaults = {
             new KeyValuePair<string,string>("LARP_DSTORAGE_ORDER","oldest"),
             new KeyValuePair<string,string>("LARP_INFLATE","fast"),
@@ -501,12 +595,9 @@ namespace Liveleek {
             CheckUpdates = true; SkippedUpdate = "";
             StreamBudget = "Profile default"; CardBudget = "Automatic";
             Warmup = "Selective"; MipEviction = "Least recently used";
-            TexturePressure = true; DlssPreset = "M"; RayReconstruction = false;
+            TexturePressure = true; DlssPreset = Install.AutomaticPreset; RayReconstruction = false;
             ModsEnabled = true; ModProfile = "";
-            Advanced = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase) {
-                {"LARP_KEEP_USED","1"}, {"LARP_QUAD_NO_WAIT","1"},
-                {"LARP_XMA_PRIORITY","2"}
-            };
+            Advanced = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
             foreach (var pair in AddedDefaults) Advanced[pair.Key] = pair.Value;
         }
     }
@@ -517,26 +608,12 @@ namespace Liveleek {
     }
 
     internal sealed partial class Install {
-        /// Pictures shown for each of the title's frames: frame generation's multiplier (FSR's
-        /// generator makes one picture, so 2x at most), 1 without it or without an upscaler.
+        /// Pictures shown for each of the title's frames: frame generation's multiplier (FSR and
+        /// DittoSR make one picture, so 2x at most), 1 without it or without an upscaler.
         internal static int Multiplier(Profile p) {
-            if (p.Upscaler == "off" || String.IsNullOrEmpty(p.FrameGen) || p.FrameGen == "off") return 1;
-            int m;
-            if (!Int32.TryParse(p.FrameGen.TrimEnd('x','X'),out m) || m < 2) return 1;
-            return p.Generator == "fsr" ? Math.Min(m,2) : m;
-        }
-        /// LARP_HOST_FRAME_RATE: LARP's frame clock paces the title's own frames, and frame
-        /// generation multiplies what is shown on top of them. With a frame-rate limit the title is
-        /// paced at the limit over the multiplier (165 fps with 4x: 41), never above the pacing
-        /// target; without one, the pacing target as before ("Automatic": the title's own).
-        internal static string HostRate(Profile p) {
-            int pace = 0;
-            bool paced = p.Refresh != "Automatic" && Int32.TryParse(p.Refresh,out pace);
-            int max;
-            if (String.IsNullOrEmpty(p.MaxFps) || p.MaxFps == "Off" || !Int32.TryParse(p.MaxFps,out max)) return paced ? pace.ToString() : "";
-            int title = Math.Max(1,max / Multiplier(p));
-            if (paced) title = Math.Min(title,pace);
-            return title.ToString();
+            int m = FactorOf(p.FrameGen);
+            if (p.Upscaler == "off") return 1;
+            return p.Generator == "fsr" || p.Generator == "ditto" ? Math.Min(m,2) : m;
         }
     }
 
@@ -595,11 +672,11 @@ namespace Liveleek {
         private static readonly HashSet<string> Assigned = new HashSet<string>(new[]{
             "LARP_GAME_DIR", "LARP_CACHE_DIR", "LARP_PIPELINE_CACHE_DIR", "LARP_DATA_DIR",
             "LARP_SHADER_REPLACE", "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_SDL_PATH",
-            "LARP_HOST_FRAME_RATE", "LARP_NO_RT", "LARP_RESOLUTION", "LARP_FRAME_RATE",
+            "LARP_NO_RT", "LARP_RESOLUTION", "LARP_FRAME_RATE",
             "LARP_UPSCALER", "LARP_UPSCALER_SCALE", "LARP_FRAME_GENERATION", "LARP_FRAME_GENERATOR",
             "LARP_DISPLAY_MODE", "LARP_CONTROLS_INI", "LARP_WARM", "LARP_KEPT_ORDER",
             "LARP_TEXTURE_PRESSURE", "LARP_DLSS_PRESET", "LARP_RAY_RECONSTRUCTION",
-            "LARP_MOD_PROFILE"
+            "LARP_MOD_PROFILE", ScreenKey
         }, StringComparer.OrdinalIgnoreCase);
 
         internal Install(string root) {
@@ -626,33 +703,142 @@ namespace Liveleek {
             string sibling = Path.GetFullPath(Path.Combine(start, "..", "Larp"));
             return File.Exists(Path.Combine(sibling,"bin","larp.exe")) ? sibling : start;
         }
+        /// The profile as it was before 1.3.58 cleaned it (Profile.Renew).
+        internal string BeforeCleaning { get { return Saved+".before-1.3.58"; } }
         internal Profile Read() {
+            using (Alone(false)) return ReadAlone();
+        }
+        Profile ReadAlone() {
+            // A file that comes later is not from this window (Unchanged).
+            known = "";
             if (File.Exists(Saved)) {
-                var p = new JsonCodec().Deserialize<Profile>(File.ReadAllText(Saved));
-                if (p == null) throw new InvalidDataException("Liveleek settings are empty.");
-                p.Advanced = new Dictionary<string,string>(p.Advanced ?? new Dictionary<string,string>(), StringComparer.OrdinalIgnoreCase);
-                if (p.DefaultsAdded < Profile.AddedDefaultsSet) {
-                    foreach (var pair in Profile.AddedDefaults)
-                        if (!p.Advanced.ContainsKey(pair.Key)) p.Advanced[pair.Key] = pair.Value;
-                    p.DefaultsAdded = Profile.AddedDefaultsSet;
+                // Not read, whatever it holds is not what this window goes by.
+                string text = File.ReadAllText(Saved); known = text;
+                var p = Parse(text,"Liveleek settings are empty.",out bool renewed);
+                if (renewed) {
+                    // Cleaned in the file too, with the file as it was kept beside it. Not written
+                    // (a folder that is read only, or another window that has the turn), it is cleaned again
+                    // at the next start.
+                    if (turn != null) try {
+                        if (!File.Exists(BeforeCleaning)) File.Copy(Saved,BeforeCleaning);
+                        string cleaned = new JsonCodec().Serialize(p);
+                        Write(Saved,cleaned); known = cleaned;
+                    } catch (IOException) { } catch (UnauthorizedAccessException) { }
                 }
                 return p;
             }
             var initial = new Profile();
-            initial.DefaultsAdded = Profile.AddedDefaultsSet;
+            initial.DefaultsAdded = Profile.CleanedSet;
             string hint = Path.Combine(Root,"game-dir.txt");
             if (File.Exists(hint)) initial.Game = File.ReadAllText(hint).Trim();
             if (!File.Exists(Path.Combine(Root,"bin","dlss","nvngx_dlss.dll"))) { initial.Upscaler="off"; initial.FrameGen="off"; }
             if (Directory.Exists(Path.Combine(Root,"cache","pipelines-1056"))) initial.Pipelines = "cache/pipelines-1056";
             return initial;
         }
-        internal void Save(Profile p) { Write(Saved,new JsonCodec().Serialize(p),Saved+".bak"); }
+        /// What liveleek.json held when this window last read or wrote it; null before that.
+        string known;
+        /// Set when the profile was read anew because of another window: the page shown is out of date.
+        internal bool Reread;
+        internal const string ChangedElsewhere = "Another Liveleek window or program has changed the settings. They were loaded again and nothing was saved. Make your change once more.";
+        /// While it is held, no other launcher on this folder reads or writes the profile: comparing it
+        /// and writing it are one step then. Windows ends the hold with the process, and removes the file,
+        /// and one that was left by a power cut holds nothing. Nobody waits longer than a moment: reading
+        /// goes on without it then, and `write` is refused, because the other one may be about to write.
+        internal IDisposable Alone(bool write) {
+            System.Threading.Monitor.Enter(turnGate);
+            bool busy = false;
+            if (turnDepth++ == 0) {
+                var waited = Stopwatch.StartNew();
+                while (true) {
+                    try { turn = new FileStream(Saved+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose); busy = false; break; }
+                    // Where no file can be made, the profile cannot be written either, and that says so.
+                    catch (DirectoryNotFoundException) { break; } catch (UnauthorizedAccessException) { busy = false; } catch (IOException e) { busy = (e.HResult & 0xFFFF) == 32; }
+                    if (waited.ElapsedMilliseconds >= TurnWait) break;
+                    System.Threading.Thread.Sleep(5);
+                }
+            }
+            var held = new Turn { Of=this };
+            if (busy && write) { held.Dispose(); throw new InvalidOperationException(SavingElsewhere); }
+            return held;
+        }
+        internal const int TurnWait = 1000;
+        internal const string SavingElsewhere = "Another Liveleek window is saving the settings just now, so nothing was saved here. Try again. If it happens again, close the other window.";
+        readonly object turnGate = new object();
+        int turnDepth;
+        FileStream turn;
+        sealed class Turn : IDisposable {
+            internal Install Of;
+            public void Dispose() {
+                var of = Of; Of = null;
+                if (of == null) return;
+                if (--of.turnDepth == 0 && of.turn != null) { of.turn.Dispose(); of.turn = null; }
+                System.Threading.Monitor.Exit(of.turnGate);
+            }
+        }
+        /// Two launchers on one folder must not undo each other's changes. Whatever else wrote the file
+        /// is taken into `p`, and nothing is saved.
+        internal void Unchanged(Profile p) {
+            if (known == null || !File.Exists(Saved)) return;
+            string text = File.ReadAllText(Saved);
+            if (text == known) return;
+            Profile theirs;
+            // Damaged meanwhile: kept beside it, and this window's settings are the ones that are left.
+            try { theirs = Parse(text,"",out _); } catch (Exception e) when (Damage(e)) { KeepUnread(); known = text; return; }
+            foreach (var one in typeof(Profile).GetProperties())
+                if (one.CanWrite && !Attribute.IsDefined(one,typeof(System.Text.Json.Serialization.JsonIgnoreAttribute))) one.SetValue(p,one.GetValue(theirs));
+            known = text; Reread = true;
+            throw new InvalidOperationException(ChangedElsewhere);
+        }
+        internal void Save(Profile p) {
+            using (Alone(true)) {
+                Unchanged(p);
+                string text = new JsonCodec().Serialize(p);
+                Write(Saved,text,Saved+".bak"); known = text;
+            }
+        }
+        /// The file as it was before a change that failed; null: there was none.
+        internal void PutBack(string text) { if (text == null) File.Delete(Saved); else Write(Saved,text); known = text; }
+        /// One name can be there twice in different case after an edit by hand: the last one counts, as
+        /// with a name that is there twice in the same case.
+        static Profile Parse(string text,string empty,out bool renewed) {
+            var p = new JsonCodec().Deserialize<Profile>(text);
+            if (p == null) throw new InvalidDataException(empty);
+            var entries = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var one in p.Advanced ?? new Dictionary<string,string>()) entries[one.Key] = one.Value;
+            p.Advanced = entries; renewed = p.Renew(text);
+            return p;
+        }
+        static bool Damage(Exception e) { return e is System.Text.Json.JsonException || e is InvalidDataException || e is ArgumentException || e is InvalidOperationException; }
+        /// Copies a profile that cannot be read under another name before anything is saved in its place.
+        /// The name of the copy; null if there is none.
+        internal string KeepUnread() {
+            try {
+                string text = File.ReadAllText(Saved);
+                foreach (string old in Directory.GetFiles(Root,Path.GetFileName(Saved)+".unreadable-*")) if (File.ReadAllText(old) == text) return Path.GetFileName(old);
+                string copy = Saved+".unreadable-"+DateTime.Now.ToString("yyyyMMdd-HHmmss",System.Globalization.CultureInfo.InvariantCulture), free = copy;
+                for (int n = 2; File.Exists(free); n++) free = copy+"-"+n;
+                File.Copy(Saved,free); return Path.GetFileName(free);
+            } catch (IOException) { return null; } catch (UnauthorizedAccessException) { return null; }
+        }
+        /// The profile a start goes by, whatever state the file is in, and what to tell about it.
+        internal Profile Load(out string notice) {
+            notice = null;
+            try { return Read(); }
+            catch (Exception error) {
+                string kept = Damage(error) ? KeepUnread() : null, said = kept == null ? "" : " The damaged file is kept as "+kept+".";
+                if (HasBackup) {
+                    try { var p = ReadBackup(); FromBackup = true; notice = (Damage(error) ? "Loaded the previous profile because the saved profile is damaged." : "Loaded the previous profile because the saved profile could not be read.")+said; return p; }
+                    catch (Exception again) when (Damage(again) || again is IOException || again is UnauthorizedAccessException) { }
+                }
+                notice = "Could not load the saved profile. "+error.Message+said;
+                return new Profile();
+            }
+        }
+        /// Load had to take the backup.
+        internal bool FromBackup;
         internal bool HasBackup { get { return File.Exists(Saved+".bak"); } }
         internal Profile ReadBackup() {
-            var p=new JsonCodec().Deserialize<Profile>(File.ReadAllText(Saved+".bak"));
-            if(p==null) throw new InvalidDataException("The previous profile is empty.");
-            p.Advanced=new Dictionary<string,string>(p.Advanced ?? new Dictionary<string,string>(),StringComparer.OrdinalIgnoreCase);
-            return p;
+            return Parse(File.ReadAllText(Saved+".bak"),"The previous profile is empty.",out _);
         }
         internal static void Write(string file,string value,string backup=null) {
             Directory.CreateDirectory(Path.GetDirectoryName(file));
@@ -661,6 +847,9 @@ namespace Liveleek {
                 File.WriteAllText(tmp,value,Utf8);
                 if (File.Exists(file)) File.Replace(tmp,file,backup);
                 else File.Move(tmp,file);
+            } catch (UnauthorizedAccessException e) {
+                // Windows names the file written first, which nobody knows, and gives no advice.
+                throw new UnauthorizedAccessException("Not saved: Windows does not let Liveleek write "+file+". In the Properties of the file and of its folder, take off Read-only and allow writing under Security, or move Liveleek to a folder of your own.",e);
             } finally { if (File.Exists(tmp)) File.Delete(tmp); }
         }
         internal string Full(string setting) {
@@ -703,33 +892,40 @@ namespace Liveleek {
         internal string Check(Profile p) {
             if (!File.Exists(Runtime)) return "LARP runtime missing. Add bin\\larp.exe to this folder.";
             string exe = GameExe(p);
-            if (exe.Length == 0 || !File.Exists(exe)) return "Choose your game folder in Files.";
+            if (exe.Length == 0 || !File.Exists(exe)) return "Choose your game folder in Game files.";
             if (!Directory.Exists(Shaders) || !Directory.EnumerateFiles(Shaders,"*.dxil").Any()) return "Replacement shaders missing from bin\\shader-replace.";
-            if (p.Upscaler == "dlss" && !File.Exists(Path.Combine(Full(p.Dlss),"nvngx_dlss.dll"))) return "DLSS selected. Choose its DLL folder in Files or use another upscaler.";
-            if (p.FrameGen != "off" && p.Generator == "dlss" && !File.Exists(Path.Combine(Full(p.Dlss),"nvngx_dlssg.dll"))) return "DLSS frame generation selected. Choose its DLL folder in Files.";
+            if (p.Upscaler == "dlss" && !File.Exists(Path.Combine(Full(p.Dlss),"nvngx_dlss.dll"))) return "DLSS selected. Choose its DLL folder in Game files or use another upscaler.";
+            if (p.FrameGen != "off" && p.Generator == "dlss" && !File.Exists(Path.Combine(Full(p.Dlss),"nvngx_dlssg.dll"))) return "DLSS frame generation selected. Choose its DLL folder in Game files.";
             if (p.Console != "series-x" && p.Console != "series-s") return "Choose a Series X or Series S profile.";
-            int hz;
-            if (p.Refresh != "Automatic" && (!Int32.TryParse(p.Refresh,out hz) || hz < 24 || hz > 500)) return "Pacing target must be 24â€“500 Hz or Automatic.";
-            int fps;
-            if (!String.IsNullOrEmpty(p.MaxFps) && p.MaxFps != "Off" && (!Int32.TryParse(p.MaxFps,out fps) || fps < 24 || fps > 1000)) return "Frame-rate limit must be 24â€“1000 fps or Off.";
             if (!Regex.IsMatch(Output(p) ?? "", @"^\d{3,5}x\d{3,5}$")) return "Enter a valid output resolution.";
             foreach (string budget in new[]{Stream(p),p.CardBudget}) {
                 int mb;
-                if (budget != "Automatic" && (!Int32.TryParse(budget,out mb) || mb < 256 || mb > 65536)) return "Memory budgets must be 256â€“65,536 MiB or Automatic.";
+                if (budget != "Automatic" && (!Int32.TryParse(budget,out mb) || mb < 256 || mb > 65536)) return "Memory budgets must be 256 to 65,536 MiB or Automatic.";
             }
             string cache = Cache(p).TrimEnd('\\','/');
             string pipes = Pipelines(p).TrimEnd('\\','/');
             string data = Data(p).TrimEnd('\\','/');
             if (Inside(data,cache) || Inside(data,pipes) || Inside(cache,data) || Inside(pipes,data)) return "Keep save data separate from cache folders.";
+            // A run of the benchmark itself is given its copy in there (BenchmarkRun.Changed).
+            string run;
+            if (AmongRuns(data) && !(p.Advanced.TryGetValue("LARP_BENCHMARK",out run) && Inside(data,run))) return InRuns;
             return null;
         }
+        internal const string InRuns = "Choose another folder for saves and settings in Game files: the benchmark clears its own folder.";
+        /// Whether a data folder lies where the benchmark puts its copies, and removes them again, or is
+        /// the save it downloaded (this Liveleek's or another's, also through a link).
+        internal bool AmongRuns(string data) { return Inside(data.TrimEnd('\\','/'),BenchmarkRun.Root(this)) || BenchmarkSave.Holds(this,data); }
         static bool Inside(string item,string root) {
             return item.Equals(root,StringComparison.OrdinalIgnoreCase) || item.StartsWith(root+"\\",StringComparison.OrdinalIgnoreCase);
         }
         internal ProcessStartInfo StartInfo(Profile p) {
             string failure = Check(p);
             if (failure != null) throw new InvalidOperationException(failure);
-            foreach (string d in new[]{Cache(p),Pipelines(p),Data(p),Logs(p),Temp(p)}) Directory.CreateDirectory(d);
+            foreach (var (what,d) in new[]{("Shader cache",Cache(p)),("Pipeline cache",Pipelines(p)),("Saves and settings",Data(p)),("Logs",Logs(p)),("Temporary files",Temp(p))})
+                try { Directory.CreateDirectory(d); }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is NotSupportedException) {
+                    throw new InvalidOperationException("The folder \""+what+"\" cannot be used: "+d+". Choose another under Game files, or allow writing to it.");
+                }
             var args = new List<string>{"run",GameExe(p),"--execute","--console",p.Console};
             if (Stream(p) != "Automatic") { args.Add("--stream-budget"); args.Add(Stream(p)); }
             if (p.CardBudget != "Automatic") { args.Add("--card-budget"); args.Add(p.CardBudget); }
@@ -738,17 +934,19 @@ namespace Liveleek {
                 RedirectStandardOutput=true, RedirectStandardError=true
             };
             foreach (var pair in p.Advanced) {
+                // A player name the runtime would refuse is not passed on (it would show Player).
                 if (Regex.IsMatch(pair.Key, @"^LARP_[A-Z0-9_]+$") && !Managed(pair.Key))
-                    Set(start,pair.Key,pair.Value);
+                    Set(start,pair.Key,pair.Key.Equals(Launcher.NameKey,StringComparison.OrdinalIgnoreCase) ? Launcher.UsableName(pair.Value) : pair.Value);
             }
             Set(start,"LARP_GAME_DIR",Path.GetDirectoryName(GameExe(p)));
             Set(start,"LARP_CACHE_DIR",Cache(p)); Set(start,"LARP_PIPELINE_CACHE_DIR",Pipelines(p)); Set(start,"LARP_DATA_DIR",Data(p));
             Set(start,"LARP_SHADER_REPLACE",Shaders); Set(start,"LARP_DLSS_PATH",Full(p.Dlss)); Set(start,"LARP_FSR_PATH",Full(p.Fsr)); Set(start,"LARP_SDL_PATH",Bin);
-            Set(start,"LARP_HOST_FRAME_RATE",HostRate(p));
+            var plan = Plan(p);
+            Set(start,LimitKey,plan.Cap); Set(start,ScreenKey,ScreenName(p));
             Set(start,"LARP_NO_RT",p.RayTracing ? "0" : "1"); Set(start,"LARP_RESOLUTION",Output(p));
             Set(start,"LARP_FRAME_RATE",p.TitleCap=="Title default" ? "" : p.TitleCap);
             Set(start,"LARP_UPSCALER",p.Upscaler); Set(start,"LARP_UPSCALER_SCALE",Scale(p.Quality));
-            Set(start,"LARP_FRAME_GENERATION",p.FrameGen); Set(start,"LARP_FRAME_GENERATOR",p.Generator); Set(start,"LARP_DISPLAY_MODE",p.Display);
+            Set(start,"LARP_FRAME_GENERATION",plan.FrameGen); Set(start,"LARP_FRAME_GENERATOR",p.Generator); Set(start,"LARP_DISPLAY_MODE",p.Display);
             Set(start,"LARP_CONTROLS_INI",ControlFile(p));
             Set(start,"LARP_WARM",p.Warmup=="Full warmup" ? "0" : p.Warmup=="Report only" ? "report" : "used");
             Set(start,"LARP_KEPT_ORDER",p.MipEviction switch {
@@ -757,14 +955,23 @@ namespace Liveleek {
                 "Least recently used" => "0",
                 _ => "report"
             });
-            Set(start,"LARP_TEXTURE_PRESSURE",p.TexturePressure ? "on" : "off");
-            Set(start,"LARP_DLSS_PRESET",String.IsNullOrWhiteSpace(p.DlssPreset) ? "M" : p.DlssPreset.Trim());
+            Set(start,"LARP_TEXTURE_PRESSURE",p.TextureBrake switch { "Automatic" => "auto", "On" => "on", _ => "off" });
+            Set(start,"LARP_DLSS_PRESET",Preset(p));
             Set(start,"LARP_RAY_RECONSTRUCTION",p.RayReconstruction ? "1" : "0");
             if (p.DiagnosticMode) { Set(start,"LARP_D3D12_DRED","1"); Set(start,"LARP_HITCH_LOG","1"); }
-            if (p.SmallVramMargin) Set(start,"LARP_VRAM_MARGIN_MB","small");
+            if (p.SmallVramMargin) Set(start,"LARP_VRAM_MARGIN_MB",VramMargin());
+            // Switched on in the game's own file (its F10 menu can do that too): the threads it is
+            // safe with. The launcher itself refuses to save the pair (RefuseSetting).
+            if (ThreadsLowered(p)) Set(start,ThreadsKey,AsyncThreads.ToString());
+            // The runtime keeps asynchronous compute off unless told: the game's own setting is not enough.
+            if (AsyncCompute(p) && !p.Advanced.ContainsKey(AsyncComputeSwitch)) Set(start,AsyncComputeSwitch,"1");
             string mods = new ModStore(Root).LiveFor(p.ModProfile);
             Set(start,"LARP_MOD_PROFILE",p.ModsEnabled ? mods : null);
             if (!p.ModsEnabled) Set(start,"LARP_NO_MODS","1"); else if (mods != null) Set(start,"LARP_NO_MODS",null);
+            // 1.3.58: the player name, for the profile's mods that read theirs from a variable.
+            string playerName;
+            if (p.ModsEnabled && mods != null && p.NameInMods && p.Advanced.TryGetValue(Launcher.NameKey,out playerName))
+                foreach (var pair in ModNames.Environment(new ModStore(Root).Profiles().FirstOrDefault(x => x.Id == p.ModProfile),playerName)) Set(start,pair.Key,pair.Value);
             if (!start.EnvironmentVariables.ContainsKey("LARP_LOG") || String.IsNullOrWhiteSpace(start.EnvironmentVariables["LARP_LOG"])) Set(start,"LARP_LOG","info");
             Set(start,"TEMP",Temp(p)); Set(start,"TMP",Temp(p));
             return start;

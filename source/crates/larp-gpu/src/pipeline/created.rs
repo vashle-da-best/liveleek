@@ -42,8 +42,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
-use std::sync::{Arc, Mutex, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -508,8 +509,36 @@ fn write_records<'a>(
     Ok(whole)
 }
 
+#[cfg(test)]
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    append_placed(path, whole, shaders).map(|(whole, _)| whole)
+}
+
+/// Appends the containers of `shaders` at `whole` of the store at `path`: the
+/// store's length then, and where it holds each container, as the offset of
+/// its record's length word ([`Stored::read`] takes it so).
+///
+/// A container not written yet is in memory (`super::bytes`: it is let go
+/// only once the store has it). One whose bytes cannot be had all the same
+/// (the store it was in was replaced since) is left out of the write, so
+/// that no record holds bytes other than its container's.
+fn append_placed(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<(u64, Vec<(Arc<Shader>, u64)>)> {
+    // Each held over the write, by a reference of its own.
+    let bodies: Vec<(&Arc<Shader>, Arc<[u8]>)> =
+        shaders.iter().filter_map(|shader| Some((shader, shader.original()?))).collect();
+    let end = append(path, whole, SHADERS_TAG, bodies.iter().map(|(_, bytes)| &**bytes))?;
+    // As `write_records` places them: behind the tag in a new file.
+    let mut at = if whole == 0 { SHADERS_TAG.len() as u64 } else { whole };
+    let places = bodies
+        .iter()
+        .map(|&(shader, ref bytes)| {
+            let place = at;
+            at += 4 + bytes.len() as u64;
+            (Arc::clone(shader), place)
+        })
+        .collect();
+    debug_assert_eq!(at, end);
+    Ok((end, places))
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -521,7 +550,132 @@ pub(crate) fn save() -> Option<io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    save_to(dir, &mut disk, &NOTED, append_shaders)
+    save_to(dir, &mut disk, &NOTED, |path, whole, shaders| {
+        let (whole, places) = append_placed(path, whole, shaders)?;
+        // Written and synced (`append`): the store gives these back from here
+        // on, so their bytes need not stay in memory (`super::bytes::stored`).
+        for (shader, place) in places {
+            super::bytes::stored(&shader, place);
+        }
+        Ok(whole)
+    })
+}
+
+/// The run's store of containers as shader bytes are read back from it
+/// (`super::bytes::original`): `created-shaders.bin` of the cache folder.
+///
+/// Read with plain positioned reads on one handle that shares everything, not
+/// through a mapping: a mapping held for the run would stop the saves from
+/// writing the file (`open_at` sets its length), and the start's own mapping
+/// of it (`Catalog`) allows other readers only.
+pub(crate) struct Stored {
+    path: PathBuf,
+    file: Mutex<Option<Arc<File>>>,
+    /// What the last walk of the whole file found ([`Stored::rescan`]): the
+    /// file's length then, and every container's place by its full hash.
+    walked: Mutex<Option<(u64, HashMap<[u8; 32], u64>)>>,
+    /// How many times this file was walked.
+    walks: AtomicU64,
+}
+
+/// The store of this run's cache folder; `None` without one.
+pub(crate) fn stored() -> Option<&'static Stored> {
+    static STORED: OnceLock<Stored> = OnceLock::new();
+    let dir = super::blobs::dir()?;
+    Some(STORED.get_or_init(|| Stored::at(dir.join(SHADERS_FILE))))
+}
+
+/// Fills `bytes` from `at` of `file`, whatever other readers of the handle do.
+fn read_exact_at(file: &File, mut bytes: &mut [u8], mut at: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !bytes.is_empty() {
+        match file.seek_read(bytes, at) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => {
+                bytes = &mut bytes[count..];
+                at += count as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+impl Stored {
+    pub(crate) fn at(path: PathBuf) -> Stored {
+        Stored { path, file: Mutex::new(None), walked: Mutex::new(None), walks: AtomicU64::new(0) }
+    }
+
+    /// The handle every read shares, opened on first use.
+    fn handle(&self) -> io::Result<Arc<File>> {
+        let mut slot = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = &*slot {
+            return Ok(Arc::clone(file));
+        }
+        let file = Arc::new(File::open(&self.path)?);
+        *slot = Some(Arc::clone(&file));
+        Ok(file)
+    }
+
+    /// The container of `len` bytes whose record starts at `place`, if the
+    /// record's length word says `len` and its bytes hash to `full`.
+    fn record(&self, full: &[u8; 32], len: usize, place: u64) -> Option<Arc<[u8]>> {
+        let file = self.handle().ok()?;
+        let mut word = [0; 4];
+        read_exact_at(&file, &mut word, place).ok()?;
+        if u32::from_le_bytes(word) as usize != len {
+            return None;
+        }
+        let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, len).collect();
+        read_exact_at(&file, Arc::get_mut(&mut bytes)?, place + 4).ok()?;
+        (blake3::hash(&bytes).as_bytes() == full).then_some(bytes)
+    }
+
+    /// The container of `len` bytes that hashes to `full`, and where the
+    /// store has it: at `place` if the record there still is that container;
+    /// else wherever one walk of the whole file finds it (another instance
+    /// sharing the cache folder may have cut the file and written on).
+    /// `None` when the store no longer has it: nothing is ever returned that
+    /// does not hash to `full`.
+    pub(crate) fn read(&self, full: &[u8; 32], len: usize, place: u64) -> Option<(Arc<[u8]>, u64)> {
+        if let Some(bytes) = self.record(full, len, place) {
+            return Some((bytes, place));
+        }
+        // The handle may be of a file removed or replaced since: the path is
+        // opened anew, and the place tried once more before the file is walked.
+        let stale = self.file.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
+        if stale && let Some(bytes) = self.record(full, len, place) {
+            return Some((bytes, place));
+        }
+        let place = self.rescan(full)?;
+        Some((self.record(full, len, place)?, place))
+    }
+
+    /// Where a walk of the whole file finds the container hashing to `full`.
+    /// The file is walked once for each length it is found to have, however
+    /// many containers are asked for: a store that lost its records is not
+    /// read through again for every one of them.
+    fn rescan(&self, full: &[u8; 32]) -> Option<u64> {
+        let mut walked = self.walked.lock().unwrap_or_else(|e| e.into_inner());
+        let len = std::fs::metadata(&self.path).ok()?.len();
+        if walked.as_ref().is_none_or(|(at, _)| *at != len) {
+            self.walks.fetch_add(1, Ordering::Relaxed);
+            super::bytes::rescanned();
+            let mut places = HashMap::new();
+            walk_stored(&self.path, |hash, place| {
+                places.entry(*hash.as_bytes()).or_insert(place);
+            })
+            .ok()?;
+            tracing::info!(
+                path = %self.path.display(),
+                containers = places.len(),
+                "shader bytes: a container was not at its place in the store, the store was read through again"
+            );
+            *walked = Some((len, places));
+        }
+        walked.as_ref()?.1.get(full).copied()
+    }
 }
 
 fn save_to(
@@ -649,15 +803,25 @@ fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
 /// records advance the append boundary, even when a length was torn.
 fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
     let mut shaders = HashSet::new();
+    let whole = walk_stored(path, |hash, _| {
+        shaders.insert(hash.to_hex()[..16].to_owned());
+    })?;
+    Ok((shaders, whole))
+}
+
+/// Walks the store at `path`, hashing each container in place in the read
+/// buffer: `visit` gets each complete record's hash and the offset of its
+/// length word. The append boundary, 0 for a missing file or another tag.
+fn walk_stored(path: &Path, mut visit: impl FnMut(blake3::Hash, u64)) -> io::Result<u64> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((shaders, 0)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
     let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
     let mut tag = [0; SHADERS_TAG.len()];
     if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
-        return Ok((shaders, 0));
+        return Ok(0);
     }
     let mut whole = SHADERS_TAG.len() as u64;
     let mut length = [0; 4];
@@ -669,16 +833,16 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
             let bytes = reader.fill_buf()?;
             let count = left.min(bytes.len());
             if count == 0 {
-                return Ok((shaders, whole));
+                return Ok(whole);
             }
             hash.update(&bytes[..count]);
             reader.consume(count);
             left -= count;
         }
-        shaders.insert(hash.finalize().to_hex()[..16].to_owned());
+        visit(hash.finalize(), whole);
         whole += 4 + u64::from(len);
     }
-    Ok((shaders, whole))
+    Ok(whole)
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.
@@ -737,39 +901,44 @@ fn hex_u64(v: u64) -> [u8; 16] {
 
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>, u64);
+///
+/// Each entry: the container's full hash, its bytes, the offset of its
+/// record's length word in the bytes read, and its shader once resolved. The
+/// last field says whether those bytes are the run's own store
+/// ([`ListedShaders::of_store`]).
+pub(crate) struct ListedShaders<'a>(HashMap<u64, (blake3::Hash, &'a [u8], u64, Option<Arc<Shader>>)>, u64, bool);
 
 impl<'a> ListedShaders<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         if !bytes.starts_with(SHADERS_TAG) {
-            return Self(HashMap::new(), 0);
+            return Self(HashMap::new(), 0, false);
         }
         let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
         let mut whole = SHADERS_TAG.len();
         let mut containers = Vec::new();
         while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+            containers.push((whole as u64, container));
             whole += 4 + container.len();
-            containers.push(container);
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
         let mut entries = HashMap::with_capacity(containers.len());
         if containers.len() < 32 || threads <= 1 {
-            for container in containers {
+            for (place, container) in containers {
                 let full = blake3::hash(container);
-                entries.insert(short_hash(full), (full, container, None));
+                entries.insert(short_hash(full), (full, container, place, None));
             }
         } else {
             let chunk_size = containers.len().div_ceil(threads);
-            let hashed: Vec<Vec<(u64, blake3::Hash, &'a [u8])>> = std::thread::scope(|scope| {
+            let hashed: Vec<Vec<(u64, blake3::Hash, &'a [u8], u64)>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = containers
                     .chunks(chunk_size)
                     .map(|chunk| {
                         scope.spawn(move || {
                             chunk
                                 .iter()
-                                .map(|&container| {
+                                .map(|&(place, container)| {
                                     let full = blake3::hash(container);
-                                    (short_hash(full), full, container)
+                                    (short_hash(full), full, container, place)
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -781,12 +950,22 @@ impl<'a> ListedShaders<'a> {
                     .collect()
             });
             for chunk in hashed {
-                for (short, full, container) in chunk {
-                    entries.insert(short, (full, container, None));
+                for (short, full, container, place) in chunk {
+                    entries.insert(short, (full, container, place, None));
                 }
             }
         }
-        Self(entries, whole as u64)
+        Self(entries, whole as u64, false)
+    }
+
+    /// These bytes are the store of the run's cache folder, read whole: a
+    /// shader resolved from them is told its place there, which is what lets
+    /// its bytes go and reads them back ([`Stored::read`], `super::bytes`).
+    /// Not for bytes of any other file or buffer: their offsets say nothing
+    /// about the run's store.
+    pub(crate) fn of_store(mut self) -> Self {
+        self.2 = true;
+        self
     }
 
     pub(crate) fn whole(&self) -> u64 {
@@ -798,8 +977,9 @@ impl<'a> ListedShaders<'a> {
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
-        let (full, bytes, held) = self.0.get_mut(&short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        let placed = self.2;
+        let (full, bytes, place, held) = self.0.get_mut(&short)?;
+        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full, placed.then_some(*place))).clone())
     }
 
     #[cfg(test)]
@@ -866,11 +1046,43 @@ impl ShaderList {
     }
 }
 
-/// The keys of the graphics pipelines draws of earlier runs asked for.
+/// The keys of the graphics pipelines draws of earlier runs asked for, and with
+/// them [`STARTER`]'s.
 pub(crate) fn drawn() -> HashSet<String> {
-    super::blobs::dir()
+    let own = super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
-        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0);
+    let on = std::env::var("LARP_DRAWN_STARTER").map_or(true, |v| v.trim() != "0");
+    with_starter(own, on)
+}
+
+/// Pipelines drawn in ordinary play and test flights of ours, 16 bytes a key
+/// (`make::key_of`, the title's shaders and state alone: the same on every PC
+/// and in every version of ours). The driver takes 0.3 to 2 s to load a
+/// stored pipeline the first time (24 December 2026), so a player's second
+/// start stood still wherever something new came into view until a list of
+/// their own had grown. A key the title does not name is never made.
+const STARTER: &[u8] = include_bytes!("drawn-starter.bin");
+
+/// `own` with [`STARTER`] if `on`. Not without a list of the player's own: an
+/// empty one tells the warm that this is the first start, which makes every
+/// pipeline (`super::make::warm`).
+fn with_starter(mut own: HashSet<String>, on: bool) -> HashSet<String> {
+    if on && !own.is_empty() {
+        own.extend(STARTER.chunks_exact(16).map(|key| key.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    }
+    own
+}
+
+#[test]
+fn the_starter_list_joins_a_list_of_the_players_own_only() {
+    assert_eq!(STARTER.len() % 16, 0);
+    assert!(with_starter(HashSet::new(), true).is_empty(), "a first start stays one");
+    let own = || HashSet::from(["00000000000000000000000000000001".to_owned()]);
+    assert_eq!(with_starter(own(), false), own());
+    let both = with_starter(own(), true);
+    assert_eq!(both.len(), STARTER.len() / 16 + 1);
+    assert!(both.iter().all(|key| key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())));
 }
 
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
@@ -1106,6 +1318,11 @@ pub(crate) fn read_listed(
     let (bytes, shaders_fingerprint) = shaders?;
     let (list, list_fingerprint) = recipes?;
     let mut stored = ListedShaders::new(&bytes);
+    // Only the run's own store gives bytes back later (`stored`): a list read
+    // from any other folder resolves its shaders as before, bytes in memory.
+    if super::blobs::dir().is_some_and(|own| own == dir) {
+        stored = stored.of_store();
+    }
     let shaders_whole = stored.whole();
     tracing::debug!(catalog_bytes = bytes.len() + list.len(), catalog_mapped = bytes.mapped() || list.mapped(),
         "pipelines: startup catalog backing");
@@ -1152,6 +1369,10 @@ mod registration_tests;
 #[cfg(test)]
 #[path = "created/retry_tests.rs"]
 mod retry_tests;
+
+#[cfg(test)]
+#[path = "created/read_back_tests.rs"]
+mod read_back_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1756,12 +1977,12 @@ mod seed_tests {
     fn a_first_save_rereads_when_a_file_is_replaced_with_same_length_contents() {
         let a = super::super::shader("pixel", b"stored shader container A");
         let b = super::super::shader("pixel", b"stored shader container B");
-        assert_eq!(a.container.len(), b.container.len());
+        assert_eq!(a.container().len(), b.container().len());
         assert_ne!(a.hash, b.hash);
         for mode in ["renamed", "in-place", "in-place-same-mtime"] {
             let dir = temp_dir(&format!("replaced-{mode}"));
             let path = dir.join(SHADERS_FILE);
-            let seeded = file_of(SHADERS_TAG, &[&a.container], None);
+            let seeded = file_of(SHADERS_TAG, &[&a.container()], None);
             std::fs::write(&path, &seeded).unwrap();
             let seed = Mutex::new(None);
             assert!(seed_like_listed(&dir, &seed).unwrap());
@@ -1770,7 +1991,7 @@ mod seed_tests {
             // Untouched, the seed is trusted.
             assert!(disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}");
 
-            let replaced = file_of(SHADERS_TAG, &[&b.container], None);
+            let replaced = file_of(SHADERS_TAG, &[&b.container()], None);
             assert_eq!(replaced.len(), seeded.len());
             match mode {
                 "renamed" => {
@@ -1805,7 +2026,7 @@ mod seed_tests {
 
             let mut stored = Vec::new();
             visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            assert_eq!(stored, [b.container().to_vec(), a.container().to_vec()], "mode={mode}: A written again");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

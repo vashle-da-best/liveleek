@@ -18,19 +18,16 @@ namespace Liveleek {
             })));
             Row(rows,"SHA-256",checksum);
             var help=Label("Use the checksum published with the update. Liveleek closes while its files are replaced.",10,false,Theme.Muted);
-            help.AutoSize=true; help.MaximumSize=new Size(480,0);
+            help.AutoSize=true;
             Row(rows,"Before updating",help);
             var automatic=new DarkCheck { Text=profile.CheckUpdates?"Enabled":"Disabled", AccessibleName="Check for updates when Liveleek starts",
                 Checked=profile.CheckUpdates, AutoSize=true, Font=Theme.Font(8.75f), SwitchStyle=true };
-            automatic.CheckedChanged+=(s,e)=>Apply(()=>{ automatic.Text=automatic.Checked?"Enabled":"Disabled"; profile.CheckUpdates=automatic.Checked; profile.SkippedUpdate=""; Save(); });
-            Row(rows,"Check at start",automatic,Action("Check for updates",()=>Apply(()=>{
-                if(Running) throw new InvalidOperationException("Close the game before updating Liveleek.");
-                if(!AutoUpdate.CheckNow(DialogOwner,install,profile)) return;
-                if(webBackend) webCloseRequested=true;
-                else Close();
-            }),true));
+            automatic.CheckedChanged+=(s,e)=>Apply(()=>{ automatic.Text=automatic.Checked?"Enabled":"Disabled"; profile.CheckUpdates=automatic.Checked; profile.SkippedUpdate=""; profile.SkippedPre=""; Save(); });
+            Row(rows,"Check at start",automatic,Action("Check for updates",()=>Apply(LookForUpdates),true));
+            PreReleaseRow(rows);
             Row(rows,"",Action("Apply update",()=>Apply(()=>{
                 if(Running) throw new InvalidOperationException("Close the game before applying an update.");
+                if(path.Text.Trim().Length==0) throw new InvalidOperationException("Choose a Liveleek update ZIP.");
                 string zip=Path.GetFullPath(path.Text.Trim());
                 string hash=checksum.Text.Trim();
                 if(!File.Exists(zip)) throw new FileNotFoundException("Choose a Liveleek update ZIP.");

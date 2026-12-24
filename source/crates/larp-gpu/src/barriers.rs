@@ -1492,6 +1492,34 @@ fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
     })
 }
 
+/// The stages a barrier's sync names, each of the collective ones with those
+/// it stands for.
+fn stages(sync: u32) -> u32 {
+    const NON_PIXEL: u32 = 0x8 | SYNC_COMPUTE_SHADING | 0x100;
+    let mut all = sync;
+    for (collective, holds) in [
+        (SYNC_ALL, u32::MAX),
+        (SYNC_DRAW, 0x4 | 0x8 | 0x10 | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET),
+        (SYNC_ALL_SHADING, NON_PIXEL | 0x10 | 0x2000),
+        (0x2000, NON_PIXEL),
+    ] {
+        if sync & collective != 0 {
+            all |= holds;
+        }
+    }
+    all
+}
+
+/// Whether a barrier of sync `then`, recorded in a call of its own behind one of
+/// sync `first`, waits by it for work it does not name itself. In one call the
+/// two would have no order (the enhanced barriers' specification, on aliasing:
+/// barriers on different subresources have none), and the two resources may
+/// share memory (`crate::poolheap`).
+fn waits_through(first: [u32; 2], then: [u32; 2]) -> bool {
+    let waits = stages(then[0]);
+    stages(first[1]) & waits != 0 && stages(first[0]) & !waits != 0
+}
+
 impl Batch {
     pub(crate) fn is_empty(&self) -> bool {
         self.globals.is_empty() && self.textures.is_empty()
@@ -1530,7 +1558,17 @@ impl Batch {
                 || ordering_boundary(&self.globals, &self.textures)
                 || ordering_boundary(globals, textures)
                 || textures.iter().any(|b| {
-                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
+                    self.textures.iter().any(|a| {
+                        if a.resource == b.resource {
+                            subresources_overlap(a.sub, b.sub)
+                        } else {
+                            waits_through(a.sync, b.sync)
+                        }
+                    }) || self.globals.iter().any(|a| waits_through(a.sync, b.sync))
+                })
+                || globals.iter().any(|b| {
+                    let before = self.textures.iter().map(|a| a.sync).chain(self.globals.iter().map(|a| a.sync));
+                    before.into_iter().any(|a| waits_through(a, b.sync))
                 })
             {
                 return false;
@@ -3828,6 +3866,42 @@ mod tests {
         assert_eq!(ACCESS_RESOLVE_SOURCE, D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32);
         assert_eq!(ACCESS_SHADING_RATE_SOURCE, D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32);
         assert_eq!(BARRIER_FLAG_DISCARD, D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32);
+    }
+
+    /// The title's own calls in a row, on textures that may share memory: the
+    /// second waits by the first for work it does not name. In one call they
+    /// would have no order, so they stay two.
+    #[test]
+    fn a_barrier_that_waits_through_another_stays_behind_it() {
+        let of = |res: usize, sync: [u32; 2]| Texture {
+            sync,
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource: res as *mut core::ffi::c_void,
+            sub: [0, 1, 0, 1, 0, 1],
+            flags: 0,
+        };
+        let merged = |first: [u32; 2], then: [u32; 2]| {
+            let mut batch = Batch::default();
+            assert!(batch.try_merge_with(&[], &[of(0x1000, first)], true));
+            batch.try_merge_with(&[], &[of(0x2000, then)], true)
+        };
+        const PIXEL: u32 = 0x10;
+        for (first, then, one) in [
+            ([SYNC_COMPUTE_SHADING, PIXEL], [PIXEL, SYNC_RENDER_TARGET], false),
+            ([SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [PIXEL, SYNC_RENDER_TARGET], false),
+            ([SYNC_ALL, SYNC_COPY], [SYNC_COPY, PIXEL], false),
+            ([SYNC_RENDER_TARGET, SYNC_ALL], [SYNC_COMPUTE_SHADING, PIXEL], false),
+            // Both wait for the same work, or the second for all, or not for
+            // what the first held up.
+            ([SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], true),
+            ([SYNC_RENDER_TARGET, PIXEL], [SYNC_RENDER_TARGET, PIXEL], true),
+            ([SYNC_COMPUTE_SHADING, PIXEL], [SYNC_ALL, PIXEL], true),
+            ([SYNC_COMPUTE_SHADING, PIXEL], [SYNC_COPY, PIXEL], true),
+            ([SYNC_COMPUTE_SHADING, PIXEL], [SYNC_NONE, PIXEL], true),
+        ] {
+            assert_eq!(merged(first, then), one, "{first:x?} then {then:x?}");
+        }
     }
 
     #[test]

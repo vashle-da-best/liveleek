@@ -41,7 +41,7 @@ namespace Liveleek {
             public ZipArchiveEntry Source;
         }
         internal sealed class Result {
-            public int Updated;
+            public int Updated, Pruned;
             public string Version, Backup;
         }
         internal sealed class RuntimeConflict : InvalidOperationException {
@@ -241,7 +241,36 @@ namespace Liveleek {
                         Environment.NewLine+String.Join(Environment.NewLine,failed),failure);
                 throw;
             }
-            return new Result { Updated=applied.Count, Version=version, Backup=backupRoot };
+            return new Result { Updated=applied.Count, Version=version, Backup=backupRoot,
+                Pruned=PruneBackups(Path.GetDirectoryName(backupRoot),backupRoot) };
+        }
+
+        // Every update leaves a rollback folder and nothing removed one: 81 of them, 5.1 GB, had
+        // gathered in one install by 22 December 2026. After an update that succeeded, all but the
+        // newest KeptBackups go. Only folders with the exact name this file gives them, directly
+        // under the install, and never one that is a link. One that cannot be removed now is
+        // left for the next update.
+        internal const int KeptBackups=3;
+        const string BackupPrefix="liveleek-update-backup-";
+        internal static bool IsBackupName(string name) {
+            return name!=null && name.Length==BackupPrefix.Length+32 && name.StartsWith(BackupPrefix,StringComparison.Ordinal) &&
+                name.Skip(BackupPrefix.Length).All(c=>(c>='0' && c<='9') || (c>='a' && c<='f'));
+        }
+        internal static int PruneBackups(string root,string newest) {
+            int removed=0;
+            try {
+                var old=new DirectoryInfo(root).GetDirectories(BackupPrefix+"*",SearchOption.TopDirectoryOnly)
+                    .Where(folder=>IsBackupName(folder.Name) && (folder.Attributes & FileAttributes.ReparsePoint)==0)
+                    .OrderByDescending(folder=>String.Equals(folder.FullName,newest,StringComparison.OrdinalIgnoreCase) ? DateTime.MaxValue : folder.CreationTimeUtc)
+                    .Skip(KeptBackups).ToList();
+                foreach(var folder in old) {
+                    try { folder.Delete(true); removed++; }
+                    catch(IOException) { }
+                    catch(UnauthorizedAccessException) { }
+                }
+            } catch(IOException) { }
+            catch(UnauthorizedAccessException) { }
+            return removed;
         }
 
         static void Replace(Change change) {
@@ -259,7 +288,9 @@ namespace Liveleek {
         internal static string Summary(Result result) {
             return result.Updated==0 ? "Liveleek "+result.Version+" is already installed." :
                 "Updated to Liveleek "+result.Version+" ("+result.Updated+" package files)."+
-                Environment.NewLine+"Rollback files: "+result.Backup;
+                Environment.NewLine+"Rollback files: "+result.Backup+
+                (result.Pruned>0 ? Environment.NewLine+"Removed "+result.Pruned+" older rollback folder"+(result.Pruned==1?"":"s")+
+                    " (the newest "+KeptBackups+" are kept)." : "");
         }
     }
 }

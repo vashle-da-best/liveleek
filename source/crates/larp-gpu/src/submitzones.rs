@@ -13,10 +13,12 @@
 //! A reader of the trace finds the frames by "the title's present".
 //!
 //! 1.3.15.kangaroo: the same places and stages are also timed in every
-//! build (`LARP_PREP_ZONES`, default on; `0` off): per thread, a place's or
+//! build (`LARP_PREP_ZONES`; unset, on with `LARP_CPU_LINE`, the default, or
+//! `LARP_HITCH_LOG`; `0` off): per thread, a place's or
 //! stage's own time (not what is entered inside it) is added to its counter
 //! at each [`to`], [`enter`], [`submission`] and the end of what they
-//! opened, one clock read each. `crate::hitch` says, for a long frame, the
+//! opened, one clock read each. `crate::cpuline` says the largest with the
+//! frame line; `crate::hitch` says, for a long frame, the
 //! places that took more than their usual. The 1.3.14 run's 1% lows went
 //! with the submissions' "preparing" time (0.83 across 20 s windows), whose
 //! single frames reached 20-41 ms with nothing new made: this says where.
@@ -178,7 +180,32 @@ static TIMES_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 /// the frame line's "preparing" does not.
 static SETTLED_US: AtomicU64 = AtomicU64::new(0);
 
-/// Whether places are timed (`LARP_PREP_ZONES`; default off unless `LARP_HITCH_LOG` is enabled).
+/// `LARP_PREP_ZONES`'s value: its word, or else on where a line reads the
+/// times (`LARP_HITCH_LOG`, `LARP_CPU_LINE`).
+fn asked(value: Option<&str>, hitches: impl FnOnce() -> bool, cpu_line: impl FnOnce() -> bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => hitches() || cpu_line(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_places_are_timed_where_a_line_reads_them() {
+    for (value, hitches, cpu_line, timed) in [
+        (None, false, false, false),
+        (None, true, false, true),
+        (None, false, true, true),
+        (Some("what"), false, true, true),
+        (Some(" OFF "), true, true, false),
+        (Some("1"), false, false, true),
+    ] {
+        assert_eq!(asked(value, || hitches, || cpu_line), timed, "{value:?} {hitches} {cpu_line}");
+    }
+}
+
+/// Whether places are timed ([`asked`]).
 fn timing() -> bool {
     #[cfg(test)]
     {
@@ -188,14 +215,11 @@ fn timing() -> bool {
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = match std::env::var("LARP_PREP_ZONES")
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Ok("1" | "on" | "true" | "yes") => true,
-                Ok("0" | "off" | "false" | "no") => false,
-                _ => larp_core::switch::on("LARP_HITCH_LOG"),
-            };
+            let on = asked(
+                std::env::var("LARP_PREP_ZONES").ok().as_deref(),
+                || larp_core::switch::on("LARP_HITCH_LOG"),
+                crate::cpuline::on,
+            );
             tracing::info!(on, "submission stages: timed for the hitch lines (LARP_PREP_ZONES)");
             on
         })
@@ -228,6 +252,7 @@ fn switch(next: Option<Place>) -> Option<Place> {
     if let Some((place, since)) = was {
         let us = now.saturating_duration_since(since).as_micros() as u64;
         TIMES_US[place as usize].fetch_add(us, Ordering::Relaxed);
+        crate::cpuline::parts::stayed(place as usize, us);
         #[cfg(test)]
         HERE_US.with(|h| h[place as usize].set(h[place as usize].get() + us));
     }
@@ -247,7 +272,7 @@ pub(crate) fn times_us_here() -> [u64; PLACES] {
     HERE_US.with(|h| std::array::from_fn(|i| h[i].get()))
 }
 
-/// Each place's own time so far, microseconds (`crate::hitch`).
+/// Each place's own time so far, microseconds (`crate::hitch`, `crate::cpuline`).
 pub(crate) fn times_us() -> [u64; PLACES] {
     std::array::from_fn(|i| TIMES_US[i].load(Ordering::Relaxed))
 }

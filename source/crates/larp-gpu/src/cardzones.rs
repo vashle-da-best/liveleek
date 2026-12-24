@@ -94,6 +94,23 @@
 //! behind its last timestamp. That last is measured: one
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
+//!
+//! The title's lists do not read theirs back themselves (since 1.3.58):
+//! about 190 read-backs a frame of some 9 us each took 1.8 ms of the
+//! graphics queue and hid what a list boundary costs. One list of ours at
+//! the end of each submission does it for all of them ([`READ_BACK`],
+//! [`read_back`]), and only for lists that were sent: reading back a
+//! timestamp that was never taken can remove the device.
+//! `LARP_CARD_TIMES_RESOLVE=list` has each list read back its own, as before.
+//!
+//! Frame generation's own queues (its evaluation's, [`FG`], and the one its
+//! pictures are shown from, [`PRESENT`]) have sums of their own, printed
+//! apart and in no other queue's sum; what the graphics queue ran beside the
+//! evaluation is said by [`beside`].
+
+/// What the graphics queue runs beside frame generation.
+mod beside;
+pub(crate) use beside::Clock;
 
 use crate::host::HostList;
 use std::borrow::Cow;
@@ -103,7 +120,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12GraphicsCommandList, ID3D12QueryHeap,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandList, ID3D12GraphicsCommandList, ID3D12QueryHeap,
     ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -112,6 +129,61 @@ use windows::core::Interface;
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
+
+/// The queue frame generation's pictures are shown from
+/// (`Host::run_on_present_queue`), in this file's rows by queue.
+pub(crate) const PRESENT: usize = 2;
+/// Frame generation's own compute queue (`Host::run_on_fg_queue`).
+pub(crate) const FG: usize = 3;
+/// The queues that have rows here: the two host queues (`crate::queues`),
+/// then those two.
+const QUEUES: usize = 4;
+/// What a queue's kinds of work end in, in the report.
+const TAGS: [&str; QUEUES] = ["", " (compute queue)", " (present queue)", " (frame generation's queue)"];
+
+/// The list that reads the timestamps of a submission's lists back.
+pub(crate) const READ_BACK: &str = "layer: the lists' timestamps read back";
+
+/// Whether the lists' timestamps are read back by one list behind the
+/// submission ([`read_back`]) and not by each list (`LARP_CARD_TIMES_RESOLVE`:
+/// `behind`, the default, or `list`).
+pub(crate) fn behind_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    times() && *ON.get_or_init(|| larp_core::switch::word("LARP_CARD_TIMES_RESOLVE", &["behind", "list"]) != Some("list"))
+}
+
+/// Which `ExecuteCommandLists` calls of the graphics queue are counted
+/// ([`called`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Call {
+    /// A submission's last lists: the title's own call, or a part of it.
+    Title,
+    /// Lists of a submission up to a value write another queue may wait for.
+    Write,
+    /// Lists of the layer's own ahead of a submission.
+    Ahead,
+    /// Lists of a submission up to the first draws into a depth target, where
+    /// frame generation may start (`LARP_FG_WHEN=raster`).
+    Raster,
+    /// Frame generation's copies.
+    Copies,
+}
+
+const CALLS: [&str; 5] = [
+    "the title's (or a part of one)",
+    "ended early at a value write",
+    "the layer's own lists ahead of one",
+    "ended early for frame generation's start",
+    "frame generation's copies",
+];
+static CALLED: [AtomicU64; CALLS.len()] = [const { AtomicU64::new(0) }; CALLS.len()];
+
+/// Counts a call that sends lists to the graphics queue. With the sums on only.
+pub(crate) fn called(what: Call) {
+    if times() {
+        CALLED[what as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The mark behind the layer's answer to the title's upscaler dispatch
 /// ([`own`]; `crate::dlss`, `crate::fsr`): what the title records from
@@ -217,6 +289,9 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// The close left the read-back to a list behind the submission, which
+    /// has not been recorded yet ([`read_back`]).
+    unread: bool,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -243,7 +318,7 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.closed, m.probed, m.unread) = (false, 0, false, false);
     }
 }
 
@@ -348,11 +423,39 @@ pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
-    close_on(&list.list, &list.zones);
+    close_on(&list.list, &list.zones, !behind_lists());
 }
 
-/// [`close`] of `list`, whose marks are `zones`.
-fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+/// Records into `into`, a list that runs behind `lists` in their submission,
+/// the read-back of the timestamps they took. Only lists that are sent: a
+/// timestamp never taken must not be read. A list of them that is not named
+/// here lands nothing ([`landed_on`]).
+pub(crate) fn read_back(into: &ID3D12GraphicsCommandList, lists: &[&HostList]) {
+    for list in lists {
+        read_back_on(into, &list.zones);
+    }
+}
+
+fn read_back_on(into: &ID3D12GraphicsCommandList, zones: &OnList) {
+    let mut m = zones.marks();
+    // (Also a list sent again with nothing recorded since: its timestamps are
+    // taken again.)
+    if m.closed == 0 {
+        return;
+    }
+    let Some(stamps) = &m.stamps else {
+        return;
+    };
+    // SAFETY: an open list; the heap's first `closed` timestamps are taken by
+    // the list these marks are of, which runs ahead; the heap and the buffer
+    // live as long as that list, which is kept until its submission has run.
+    unsafe { into.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, m.closed as u32, &stamps.back, 0) };
+    m.unread = false;
+}
+
+/// [`close`] of `list`, whose marks are `zones`: with `here` it reads its
+/// timestamps back itself.
+fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList, here: bool) {
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
@@ -361,6 +464,12 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let Some(stamps) = &m.stamps else {
         return;
     };
+    if !here {
+        // SAFETY: an open list and its own heap.
+        unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count) };
+        (m.closed, m.probed, m.unread) = (count as usize + 1, false, true);
+        return;
+    }
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
@@ -375,7 +484,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
         }
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
     }
-    (m.closed, m.probed) = (count as usize + 1, probed);
+    (m.closed, m.probed, m.unread) = (count as usize + 1, probed, false);
 }
 
 /// A list's read-back of its timestamps is on the card behind its last
@@ -387,7 +496,7 @@ const PROBE_EVERY: u64 = 8;
 static PROBES: AtomicU64 = AtomicU64::new(0);
 
 /// What the measured read-backs took since the last report, per host queue.
-static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0 }) }; 2];
+static READ_BACKS: [Mutex<Sum>; QUEUES] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0 }) }; QUEUES];
 
 /// A list of the layer's own ([`layer`]), one recording of it: its one
 /// mark, the host queue that runs it, and where among its submission's
@@ -458,8 +567,9 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     let at = list.as_raw() as usize;
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
-            close_on(list, &layer.zones);
-            // (A send ahead goes to its queue right after its close.)
+            close_on(list, &layer.zones, true);
+            // (A send ahead goes to its queue right after its close, unless it
+            // is kept for one call with others: [`ahead_together`].)
             if layer.ahead
                 && times()
                 && let Some(host) = crate::host::host()
@@ -470,6 +580,31 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     });
 }
 
+/// The layer's own lists ahead of a submission go to the graphics queue in
+/// one call now: they are one submission, sent now, and not one each at
+/// their close.
+pub(crate) fn ahead_together(host: &crate::host::Host, lists: &[Option<ID3D12CommandList>]) {
+    if !times() {
+        return;
+    }
+    called(Call::Ahead);
+    let sent = Sending::now(host, crate::queues::GRAPHICS);
+    let named: Vec<usize> = lists.iter().flatten().map(|l| l.as_raw() as usize).collect();
+    LAYERS.with(|layers| together(&mut layers.borrow_mut(), &named, sent));
+}
+
+/// [`ahead_together`]: `sent` for those of `layers` that are ahead and among
+/// `named`. (A list has one address by both of its interfaces used here: the
+/// longer one only adds methods.)
+fn together(layers: &mut [Layer], named: &[usize], mut sent: Sending) {
+    let mut ours: Vec<&mut Layer> = layers.iter_mut().filter(|l| l.ahead && named.contains(&l.list)).collect();
+    // The waits put on the queue ahead of the call, which the first close took.
+    sent.behind = ours.iter().fold(sent.behind, |behind, l| behind | l.sent.behind);
+    for layer in &mut ours {
+        layer.sent = sent;
+    }
+}
+
 /// What a mark of the layer's own work under `name` is told from the one
 /// before it by ([`OnList::key`]).
 fn key(name: &'static str) -> u64 {
@@ -477,18 +612,20 @@ fn key(name: &'static str) -> u64 {
 }
 
 /// Marks a list its owner lands keeps ([`OwnerLanded`]): frame generation's
-/// take two.
-const OWNER_LANDED_MARKS: usize = 2;
+/// take three with `LARP_FG_VECTORS` and one for each picture, else fewer.
+const OWNER_LANDED_MARKS: usize = 8;
 
 /// The marks of a list of the layer's own that is no flight's (frame
-/// generation's, `crate::dlssfg`): its owner sends it to the graphics
-/// queue itself, and lands it once it knows the list has run. With the
+/// generation's, `crate::dlssfg`): its owner sends it to its queue
+/// itself, and lands it once it knows the list has run. With the
 /// sums on only; nothing otherwise.
 #[derive(Default)]
 pub(crate) struct OwnerLanded {
     zones: OnList,
     /// How the list was sent, a submission of its own.
     sent: Sending,
+    /// The queue it was sent to: a host queue, [`PRESENT`] or [`FG`].
+    queue: usize,
 }
 
 impl OwnerLanded {
@@ -536,15 +673,16 @@ impl OwnerLanded {
         marked(list, &self.zones, key, None, Cow::Borrowed(name));
     }
 
-    /// Before `list` is closed and sent to the graphics queue, behind
-    /// everything recorded into it: [`close`] for it, and how it is sent.
-    pub(crate) fn close(&mut self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList) {
+    /// Before `list` is closed and sent to `queue`, behind everything
+    /// recorded into it: [`close`] for it, and how it is sent.
+    pub(crate) fn close(&mut self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList, queue: usize) {
         if !times() {
             return;
         }
-        close_on(list, &self.zones);
+        close_on(list, &self.zones, true);
+        self.queue = queue;
         if self.zones.marks().closed != 0 {
-            self.sent = Sending::now(host, crate::queues::GRAPHICS);
+            self.sent = Sending::now(host, queue);
         }
     }
 
@@ -562,7 +700,7 @@ impl OwnerLanded {
         if !times() {
             return;
         }
-        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
+        landed_on(self.queue, &self.zones, self.sent);
         self.zones.reset();
     }
 }
@@ -577,7 +715,7 @@ pub(crate) const WAIT_FETCH: u8 = 4;
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
-static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+static WAITS: [AtomicU8; QUEUES] = [const { AtomicU8::new(0) }; QUEUES];
 
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
@@ -608,6 +746,10 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    /// How long the sending thread had stood for its lists to be translated,
+    /// and for which kind of thread ([`stood_for`]).
+    stood_us: u32,
+    stood_for: u8,
 }
 
 impl Sending {
@@ -618,14 +760,39 @@ impl Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            stood_us: 0,
+            stood_for: 0,
         }
     }
 }
 
 thread_local! {
+    /// How long this thread stood for the lists of the submission it is about
+    /// to prepare ([`stood_for`]), and for whom.
+    static STOOD: Cell<(u32, u8)> = const { Cell::new((0, 0)) };
+}
+
+/// This thread stood `us` until the lists of its submission were translated;
+/// the last of them by the lighting's helper (`helper`), or by a recording
+/// thread. Goes to the next submission this thread sends.
+pub(crate) fn stood_for(us: u32, helper: bool) {
+    if times() {
+        STOOD.set((us, 1 + u8::from(helper)));
+    }
+}
+
+/// Whom a submission stood for, for the report.
+const STOOD_FOR: [&str; 3] = [
+    "its thread did not stand for lists",
+    "its thread had stood for a recording thread",
+    "its thread had stood for the lighting's helper",
+];
+
+thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> =
+        const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, stood_us: 0, stood_for: 0 }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -636,7 +803,8 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
         return;
     }
     if SENT.get().submission == 0 {
-        SENT.set(Sending::now(host, queue));
+        let (stood_us, stood_for) = STOOD.take();
+        SENT.set(Sending { stood_us, stood_for, ..Sending::now(host, queue) });
     } else {
         // A wait put between a submission's sends holds lists inside it,
         // not the next submission.
@@ -717,12 +885,12 @@ struct Row {
 /// Host queue `queue`'s row, made at its first use; the profiler is told
 /// the clock's reading again every second.
 fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
-    static ROWS: [OnceLock<Option<Row>>; 2] = [const { OnceLock::new() }; 2];
+    static ROWS: [OnceLock<Option<Row>>; QUEUES] = [const { OnceLock::new() }; QUEUES];
     let host = crate::host::host()?;
     let row = ROWS[queue]
         .get_or_init(|| {
             let made = host.queue_clock(queue).and_then(|(now, hz)| {
-                let name = ["card: graphics queue", "card: compute queue"][queue];
+                let name = ["card: graphics queue", "card: compute queue", "card: present queue", "card: frame generation"][queue];
                 larp_tracy::CardRow::new(name, now as i64, (1e9 / hz.max(1) as f64) as f32)
             });
             if made.is_none() {
@@ -754,7 +922,8 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let m = zones.marks();
-    let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
+    // (Nor one whose timestamps nothing read back.)
+    let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1 && !m.unread) else {
         return;
     };
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
@@ -762,6 +931,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
         sum(queue, &m.marks, t);
+        beside::landed(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -812,7 +982,7 @@ struct Sum {
 }
 
 /// [`Sum`]s by mark name, per host queue.
-static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; QUEUES] = [const { Mutex::new(None) }; QUEUES];
 
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
@@ -853,8 +1023,8 @@ struct Spans {
 }
 
 /// [`Spans`] per host queue.
-static SPANS: [Mutex<Spans>; 2] =
-    [const { Mutex::new(Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 }) }; 2];
+static SPANS: [Mutex<Spans>; QUEUES] =
+    [const { Mutex::new(Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 }) }; QUEUES];
 
 /// The time on a host queue that no landed list's timestamps cover
 /// ([`between`]).
@@ -879,6 +1049,10 @@ struct Gaps {
     sent_lead: [Sum; 8],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
+    /// Of `unsent`, the stretches of over [`SENT_LATE_MS`], by whom the
+    /// sending thread had stood for ([`STOOD_FOR`]); and how long it had.
+    unsent_for: [Sum; 3],
+    stood: [Sum; 3],
     /// `inside` and `sent`, by the last kind of work before the stretch.
     after: std::collections::HashMap<String, Sum>,
 }
@@ -923,6 +1097,11 @@ fn between(queue: usize, late: u64) -> Gaps {
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
+                if cut - spans.reach > late {
+                    let whom = usize::from(s.sent.stood_for).min(2);
+                    gaps.unsent_for[whom].add(cut - spans.reach);
+                    gaps.stood[whom].add(u64::from(s.sent.stood_us));
+                }
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
@@ -957,7 +1136,9 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// graphics queue the three heaviest kinds of work that the time a list
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
-/// heaviest thirty.
+/// heaviest thirty. A second line names the title's own denoisers and the
+/// pass for Ray Reconstruction's guides, however little they took
+/// ([`WATCHED`]).
 pub(crate) fn report() {
     if !times() {
         return;
@@ -970,6 +1151,8 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    // The dry spells of over a millisecond, by whom the late thread stood for.
+    let mut unsent: Vec<String> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host_if_initialized()
             .and_then(|h| h.queue_clock(queue))
@@ -984,7 +1167,7 @@ pub(crate) fn report() {
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
-        let tag = ["", " (compute queue)"][queue];
+        let tag = TAGS[queue];
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
@@ -1004,6 +1187,16 @@ pub(crate) fn report() {
         gap(gaps.inside, format!("{BETWEEN}: lists of one submission{tag}"));
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
         gap(gaps.sent, format!("{BETWEEN}: a submission sent and not begun{tag}"));
+        for (whom, s) in gaps.unsent_for.into_iter().enumerate().filter(|(_, s)| s.stretches > 0) {
+            unsent.push(format!(
+                "{}{tag}: {:.3} ms in {:.2} stretches, the longest {:.2} ms, the thread had stood {:.2} ms on average",
+                STOOD_FOR[whom],
+                ms(s.ticks) / frames,
+                s.stretches as f64 / frames,
+                ms(s.longest),
+                gaps.stood[whom].ticks as f64 / 1e3 / s.stretches as f64,
+            ));
+        }
         for (behind, s) in gaps.sent_behind.into_iter().enumerate() {
             if s.stretches > 0 {
                 let (late, lead) = (gaps.sent_late[behind], gaps.sent_lead[behind]);
@@ -1036,6 +1229,24 @@ pub(crate) fn report() {
             }
         }
     }
+    // Frame generation's own two queues: in no other queue's sum.
+    let mut apart = [0.0; 2];
+    for queue in [PRESENT, FG] {
+        // (Their lists follow no work of the title's: no gaps are said.)
+        SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.clear();
+        std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
+        let sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+        let hz = crate::host::host_if_initialized().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        let (Some(sums), Some(hz)) = (sums, hz) else { continue };
+        let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        apart[queue - PRESENT] = sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames;
+        all.extend(sums.into_iter().map(|(name, s)| {
+            (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{}", TAGS[queue]))
+        }));
+    }
+    every_kind(&all, frames);
+    let watched = watched_times(&all);
+    let families = families(&all);
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
@@ -1046,7 +1257,8 @@ pub(crate) fn report() {
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
-         program where there is one), the heaviest thirty of {} as ms a frame: {}",
+         program where there is one), the heaviest thirty of {} as ms a frame: {}; the dispatches of programs that \
+         are variants of one, summed (name, programs, ms a frame): {}",
         queues[0].0,
         queues[0].1,
         queues[1].0,
@@ -1054,7 +1266,28 @@ pub(crate) fn report() {
         FULL.swap(0, Ordering::Relaxed) as f64 / frames,
         heaviest.join("; "),
         last_stage.len(),
-        draws.join("; ")
+        draws.join("; "),
+        families.join("; ")
+    );
+    let calls: Vec<String> = CALLS
+        .iter()
+        .zip(&CALLED)
+        .map(|(name, n)| format!("{name} {:.2}", n.swap(0, Ordering::Relaxed) as f64 / frames))
+        .collect();
+    tracing::info!(
+        "the card's time on frame generation's queues (LARP_CARD_TIMES), in no other queue's sum, per frame over {frames:.0} \
+         frames: its own {:.2} ms, the present queue {:.2} ms; calls that sent lists to the graphics queue a frame: {}; dry \
+         spells of over {SENT_LATE_MS} ms before a submission was sent: {}",
+        apart[FG - PRESENT],
+        apart[0],
+        calls.join(", "),
+        if unsent.is_empty() { "none".to_owned() } else { unsent.join("; ") },
+    );
+    beside::report(frames);
+    let guides = crate::rrguide::counted().unwrap_or("no Ray Reconstruction guides made".to_owned());
+    tracing::info!(
+        "the card's time of the title's own cleanup of its ray tracing (LARP_CARD_TIMES), each however small, as ms a \
+         frame over {frames:.0} frames (stretches a frame, the longest stretch in ms): {watched}; {guides}"
     );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
@@ -1068,14 +1301,145 @@ pub(crate) fn report() {
     }
 }
 
+/// With `LARP_CARD_TIMES_ALL=1`: every kind of work of a report, however
+/// small, goes to `card-kinds.tsv` in the run's data folder
+/// (`LARP_DATA_DIR`, else beside the log), a row each: the report's number,
+/// its frames, ms a frame, stretches a frame, the longest stretch in ms, the
+/// name (with the queue where it is not the graphics queue). Written by a
+/// thread of its own.
+fn every_kind(all: &[(f64, f64, f64, String)], frames: f64) {
+    static FILE: OnceLock<Option<std::sync::mpsc::Sender<String>>> = OnceLock::new();
+    static REPORTS: AtomicU64 = AtomicU64::new(0);
+    let Some(to) = FILE.get_or_init(|| {
+        if !larp_core::switch::on("LARP_CARD_TIMES_ALL") {
+            return None;
+        }
+        let folder = std::env::var_os("LARP_DATA_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+        let path = folder.filter(|f| f.is_dir()).or_else(crate::rrsave::folder)?.join("card-kinds.tsv");
+        let (to, texts) = std::sync::mpsc::channel::<String>();
+        let named = path.clone();
+        let made = std::fs::File::create(&path).and_then(|mut file| {
+            std::thread::Builder::new().name("card-kinds".into()).spawn(move || {
+                use std::io::Write;
+                for text in texts {
+                    if let Err(e) = file.write_all(text.as_bytes()) {
+                        tracing::warn!(error = %e, "LARP_CARD_TIMES_ALL: no more rows are written");
+                        return;
+                    }
+                }
+            })
+        });
+        match made {
+            Ok(_) => {
+                tracing::info!(path = %named.display(), "LARP_CARD_TIMES_ALL: every kind of the card's work goes to this file");
+                let _ = to.send("report\tframes\tms\tstretches\tlongest_ms\tname\n".to_owned());
+                Some(to)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, path = %named.display(), "LARP_CARD_TIMES_ALL: no file");
+                None
+            }
+        }
+    }) else {
+        return;
+    };
+    let _ = to.send(kinds_text(all, REPORTS.fetch_add(1, Ordering::Relaxed) + 1, frames));
+}
+
+/// [`every_kind`]'s rows of one report, the heaviest first.
+fn kinds_text(all: &[(f64, f64, f64, String)], report: u64, frames: f64) -> String {
+    use std::fmt::Write;
+    let mut rows: Vec<&(f64, f64, f64, String)> = all.iter().collect();
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut text = String::with_capacity(rows.len() * 96);
+    for (ms, n, longest, name) in rows {
+        let _ = writeln!(text, "{report}\t{frames:.0}\t{ms:.6}\t{n:.4}\t{longest:.4}\t{}", name.replace(['\t', '\n', '\r'], " "));
+    }
+    text
+}
+
+/// The kinds of work [`report`] names whatever they take: the title's
+/// denoisers of its ray-traced light, by the first 16 digits of the
+/// program's hash with what the program calls itself, and the layer's pass
+/// for Ray Reconstruction's guides, by its mark's name. Most are too light
+/// for the forty, and what they take together is the most that leaving
+/// them to Ray Reconstruction could save.
+const WATCHED: [(&str, &str); 9] = [
+    ("63381c3250b287fa", "reflections: CS_SpatialFilter_Std"),
+    ("ff6fdf23ce0b9048", "reflections: CS_SpatialFilter"),
+    ("71883e40620a567a", "reflections: CS_TemporalResolve2_Opaque_FrameStatistics"),
+    ("dce085c07b9414b6", "reflections: CS_BilateralBlur"),
+    ("6fad2980c2774c90", "reflections: CS_UpdateHistory"),
+    ("0ea6fac38d096770", "shadows: CS_DenoiseShadowMaskLDSPacked"),
+    ("5cf00dc39042edaf", "shadows: CS_GenerateShadowMasks_Checkerboard_NoHair"),
+    ("559fb027c6d5b1db", "glass: CS_AlphaTransmissionDenoise"),
+    (crate::rrguide::CARD_GUIDES, ""),
+];
+
+/// The [`WATCHED`] kinds among [`report`]'s rows (ms a frame, stretches a
+/// frame, longest stretch in ms, name), each summed over its pipelines and
+/// both queues.
+fn watched_times(rows: &[(f64, f64, f64, String)]) -> String {
+    let said = WATCHED.map(|(key, called)| {
+        // (The time between lists names the work before it.)
+        let of = rows.iter().filter(|(.., name)| !name.starts_with(BETWEEN) && name.contains(key));
+        let (ms, n, longest) =
+            of.fold((0.0, 0.0, 0.0f64), |(ms, n, longest), row| (ms + row.0, n + row.1, longest.max(row.2)));
+        let name = if called.is_empty() { key.to_owned() } else { format!("{called} {key}") };
+        if n == 0.0 { format!("{name} did not run") } else { format!("{name} {ms:.4} ({n:.2}, {longest:.3})") }
+    });
+    said.join("; ")
+}
+
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
 
+/// The compute programs' own names without their variant's hash, by the name
+/// their work goes under ([`pipeline`]; with the sums on). A program that is
+/// in the title a thousand times, each time a little different and too light
+/// for the forty (its `CS_RaytracingResolve_<hash>`, which light what rays
+/// hit), is only seen in their sum.
+static FAMILIES: Mutex<Option<std::collections::HashMap<&'static str, String>>> = Mutex::new(None);
+
+/// A program name without its group and from its variant's hash on:
+/// `billboard:CS_RaytracingResolve_a56bfb9c_Wrapped` is `CS_RaytracingResolve`.
+fn family(name: &str) -> &str {
+    let name = name.rsplit(':').next().unwrap_or(name);
+    let hash = |at: &usize| {
+        let part = name[at + 1..].split('_').next().unwrap_or_default();
+        part.len() == 8 && part.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    name.match_indices('_').map(|(at, _)| at).find(hash).map_or(name, |at| &name[..at])
+}
+
+/// The rows of `all` (ms a frame, stretches, longest, name) that are
+/// dispatches, summed by family, on either queue: the heaviest ten families
+/// of more than one program.
+fn families(all: &[(f64, f64, f64, String)]) -> Vec<String> {
+    let known = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sums: std::collections::HashMap<&str, (usize, f64)> = Default::default();
+    for (ms, _, _, name) in all {
+        let name = name.strip_suffix(" (compute queue)").unwrap_or(name);
+        if let Some(family) = known.as_ref().and_then(|k| k.get(name)) {
+            let sum = sums.entry(family).or_default();
+            *sum = (sum.0 + 1, sum.1 + ms);
+        }
+    }
+    let mut sums: Vec<_> = sums.into_iter().filter(|(_, (programs, _))| *programs > 1).collect();
+    sums.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    sums.iter().take(10).map(|(name, (programs, ms))| format!("{name} {programs} {ms:.3}")).collect()
+}
+
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
-    Cow::Borrowed(p.card_name.get_or_init(|| {
+    Cow::Borrowed(pipeline_name(p))
+}
+
+/// [`pipeline`], as the string kept.
+pub(crate) fn pipeline_name(p: &crate::pipeline::host::HostPipeline) -> &'static str {
+    p.card_name.get_or_init(|| {
         let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
         let text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
@@ -1083,8 +1447,19 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
         };
-        Box::leak(text.into_boxed_str())
-    }))
+        let text: &'static str = Box::leak(text.into_boxed_str());
+        // (Its bytes are read again for this, from the store if they were
+        // let go: once per program, and only with the sums on.)
+        if p.compute
+            && times()
+            && let Some(container) = p.stages.first().and_then(|s| s.shader.original())
+            && let Some(name) = crate::cullfirst::program_name(&container)
+        {
+            let mut known = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+            known.get_or_insert_default().insert(text, family(name).to_owned());
+        }
+        text
+    })
 }
 
 /// A program's name in a mark: the name the names file gives its hash
@@ -1113,8 +1488,58 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod name_tests {
-    use super::{AFTER_UPSCALER, START};
+    use super::{AFTER_UPSCALER, BETWEEN, FAMILIES, START, WATCHED, families, family, watched_times};
     use crate::ffx::Library;
+
+    #[test]
+    fn the_titles_denoisers_are_named_however_little_they_take() {
+        let row = |ms, n, longest, name: &str| (ms, n, longest, name.to_owned());
+        let rows = [
+            row(5.0, 1.0, 6.0, "layer: DLSS upscaling"),
+            row(0.03, 1.0, 0.05, "cs 63381c3250b287fa"),
+            row(0.01, 0.5, 0.02, "cs 63381c3250b287fa (compute queue)"),
+            row(0.002, 1.0, 0.004, "CS_BilateralBlur [cs dce085c07b9414b6]"),
+            row(0.04, 1.0, 0.06, "layer: RR guides"),
+            // The time after a list, which its last work did not take.
+            row(9.0, 1.0, 9.0, &format!("{BETWEEN}: a list the queue had and not begun, after cs 6fad2980c2774c90")),
+        ];
+        let said = watched_times(&rows);
+        let parts: Vec<&str> = said.split("; ").collect();
+        assert_eq!(parts.len(), WATCHED.len(), "{said}");
+        assert_eq!(parts[0], "reflections: CS_SpatialFilter_Std 63381c3250b287fa 0.0400 (1.50, 0.050)");
+        assert_eq!(parts[1], "reflections: CS_SpatialFilter ff6fdf23ce0b9048 did not run");
+        assert_eq!(parts[3], "reflections: CS_BilateralBlur dce085c07b9414b6 0.0020 (1.00, 0.004)");
+        assert_eq!(parts[4], "reflections: CS_UpdateHistory 6fad2980c2774c90 did not run");
+        assert_eq!(parts[8], "layer: RR guides 0.0400 (1.00, 0.060)");
+    }
+
+    #[test]
+    fn variants_of_one_program_are_one_family() {
+        assert_eq!(family("billboard_nobump:CS_RaytracingResolve_a56bfb9c_Wrapped"), "CS_RaytracingResolve");
+        assert_eq!(family("CS_RaytracingResolve_dcbebc34_Wrapped"), "CS_RaytracingResolve");
+        assert_eq!(family("CS_BilateralBlur_445ed429"), "CS_BilateralBlur");
+        assert_eq!(family("CS_UpdateHistory"), "CS_UpdateHistory");
+        // Eight letters that are no hash, and a hash of another length.
+        assert_eq!(family("CS_Resolve_Standard_abc"), "CS_Resolve_Standard_abc");
+    }
+
+    #[test]
+    fn a_familys_dispatches_are_summed_over_both_queues() {
+        let names = [("family test a", "CS_FamilyTest"), ("family test b", "CS_FamilyTest"), ("family test c", "CS_Alone")];
+        FAMILIES
+            .lock()
+            .unwrap()
+            .get_or_insert_default()
+            .extend(names.map(|(name, family)| (name, family.to_owned())));
+        let row = |ms: f64, name: &str| (ms, 1.0, ms, name.to_owned());
+        let rows = [
+            row(0.25, "family test a"),
+            row(0.5, "family test b (compute queue)"),
+            row(9.0, "family test c"),
+            row(8.0, "draws: pixel 0011223344556677"),
+        ];
+        assert_eq!(families(&rows), ["CS_FamilyTest 2 0.750"]);
+    }
 
     /// The card's time is summed by a mark's name: two kinds of work under
     /// one name are one row, and a name changed changes the rows a report
@@ -1129,6 +1554,9 @@ mod name_tests {
             crate::dlssfg::CARD_INPUTS,
             AFTER_UPSCALER,
             crate::hudless::CARD_COPY,
+            crate::rrguide::CARD_GUIDES,
+            crate::rrrays::CARD_CAPTURE,
+            crate::rrrays::CARD_SWAP,
         ];
         let wanted = [
             "list start, before a draw or dispatch",
@@ -1138,8 +1566,72 @@ mod name_tests {
             "layer: frame generation's copies of depth and motion vectors",
             "the title's work behind its upscaler dispatch",
             "layer: frame generation's copy of the colour without the interface",
+            "layer: RR guides",
+            "layer: Ray Reconstruction's raw reflections, taken",
+            "layer: Ray Reconstruction's raw reflections, put in",
         ];
         assert_eq!(names, wanted);
+    }
+}
+
+#[cfg(test)]
+mod call_tests {
+    use super::*;
+
+    fn layer(list: usize, ahead: bool, behind: u8) -> Layer {
+        let sent = Sending { submission: 100 + list as u64, clock: 5, behind, ..Default::default() };
+        Layer { list, zones: OnList::default(), queue: crate::queues::GRAPHICS, ahead, at: None, sent }
+    }
+
+    /// Three lists of the layer's in one call are one submission, with the
+    /// waits the first of them took; a list sent before by itself and one
+    /// among the submission's lists stay as they are. (Before, each was a
+    /// submission of its own.)
+    #[test]
+    fn lists_sent_in_one_call_are_one_submission() {
+        let mut layers = [layer(1, true, 0), layer(2, true, WAIT_COPY), layer(3, true, 0), layer(4, true, 0), layer(5, false, 0)];
+        let sent = Sending { submission: 7, clock: 90, behind: WAIT_OTHER, ..Default::default() };
+        together(&mut layers, &[2, 3, 4, 5], sent);
+        assert_eq!(layers.each_ref().map(|l| l.sent.submission), [101, 7, 7, 7, 105]);
+        assert_eq!(layers[1].sent.behind, WAIT_COPY | WAIT_OTHER);
+        assert_eq!(layers[1].sent.clock, 90);
+    }
+
+    #[test]
+    fn a_calls_lists_have_gaps_inside_it_and_one_before_it() {
+        // (A queue no other test uses.)
+        let queue = PRESENT;
+        let one = Sending { submission: 1, clock: 10, ..Default::default() };
+        let two = Sending { submission: 2, clock: 400, stood_us: 1500, stood_for: 2, ..Default::default() };
+        let span = |start, end, sent| Span { start, end, sent, last: Cow::Borrowed("work") };
+        SPANS[queue].lock().unwrap().spans =
+            vec![span(100, 200, one), span(210, 250, one), span(260, 300, one), span(450, 500, two)];
+        let gaps = between(queue, 50);
+        assert_eq!((gaps.inside.stretches, gaps.inside.ticks), (2, 20));
+        // Sent 100 after the list ahead of it ended, begun 50 after that.
+        assert_eq!((gaps.unsent.ticks, gaps.sent.ticks), (100, 50));
+        assert_eq!((gaps.unsent_for[2].ticks, gaps.stood[2].ticks), (100, 1500));
+    }
+
+    #[test]
+    fn every_kind_is_a_row_the_heaviest_first() {
+        let rows = [(0.0001, 1.0, 0.0002, "small\tone".to_owned()), (2.0, 0.5, 4.0, "heavy (compute queue)".to_owned())];
+        assert_eq!(
+            kinds_text(&rows, 3, 120.0),
+            "3\t120\t2.000000\t0.5000\t4.0000\theavy (compute queue)\n3\t120\t0.000100\t1.0000\t0.0002\tsmall one\n"
+        );
+    }
+
+    /// A list left out of its submission is not read back and lands nothing.
+    #[test]
+    fn timestamps_nothing_read_back_are_not_summed() {
+        let zones = OnList::default();
+        let mut m = zones.marks();
+        m.marks.push(Mark { scope: None, name: Cow::Borrowed("test: never read back") });
+        (m.closed, m.unread) = (2, true);
+        drop(m);
+        landed_on(FG, &zones, Sending::default());
+        assert!(SUMS[FG].lock().unwrap().as_ref().is_none_or(|s| !s.contains_key("test: never read back")));
     }
 }
 
@@ -1154,7 +1646,9 @@ mod owner_landed_tests {
     const NOTHING: &str = "test: nothing recorded";
     const FIRST: &str = "test: the first copies";
     const SECOND: &str = "test: the second copies";
-    const REFUSED: &str = "test: a mark past the list's two";
+    const REFUSED: &str = "test: a mark past the list's most";
+    const FILL: [&str; OWNER_LANDED_MARKS - 2] =
+        ["test: fill 1", "test: fill 2", "test: fill 3", "test: fill 4", "test: fill 5", "test: fill 6"];
     const UNSENT: &str = "test: a list not sent";
     const UNLANDED: &str = "test: a run not landed";
 
@@ -1201,6 +1695,64 @@ mod owner_landed_tests {
     fn summed(name: &str) -> Option<Sum> {
         let sums = SUMS[crate::queues::GRAPHICS].lock().unwrap();
         sums.as_ref().and_then(|sums| sums.get(name).copied())
+    }
+
+    /// Two lists whose timestamps one list behind them reads back
+    /// ([`read_back_on`]) land what they took, in the card's order; one that
+    /// was closed and not read lands nothing. Run as the test below.
+    #[test]
+    #[ignore = "requires a D3D12 device and LARP_CARD_TIMES=1"]
+    fn one_list_reads_back_what_the_lists_ahead_of_it_took() {
+        if !times() {
+            eprintln!("skipped: LARP_CARD_TIMES is not set, so no list takes timestamps");
+            return;
+        }
+        let names = ["test: ahead 1", "test: ahead 2", "test: ahead and not read"];
+        let host = crate::host::host().expect("a D3D12 device");
+        let (from, to) = (buffer(host), buffer(host));
+        // SAFETY: plain object creation; open lists of the test's own, kept
+        // until they have run; live buffers of this size.
+        unsafe {
+            let open = || {
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                (allocator, list)
+            };
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut marks = [OwnerLanded::default(), OwnerLanded::default(), OwnerLanded::default()];
+            let mut lists: Vec<_> = names.iter().map(|_| open()).collect();
+            for ((name, marks), (_, list)) in names.iter().copied().zip(&mut marks).zip(&lists) {
+                marks.begin(list, name);
+                list.CopyBufferRegion(&to, 0, &from, 0, BYTES);
+                close_on(list, &marks.zones, false);
+            }
+            lists.push(open());
+            read_back_on(&lists[3].1, &marks[0].zones);
+            read_back_on(&lists[3].1, &marks[1].zones);
+            for (value, (_, list)) in (1..).zip(&lists) {
+                list.Close().unwrap();
+                host.run_own(list, &fence, value).unwrap();
+            }
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while fence.GetCompletedValue() < 4 {
+                assert!(std::time::Instant::now() < until, "the lists did not run");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(fence.GetCompletedValue(), 4, "the device is there");
+            let taken = |zones: &OnList| {
+                let m = zones.marks();
+                std::slice::from_raw_parts(m.stamps.as_ref().unwrap().at, m.closed).to_vec()
+            };
+            let (a, b) = (taken(&marks[0].zones), taken(&marks[1].zones));
+            assert!(a.len() == 2 && b.len() == 2 && a[0] < a[1] && a[1] <= b[0] && b[0] < b[1], "{a:?} {b:?}");
+            for marks in &mut marks {
+                marks.landed();
+            }
+            assert_eq!(summed(names[0]).map(|s| (s.stretches, s.ticks)), Some((1, a[1] - a[0])));
+            assert_eq!(summed(names[1]).map(|s| (s.stretches, s.ticks)), Some((1, b[1] - b[0])));
+            assert!(summed(names[2]).is_none());
+        }
     }
 
     /// With a D3D12 device and the sums on (the switch is read once, so it
@@ -1262,17 +1814,20 @@ mod owner_landed_tests {
         marks.begin(&list, NOTHING);
         marks.mark(&list, FIRST);
         copies();
+        for name in FILL {
+            marks.mark(&list, name);
+        }
         let full = FULL.load(Ordering::Relaxed);
         marks.mark(&list, REFUSED);
         assert!(FULL.load(Ordering::Relaxed) > full);
-        marks.close(host, &list);
+        marks.close(host, &list, crate::queues::GRAPHICS);
         run(1);
         marks.landed();
 
         // A run that is not landed: the list's next run drops its marks.
         open();
         marks.begin(&list, UNLANDED);
-        marks.close(host, &list);
+        marks.close(host, &list, crate::queues::GRAPHICS);
         run(2);
 
         // Work behind the first mark; the same name again is no mark; a
@@ -1281,7 +1836,7 @@ mod owner_landed_tests {
         marks.begin(&list, SECOND);
         copies();
         marks.mark(&list, SECOND);
-        marks.close(host, &list);
+        marks.close(host, &list, crate::queues::GRAPHICS);
         run(3);
         marks.landed();
         marks.landed();
@@ -1289,7 +1844,7 @@ mod owner_landed_tests {
         // A list closed and not sent lands nothing.
         open();
         marks.begin(&list, UNSENT);
-        marks.close(host, &list);
+        marks.close(host, &list, crate::queues::GRAPHICS);
         // SAFETY: an open list.
         unsafe { list.Close().unwrap() };
         marks.not_sent();

@@ -214,6 +214,7 @@ namespace Liveleek {
             };
             foreach(var target in ControllerTargets(sidebar)) consider(target);
             foreach(var target in ControllerTargets(main)) consider(target);
+            if(Fallback!=null) foreach(var target in ControllerTargets(Fallback)) consider(target);
             if(best==null) return;
             best.Focus();
             for(Control parent=best.Parent;parent!=null && parent!=this;parent=parent.Parent) {

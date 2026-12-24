@@ -110,7 +110,7 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
@@ -260,7 +260,9 @@ const FREE_BINS: usize = 21; // UNITS = 1_044_480 < 2^20 -> bin index 0..=20
 #[derive(Default)]
 struct FreeRuns {
     by_addr: BTreeMap<u32, u32>,
-    bins: [BTreeSet<u32>; FREE_BINS],
+    /// By size class, each run's first unit and its length: a look through a
+    /// class needs no second look in `by_addr` for each run.
+    bins: [BTreeMap<u32, u32>; FREE_BINS],
     non_empty: u32,
 }
 
@@ -286,7 +288,7 @@ impl FreeRuns {
         debug_assert!(len > 0);
         self.by_addr.insert(first, len);
         let b = Self::bin_of(len);
-        self.bins[b].insert(first);
+        self.bins[b].insert(first, len);
         self.non_empty |= 1u32 << b;
     }
 
@@ -311,11 +313,7 @@ impl FreeRuns {
         let eligible_mask = self.non_empty & (!0u32 << min_bin);
         if eligible_mask == 0 {
             let hi = (31 - self.non_empty.leading_zeros()) as usize;
-            let exact_max = self.bins[hi]
-                .iter()
-                .filter_map(|first| self.by_addr.get(first).copied())
-                .max()
-                .unwrap_or(0);
+            let exact_max = self.bins[hi].values().copied().max().unwrap_or(0);
             return Err(exact_max);
         }
         let mut best: Option<(u32, u32)> = None;
@@ -325,10 +323,9 @@ impl FreeRuns {
         while hi_mask != 0 {
             let b = hi_mask.trailing_zeros() as usize;
             hi_mask &= hi_mask - 1;
-            if let Some(&first) = self.bins[b].first()
+            if let Some((&first, &len)) = self.bins[b].first_key_value()
                 && best.is_none_or(|(bf, _)| first < bf)
             {
-                let len = self.by_addr[&first];
                 best = Some((first, len));
             }
         }
@@ -337,11 +334,10 @@ impl FreeRuns {
         if (self.non_empty & (1u32 << min_bin)) != 0 {
             let bound = best.map_or(u32::MAX, |(bf, _)| bf);
             let mut seen_max = 0u32;
-            for &first in self.bins[min_bin].iter() {
+            for (&first, &len) in self.bins[min_bin].iter() {
                 if first >= bound {
                     break;
                 }
-                let len = self.by_addr[&first];
                 if len >= n {
                     return Ok((first, len));
                 }
@@ -359,7 +355,10 @@ impl FreeRuns {
     }
 
     /// Up to `most` lowest-address runs with `len >= n`, returned in ascending
-    /// address order as `(run_start, run_len)`.
+    /// address order as `(run_start, run_len)`. The search before
+    /// [`FreeRuns::walk_fits`] (`LARP_PIECES_SEARCH=sort`), which answers the
+    /// same: it gathers up to `most` runs of every class and sorts them all,
+    /// where mostly the first is wanted.
     fn first_n_fits(&self, n: u32, most: usize) -> Vec<(u32, u32)> {
         if most == 0 || self.non_empty == 0 {
             return Vec::new();
@@ -374,7 +373,7 @@ impl FreeRuns {
             let b = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if b == min_bin {
-                for &first in self.bins[b].iter() {
+                for &first in self.bins[b].keys() {
                     let len = self.by_addr[&first];
                     if len >= n {
                         cands.push((first, len));
@@ -385,7 +384,7 @@ impl FreeRuns {
                     }
                 }
             } else {
-                for &first in self.bins[b].iter().take(most) {
+                for &first in self.bins[b].keys().take(most) {
                     cands.push((first, self.by_addr[&first]));
                 }
             }
@@ -393,6 +392,59 @@ impl FreeRuns {
         cands.sort_unstable_by_key(|&(first, _)| first);
         cands.truncate(most);
         cands
+    }
+
+    /// The runs of [`FreeRuns::first_n_fits`] one by one, `(run_start,
+    /// run_len)` to `take`, until it says stop (true): the size classes are
+    /// walked together from the lowest address on, so a stop at the first
+    /// run costs one look at each class. Only the class of `n` itself has
+    /// runs too short; it is read no further than the lowest run of the
+    /// others.
+    fn walk_fits(&self, n: u32, most: usize, mut take: impl FnMut(u32, u32) -> bool) {
+        let min_bin = Self::bin_of(n);
+        let mut own = self.bins[min_bin].iter();
+        let mut own_head = own.next();
+        let mut classes: [Option<std::collections::btree_map::Iter<'_, u32, u32>>; FREE_BINS] = [const { None }; FREE_BINS];
+        // Each class's lowest run not taken yet (`u32::MAX`: none left).
+        let mut heads = [(u32::MAX, 0u32); FREE_BINS];
+        let mut count = 0;
+        let mut mask = self.non_empty & (!0u32 << min_bin) & !(1u32 << min_bin);
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let mut runs = self.bins[b].iter();
+            if let Some((&first, &len)) = runs.next() {
+                heads[count] = (first, len);
+                classes[count] = Some(runs);
+                count += 1;
+            }
+        }
+        for _ in 0..most {
+            let mut lowest = 0;
+            for i in 1..count {
+                if heads[i].0 < heads[lowest].0 {
+                    lowest = i;
+                }
+            }
+            let (first, len) = heads[lowest];
+            while own_head.is_some_and(|(&at, &len)| at < first && len < n) {
+                own_head = own.next();
+            }
+            if let Some((&at, &len)) = own_head.filter(|&(&at, _)| at < first) {
+                if take(at, len) {
+                    return;
+                }
+                own_head = own.next();
+            } else if first == u32::MAX {
+                return;
+            } else {
+                if take(first, len) {
+                    return;
+                }
+                let next = classes[lowest].as_mut().and_then(Iterator::next);
+                heads[lowest] = next.map_or((u32::MAX, 0), |(&first, &len)| (first, len));
+            }
+        }
     }
 }
 
@@ -866,13 +918,17 @@ impl State {
                 continue;
             }
             let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
-            let tries = fit_tries(free, n, FIT_LOOK);
-            if tries.is_empty() {
-                continue;
-            }
-            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
-            if let Some(i) = sparse.first_held(&ranges) {
-                let (run, at) = tries[i];
+            let found = if search_sorts() {
+                let tries = fit_tries(free, n, FIT_LOOK);
+                if tries.is_empty() {
+                    continue;
+                }
+                let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
+                sparse.first_held(&ranges).map(|i| tries[i])
+            } else {
+                sparse.look_held(|held| first_held_fit(free, n, FIT_LOOK, |at| held(u64::from(at) * UNIT, len))).flatten()
+            };
+            if let Some((run, at)) = found {
                 take_at(free, run, at, n);
                 if free.is_empty() {
                     b.max_free = 0;
@@ -902,6 +958,23 @@ impl State {
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
+        if crate::list::releases_wait() {
+            // A list written down may still name the piece's address, which
+            // its buffer answers for ([`answer`]): the space rests from the
+            // time the list is translated, not from now.
+            crate::list::keep_back_till(crate::list::Kept::Pieces, 0, 0, move || {
+                if let Some(s) = state().as_mut() {
+                    s.rest(crate::host::submissions().0, rest);
+                }
+            });
+            return;
+        }
+        self.rest(started, rest);
+    }
+
+    /// `rest` is given back when the submissions up to `started` have
+    /// finished.
+    fn rest(&mut self, started: u64, rest: Rest) {
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
@@ -964,6 +1037,34 @@ fn take_units(free: &mut FreeRuns, max_free: &mut u32, n: u32) -> Option<u32> {
         *max_free = 0;
     }
     Some(first)
+}
+
+/// `LARP_PIECES_SEARCH`: `sort` looks for room in chunks with memory as builds
+/// before 1.3.58 did ([`FreeRuns::first_n_fits`]); else [`first_held_fit`],
+/// which finds the same place.
+fn search_sorts() -> bool {
+    static SORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SORTS.get_or_init(|| {
+        let sorts = std::env::var("LARP_PIECES_SEARCH").is_ok_and(|v| v.trim().eq_ignore_ascii_case("sort"));
+        tracing::info!("pieces: free space is searched by {}", if sorts { "sort (LARP_PIECES_SEARCH=sort)" } else { "walk" });
+        sorts
+    })
+}
+
+/// The first of [`fit_tries`]'s places that `held` takes, asked in the same
+/// order and no further: (the run's first unit, the first unit).
+fn first_held_fit(free: &FreeRuns, n: u32, most: usize, held: impl Fn(u32) -> bool) -> Option<(u32, u32)> {
+    let mut found = None;
+    free.walk_fits(n, most, |run, len| {
+        let end = run + len - n;
+        if held(run) {
+            found = Some((run, run));
+        } else if len > n && held(end) {
+            found = Some((run, end));
+        }
+        found.is_some()
+    });
+    found
 }
 
 /// Where `n` units may go, from the first `most` free runs that hold them:
@@ -1985,6 +2086,61 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    /// A piece released under an unfinished list: the title's side of it is
+    /// gone at once (its object and memory may be used anew), and its space
+    /// begins to rest when the list has ended, not before.
+    #[test]
+    fn the_space_of_a_piece_rests_from_the_end_of_the_lists_that_may_name_it() {
+        const SLOT: u32 = u32::MAX - 7;
+        let (address, object) = (0x77_0000_0000_u64, 0x55_1230_usize);
+        let resting = || {
+            let g = state();
+            g.as_ref().map_or(0, |s| s.resting.iter().filter(|r| matches!(r.1, Rest::Units(SLOT, 3, 1, _))).count())
+        };
+        let put = || {
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            let piece = Piece {
+                id: 1,
+                slot: SLOT,
+                offset: 3 * UNIT,
+                len: UNIT,
+                system: 0x66_0000_0000,
+                used: 64,
+                object,
+                bind: 0,
+                kind: kind_of(0),
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            };
+            s.pieces.insert(address, piece);
+            by_object_publish(&mut s.by_object, &OBJECT_FILTER, object, address);
+        };
+        for unfinished in [true, false] {
+            put();
+            let list = unfinished.then(crate::list::unfinished_for_test);
+            unmade(address);
+            {
+                let g = state();
+                let s = g.as_ref().unwrap();
+                assert!(!s.pieces.contains_key(&address) && !s.by_object.contains_key(&object));
+            }
+            if unfinished {
+                crate::list::give_back_for_test();
+                assert_eq!(resting(), 0, "the space is given out again under a list that may read it");
+            }
+            drop(list);
+            let from = std::time::Instant::now();
+            while resting() == 0 && from.elapsed().as_secs() < 20 {
+                crate::list::give_back_for_test();
+            }
+            assert_eq!(resting(), 1);
+            state().as_mut().unwrap().resting.retain(|r| !matches!(r.1, Rest::Units(SLOT, ..)));
+        }
+    }
+
     #[test]
     fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
         use super::{FreeRuns, fit_tries, take_at};
@@ -2196,6 +2352,199 @@ mod tests {
 
         allow_exit.wait();
         worker.join().unwrap();
+    }
+
+    /// The place found must be the old search's for every request: random
+    /// free space (few large runs to thousands of small ones), random chunks
+    /// with memory, space taken and given back as the title does.
+    #[test]
+    fn the_walk_finds_the_place_the_sorting_search_finds() {
+        use super::{FreeRuns, first_held_fit, fit_tries, take_at};
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        const CHUNK_UNITS: u32 = 4096;
+        let (mut asked, mut found, mut later) = (0u64, 0u64, 0u64);
+        for round in 0..60u64 {
+            let mut free = FreeRuns::default();
+            let (mut at, runs) = (0u32, [20, 300, 3_000, 12_000][round as usize % 4]);
+            for _ in 0..runs {
+                let len = ((1u64 << (next() % 13)) + next() % 64) as u32;
+                if at + len + 40 > super::UNITS {
+                    break;
+                }
+                free.insert_run(at, len);
+                at += len + 1 + (next() % 20) as u32;
+            }
+            // From nothing held to everything held.
+            let tenths = next() % 11;
+            let chunks: Vec<bool> = (0..=super::UNITS / CHUNK_UNITS).map(|_| next() % 10 < tenths).collect();
+            let mut live: Vec<(u32, u32)> = Vec::new();
+            for _ in 0..500 {
+                let n = match next() % 3 {
+                    0 => 1 << (next() % 13),
+                    _ => ((1u64 << (next() % 12)) + next() % 50) as u32,
+                };
+                let held = |at: u32| (at / CHUNK_UNITS..=(at + n - 1) / CHUNK_UNITS).all(|c| chunks[c as usize]);
+                for most in [1, 7, super::FIT_LOOK] {
+                    let old = free.first_n_fits(n, most);
+                    let straight: Vec<(u32, u32)> =
+                        free.by_addr.iter().filter(|&(_, &len)| len >= n).take(most).map(|(&a, &l)| (a, l)).collect();
+                    assert_eq!(old, straight);
+                    let mut walked = Vec::new();
+                    free.walk_fits(n, most, |run, len| {
+                        walked.push((run, len));
+                        false
+                    });
+                    assert_eq!(walked, old);
+                    let tries = fit_tries(&free, n, most);
+                    let place = tries.iter().position(|&(_, at)| held(at));
+                    assert_eq!(first_held_fit(&free, n, most, held), place.map(|i| tries[i]), "{n} units of {most} runs");
+                    asked += 1;
+                    found += u64::from(place.is_some());
+                    later += u64::from(place.is_some_and(|i| i > 0));
+                }
+                let mut max_free = super::UNITS;
+                if let Some((run, at)) = first_held_fit(&free, n, super::FIT_LOOK, held) {
+                    take_at(&mut free, run, at, n);
+                    live.push((at, n));
+                } else if let Some(at) = super::take_units(&mut free, &mut max_free, n) {
+                    live.push((at, n));
+                }
+                if next() % 2 == 0 && !live.is_empty() {
+                    let (first, n) = live.swap_remove(next() as usize % live.len());
+                    give(&mut free, &mut max_free, first, n);
+                }
+                // The classes hold every run once, with its length.
+                let mut all: Vec<(u32, u32)> = free.bins.iter().flatten().map(|(&a, &l)| (a, l)).collect();
+                all.sort_unstable();
+                assert!(all.iter().copied().eq(free.by_addr.iter().map(|(&a, &l)| (a, l))));
+            }
+        }
+        println!("{asked} requests, {found} with a place, {later} of them not the first tried");
+        assert!(asked == 90_000 && found > 10_000 && later > 1_000 && found < asked);
+    }
+
+    /// Space taken (by both searches) and given back from four threads under
+    /// one lock, as `STATE` has it: no unit is given out twice, none is lost,
+    /// a place is refused only where there is none, and all of it joins to
+    /// the one run it was.
+    #[test]
+    fn units_are_neither_given_twice_nor_lost_from_several_threads() {
+        use super::{FreeRuns, first_held_fit, take_at};
+        const ALL: u32 = 60_000;
+        struct Shared {
+            free: FreeRuns,
+            max_free: u32,
+            used: Vec<bool>,
+        }
+        let shared = std::sync::Mutex::new(Shared { free: FreeRuns::from_single(0, ALL), max_free: ALL, used: vec![false; ALL as usize] });
+        let taken = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for t in 1..=4u64 {
+                let (shared, taken) = (&shared, &taken);
+                scope.spawn(move || {
+                    let mut s = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(t);
+                    let mut next = move || {
+                        s ^= s << 13;
+                        s ^= s >> 7;
+                        s ^= s << 17;
+                        s
+                    };
+                    let mut live: Vec<(u32, u32)> = Vec::new();
+                    for i in 0..5_000u32 {
+                        let mut g = shared.lock().unwrap();
+                        let Shared { free, max_free, used } = &mut *g;
+                        if next() % 9 < 5 {
+                            let n = ((1u64 << (next() % 11)) + next() % 40) as u32;
+                            let seed = next();
+                            let held = |at: u32| (seed >> (at / 1_000 % 64)) & 1 != 0;
+                            let at = match first_held_fit(free, n, super::FIT_LOOK, held) {
+                                Some((run, at)) => {
+                                    take_at(free, run, at, n);
+                                    if free.is_empty() {
+                                        *max_free = 0;
+                                    }
+                                    Some(at)
+                                }
+                                None if *max_free < n => None,
+                                None => super::take_units(free, max_free, n),
+                            };
+                            if let Some(at) = at {
+                                let units = &mut used[at as usize..(at + n) as usize];
+                                assert!(units.iter().all(|u| !u), "{n} units at {at} were in use");
+                                units.fill(true);
+                                live.push((at, n));
+                                taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                assert!(used.split(|&u| u).all(|run| run.len() < n as usize), "{n} units were free");
+                            }
+                        } else if !live.is_empty() {
+                            let (at, n) = live.swap_remove(next() as usize % live.len());
+                            used[at as usize..(at + n) as usize].fill(false);
+                            give(free, max_free, at, n);
+                        }
+                        if i % 100 == 0 {
+                            let free_units: u32 = free.bins.iter().flat_map(|b| b.values()).sum();
+                            assert_eq!(free_units as usize, used.iter().filter(|&&u| !u).count());
+                            for (b, bin) in free.bins.iter().enumerate() {
+                                assert_eq!(free.non_empty >> b & 1 != 0, !bin.is_empty());
+                                assert!(bin.iter().all(|(first, len)| FreeRuns::bin_of(*len) == b && free.by_addr.get(first) == Some(len)));
+                            }
+                        }
+                    }
+                    let mut g = shared.lock().unwrap();
+                    let Shared { free, max_free, used } = &mut *g;
+                    for (at, n) in live {
+                        used[at as usize..(at + n) as usize].fill(false);
+                        give(free, max_free, at, n);
+                    }
+                });
+            }
+        });
+        let g = shared.into_inner().unwrap();
+        assert_eq!((g.free.by_addr, g.max_free), (BTreeMap::from([(0, ALL)]), ALL));
+        assert!(taken.into_inner() > 5_000);
+    }
+
+    /// Prints what a request costs either way (`--nocapture`).
+    #[test]
+    fn the_walk_costs_less_than_the_sorting_search() {
+        use super::{FreeRuns, first_held_fit, fit_tries};
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut free = FreeRuns::default();
+        let mut at = 0u32;
+        for _ in 0..3_000 {
+            let len = (((1u64 << (next() % 11)) + next() % 64) as u32).min(1 << 12);
+            free.insert_run(at, len);
+            at += len + 1 + (next() % 20) as u32;
+        }
+        let asked: Vec<u32> = (0..2_000).map(|_| ((1u64 << (next() % 10)) + next() % 50) as u32).collect();
+        let time = |f: &dyn Fn(u32)| {
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    asked.iter().for_each(|&n| f(n));
+                    start.elapsed().as_nanos() as u64 / asked.len() as u64
+                })
+                .min()
+                .unwrap()
+        };
+        let sorting = time(&|n| drop(std::hint::black_box(fit_tries(&free, n, super::FIT_LOOK))));
+        let first = time(&|n| _ = std::hint::black_box(first_held_fit(&free, n, super::FIT_LOOK, |_| true)));
+        let none = time(&|n| _ = std::hint::black_box(first_held_fit(&free, n, super::FIT_LOOK, |_| false)));
+        println!("3000 free runs: sorting {sorting} ns a request; walking {first} ns to the first place, {none} ns when none is held");
+        assert!(first < sorting && none < sorting);
     }
 
     #[test]

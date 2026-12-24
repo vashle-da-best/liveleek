@@ -28,6 +28,9 @@ use crate::pipeline::blobs::{
     parse_hex_key_16, path_of, pipeline_in, write_with_index,
 };
 
+#[path = "keeping.rs"]
+mod keeping;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -291,6 +294,15 @@ fn warm_stamp_invalidation_clears_warm_keys_and_preserves_stored_names() {
         s_base,
         compute_warm_stamp(Some(tr_a), rep_a, base_host, "", false, "fedcba9876543210").unwrap()
     );
+    // What gives pipelines blobs of other names, each its own stamp; the defaults leave it as it was.
+    let mut seen = vec![tr_a];
+    for (name, _) in NAMED_BY {
+        assert_eq!(stamp_with(name, tr_a, false), tr_a);
+        let changed = stamp_with(name, tr_a, true);
+        assert!(!seen.contains(&changed), "{name}");
+        assert_ne!(s_base, compute_warm_stamp(Some(changed), rep_a, base_host, "", false, "").unwrap());
+        seen.push(changed);
+    }
     // Normalization makes hash lists case- and order-insensitive.
     assert_eq!(
         compute_warm_stamp(
@@ -1256,4 +1268,572 @@ fn serialization_respects_commit_headroom_and_capacity() {
         "multi-GB libraries must use the file-backed view instead of double-committing RAM"
     );
     assert!(reserve_serialization(usize::MAX, None).is_err());
+}
+
+/// Probe, not a pass or fail test: what a pipeline library keeps alive in
+/// the process, and what a library opened from its own serialized bytes
+/// costs. `PROBE_N` pipelines (1000 by default), each with a pixel shader of
+/// its own.
+#[test]
+#[ignore = "probe: needs a native Windows D3D12 hardware adapter"]
+fn probe_what_a_library_keeps_alive() {
+    let (device, _identity) = select_high_perf_hardware_device();
+    let device1: ID3D12Device1 = device.cast().unwrap();
+    let root = host::root_signature_from_params(&device, &[]).unwrap();
+    let vs = host::compile(VS_SOURCE, s!("main"), s!("vs_5_1")).unwrap();
+    let n: usize = std::env::var("PROBE_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let mb = |b: u64| b as f64 / 1_048_576.0;
+    let settle = || std::thread::sleep(std::time::Duration::from_millis(1500));
+    let pixel: Vec<Vec<u8>> = (0..n)
+        .map(|i| {
+            let mut body = String::new();
+            for k in 0..24 {
+                body.push_str(&format!(
+                    "c = c * float4({}.5, {}.25, {}.125, 1.0) + sin(c.yzxw * {}.0) + sqrt(abs(c.zxyw + {}.0));\n",
+                    i + k, i * 3 + k, i * 7 + k, k + 1, i + 2 * k
+                ));
+            }
+            let src = format!(
+                "float4 main(float4 p : SV_Position) : SV_Target0 {{\nfloat4 c = p * {}.0;\n{}return c;\n}}\n",
+                i + 1,
+                body
+            );
+            host::compile(&src, s!("main"), s!("ps_5_1")).unwrap()
+        })
+        .collect();
+    let make = |i: usize| -> ID3D12PipelineState {
+        let desc = default_graphics_desc(&root, &vs, &pixel[i]);
+        // SAFETY: the description names a live root signature and bytecode.
+        unsafe { device.CreateGraphicsPipelineState(&desc) }.unwrap()
+    };
+    let name_of = |i: usize| hex_utf16(&(i as u128 + 1).to_le_bytes());
+
+    settle();
+    let c0 = host::private_bytes();
+    let began = Instant::now();
+    for i in 0..n {
+        drop(make(i));
+    }
+    let first_make = began.elapsed();
+    settle();
+    let c1 = host::private_bytes();
+    let began = Instant::now();
+    let kept: Vec<ID3D12PipelineState> = (0..n).map(&make).collect();
+    let second_make = began.elapsed();
+    settle();
+    let c2 = host::private_bytes();
+    drop(kept);
+    settle();
+    let c3 = host::private_bytes();
+
+    // SAFETY: an empty slice makes an empty library.
+    let lib: ID3D12PipelineLibrary = unsafe { device1.CreatePipelineLibrary(&[]) }.unwrap();
+    for i in 0..n {
+        let pso = make(i);
+        let name = name_of(i);
+        // SAFETY: a NUL-terminated name and a live pipeline.
+        unsafe { lib.StorePipeline(PCWSTR(name.as_ptr()), &pso) }.unwrap();
+    }
+    settle();
+    let c4 = host::private_bytes();
+    // SAFETY: nothing else uses the library.
+    let size = unsafe { lib.GetSerializedSize() };
+    let mut bytes = vec![0u8; size];
+    // SAFETY: the buffer has GetSerializedSize bytes.
+    unsafe { lib.Serialize(&mut bytes) }.unwrap();
+    settle();
+    let c5 = host::private_bytes();
+    drop(lib);
+    settle();
+    let c6 = host::private_bytes();
+
+    let began = Instant::now();
+    // SAFETY: `bytes` outlives `lib2`.
+    let lib2: ID3D12PipelineLibrary = unsafe { device1.CreatePipelineLibrary(&bytes) }.unwrap();
+    let open = began.elapsed();
+    settle();
+    let c7 = host::private_bytes();
+    let began = Instant::now();
+    for i in 0..n {
+        let desc = default_graphics_desc(&root, &vs, &pixel[i]);
+        let name = name_of(i);
+        // SAFETY: the name is stored and the description is the one it was made from.
+        let pso = unsafe {
+            lib2.LoadGraphicsPipeline::<_, ID3D12PipelineState>(PCWSTR(name.as_ptr()), &desc)
+        }
+        .unwrap();
+        drop(pso);
+    }
+    let load = began.elapsed();
+    settle();
+    let c8 = host::private_bytes();
+    // Loaded from one library and stored in another: the rebuild's cost.
+    // SAFETY: an empty slice makes an empty library.
+    let lib3: ID3D12PipelineLibrary = unsafe { device1.CreatePipelineLibrary(&[]) }.unwrap();
+    let began = Instant::now();
+    for i in 0..n {
+        let desc = default_graphics_desc(&root, &vs, &pixel[i]);
+        let name = name_of(i);
+        // SAFETY: as above.
+        let pso = unsafe {
+            lib2.LoadGraphicsPipeline::<_, ID3D12PipelineState>(PCWSTR(name.as_ptr()), &desc)
+        }
+        .unwrap();
+        // SAFETY: a NUL-terminated name and a live pipeline.
+        unsafe { lib3.StorePipeline(PCWSTR(name.as_ptr()), &pso) }.unwrap();
+    }
+    let moved = began.elapsed();
+    settle();
+    let c9 = host::private_bytes();
+    // SAFETY: nothing else uses the library.
+    let size3 = unsafe { lib3.GetSerializedSize() };
+    drop(lib3);
+    drop(lib2);
+    settle();
+    let c10 = host::private_bytes();
+    eprintln!(
+        "PROBE n={n} serialized={:.1} MB ({} bytes each) rebuilt={:.1} MB\n\
+         commit MB: start {:.1}; made and dropped {:+.1}; made and kept {:+.1}; kept dropped {:+.1};\n\
+         stored in a library, ours dropped {:+.1}; after Serialize (buffer {:.1} MB) {:+.1}; library dropped {:+.1};\n\
+         library opened from bytes {:+.1}; every pipeline loaded and dropped {:+.1}; loaded and stored in a new library {:+.1}; both dropped {:+.1}\n\
+         times: first make {:?}, second make {:?}, open {:?}, load all {:?} ({:.0} us each), load+store all {:?} ({:.0} us each)",
+        mb(size as u64), size / n.max(1), mb(size3 as u64),
+        mb(c0), mb(c1) - mb(c0), mb(c2) - mb(c1), mb(c3) - mb(c2),
+        mb(c4) - mb(c3), mb(size as u64), mb(c5) - mb(c4), mb(c6) - mb(c5),
+        mb(c7) - mb(c6), mb(c8) - mb(c7), mb(c9) - mb(c8), mb(c10) - mb(c9),
+        first_make, second_make, open, load, load.as_micros() as f64 / n as f64,
+        moved, moved.as_micros() as f64 / n as f64,
+    );
+}
+
+#[test]
+fn rebuild_is_due_only_for_a_file_far_larger_than_what_a_run_names() {
+    // 1.3.55's graphics file: 524,486 stored, 87,545 named.
+    assert!(rebuild_due(524_486, 87_545));
+    // A translator change that made every pipeline once more: not yet.
+    assert!(!rebuild_due(2 * 87_545, 87_545));
+    assert!(rebuild_due(2 * 87_545 + COMPACT_SLACK + 1, 87_545));
+    // A small file is left alone whatever its share.
+    assert!(!rebuild_due(COMPACT_MIN - 1, 0));
+    assert!(rebuild_due(COMPACT_MIN.max(COMPACT_SLACK + 1), 0));
+    assert!(!rebuild_due(usize::MAX, usize::MAX));
+}
+
+/// A library file with more pipelines than a run names is rebuilt from the
+/// named ones, only once the warm-up is over, and a flush after many stores
+/// opens the library again from the file it wrote.
+#[test]
+#[ignore = "requires a native Windows D3D12 hardware adapter with persistent identity"]
+fn native_windows_library_rebuild_and_reopen() {
+    let _starts = one_start_at_a_time();
+    let (device, identity) = select_high_perf_hardware_device();
+    let root = host::root_signature_from_params(&device, &[]).unwrap();
+    let vs = host::compile(VS_SOURCE, s!("main"), s!("vs_5_1")).unwrap();
+    let count = COMPACT_MIN + 4;
+    let kept = 3usize;
+    let pixel: Vec<Vec<u8>> = (0..count)
+        .map(|i| {
+            let src = format!(
+                "float4 main() : SV_Target0 {{ return float4({}.0 / 64.0, 0.5, 0.25, 1.0); }}",
+                i
+            );
+            host::compile(&src, s!("main"), s!("ps_5_1")).unwrap()
+        })
+        .collect();
+    let names: Vec<String> = pixel
+        .iter()
+        .map(|ps| blob_name("graphics", b"empty", &[&vs, ps], "rtv0=r8g8b8a8"))
+        .collect();
+    let ids: Vec<[u8; 16]> = names.iter().map(|n| parse_hex_key_16(n).unwrap()).collect();
+    let stamp = [0x7C; 32];
+    let scratch = Scratch::new("hw-rebuild");
+    let scoped = blobs::native_windows_dir(&scratch.0, identity);
+    let file = scoped.join(GRAPHICS_FILE);
+    let marker = scoped.join(format!("{GRAPHICS_FILE}.compact"));
+    let stored_in_file = |path: &Path| {
+        let bytes = fs::read(path).unwrap();
+        let mut stored = decode_library(&bytes).unwrap().stored_names;
+        stored.sort_unstable();
+        stored
+    };
+    let ask = |backend: &LibraryBackend, i: usize, may_make: bool| {
+        let desc = default_graphics_desc(&root, &vs, &pixel[i]);
+        execute_with_library(
+            backend,
+            ids[i],
+            &names[i],
+            "graphics",
+            &LibraryLoad::Graphics(&device, &desc),
+            false,
+            None,
+            || Found::Absent,
+            |_| {
+                assert!(may_make, "pipeline {i} was made where it had to be loaded");
+                // SAFETY: `desc` names a live root signature and bytecode.
+                unsafe { device.CreateGraphicsPipelineState(&desc) }
+            },
+        )
+        .unwrap()
+    };
+
+    // 1. A file of `count` pipelines; the flush after them opens the library
+    // again, and a pipeline then loads from the library opened again.
+    {
+        let backend = LibraryBackend::new(Some(scoped.clone()), Some(Some(stamp)));
+        for i in 0..count {
+            assert!(matches!(ask(&backend, i, true), LibraryOutcome::Compiled { .. }));
+        }
+        assert!(backend.graphics.stored_since_open.load(Ordering::Relaxed) >= REOPEN_MIN);
+        backend.graphics.flush_with_headroom(|| None);
+        assert_eq!(backend.graphics.stored_since_open.load(Ordering::Relaxed), 0, "the library was opened again");
+        assert!(backend.graphics.mapped_len.load(Ordering::Relaxed) > 0);
+        assert!(matches!(ask(&backend, 1, false), LibraryOutcome::LoadedFromLibrary { .. }));
+        assert_eq!(stored_in_file(&file).len(), count);
+        // The warm-up over, this run named all of them: no mark.
+        backend.graphics.mark_if_stale();
+        assert!(!marker.exists());
+        backend.close();
+    }
+
+    // 2. A run that names 3 of them marks the file.
+    {
+        let backend = LibraryBackend::new(Some(scoped.clone()), Some(Some(stamp)));
+        for i in 0..kept {
+            assert!(matches!(ask(&backend, i, false), LibraryOutcome::LoadedFromLibrary { .. }));
+        }
+        backend.graphics.mark_if_stale();
+        assert!(marker.exists(), "the file holds far more than the run named");
+        backend.flush();
+        assert_eq!(stored_in_file(&file).len(), count, "a mark changes nothing in the file");
+        backend.close();
+    }
+
+    // 3. The next run rebuilds: the named pipelines come from the old file,
+    // and until the warm-up is over the old file stays beside the new one.
+    {
+        let backend = LibraryBackend::new(Some(scoped.clone()), Some(Some(stamp)));
+        for i in 0..kept {
+            assert!(matches!(ask(&backend, i, false), LibraryOutcome::LoadedFromLibrary { .. }));
+        }
+        assert!(backend.graphics.rebuilding.load(Ordering::Acquire));
+        // Named again: from the run's own library now.
+        assert!(matches!(ask(&backend, 0, false), LibraryOutcome::LoadedFromLibrary { .. }));
+        backend.flush();
+        let source = file.with_extension("plib.source");
+        assert_eq!(stored_in_file(&source).len(), count, "before the warm-up is over the old file stays");
+        assert_eq!(stored_in_file(&file).len(), kept);
+        assert!(marker.exists());
+
+        WARM_OVER.store(true, Ordering::Release);
+        backend.graphics.all_named();
+        backend.flush();
+        let mut expected: Vec<[u8; 16]> = ids[..kept].to_vec();
+        expected.sort_unstable();
+        assert_eq!(stored_in_file(&file), expected, "the rebuilt file holds the named pipelines only");
+        assert!(!marker.exists());
+        // One the warm-up did not name still comes from the old file.
+        assert!(matches!(ask(&backend, kept, false), LibraryOutcome::LoadedFromLibrary { .. }));
+        backend.flush();
+        assert_eq!(stored_in_file(&file).len(), kept + 1);
+        backend.close();
+    }
+    let left: Vec<String> = fs::read_dir(&scoped)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".old") || n.ends_with(".tmp") || n.ends_with(".compact") || n.ends_with(".source"))
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+
+    // 4. The rebuilt file opens as any other; a pipeline left behind is made again.
+    {
+        let backend = LibraryBackend::new(Some(scoped.clone()), Some(Some(stamp)));
+        assert!(matches!(ask(&backend, 2, false), LibraryOutcome::LoadedFromLibrary { .. }));
+        assert!(!backend.graphics.rebuilding.load(Ordering::Acquire));
+        assert!(matches!(ask(&backend, count - 1, true), LibraryOutcome::Compiled { .. }));
+        backend.close();
+    }
+}
+
+/// The tests that play whole starts share [`WARM_OVER`] and [`DEFERRED_LEFT`].
+fn one_start_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static STARTS: Mutex<()> = Mutex::new(());
+    let held = STARTS.lock().unwrap_or_else(|e| e.into_inner());
+    WARM_OVER.store(false, Ordering::SeqCst);
+    deferred(0);
+    held
+}
+
+/// Made-up starts of the graphics library on WARP, Windows' own software device.
+struct Starts {
+    device: ID3D12Device,
+    root: ID3D12RootSignature,
+    vs: Vec<u8>,
+    pixel: Vec<Vec<u8>>,
+    names: Vec<String>,
+    ids: Vec<[u8; 16]>,
+    dir: Scratch,
+}
+
+impl Starts {
+    fn new(tag: &str, count: usize) -> Self {
+        // SAFETY: plain calls on live objects.
+        let device = unsafe {
+            let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory4 =
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            device.unwrap()
+        };
+        let root = host::root_signature_from_params(&device, &[]).unwrap();
+        let vs = host::compile(VS_SOURCE, s!("main"), s!("vs_5_1")).unwrap();
+        let pixel: Vec<Vec<u8>> = (0..count)
+            .map(|i| {
+                let src = format!("float4 main() : SV_Target0 {{ return float4({i}.0 / 64.0, 0.5, 0.25, 1.0); }}");
+                host::compile(&src, s!("main"), s!("ps_5_1")).unwrap()
+            })
+            .collect();
+        let names: Vec<String> =
+            pixel.iter().map(|ps| blob_name("graphics", b"empty", &[&vs, ps], "rtv0=r8g8b8a8")).collect();
+        let ids = names.iter().map(|n| parse_hex_key_16(n).unwrap()).collect();
+        Self { device, root, vs, pixel, names, ids, dir: Scratch::new(tag) }
+    }
+
+    fn path(&self, ending: &str) -> PathBuf {
+        self.dir.0.join(format!("{GRAPHICS_FILE}{ending}"))
+    }
+
+    /// A start with this stamp, its warm-up not over; `selective`: one pipeline
+    /// at least is left for later (`LARP_WARM=used`).
+    fn start(&self, stamp: [u8; 32], selective: bool) -> LibraryBackend {
+        self.start_with(stamp, u64::from(selective))
+    }
+
+    /// The same with `left` pipelines left for later.
+    fn start_with(&self, stamp: [u8; 32], left: u64) -> LibraryBackend {
+        WARM_OVER.store(false, Ordering::SeqCst);
+        deferred(left);
+        LibraryBackend::new(Some(self.dir.0.clone()), Some(Some(stamp)))
+    }
+
+    /// Pipeline `i` named by its warm-up; whether it had to be compiled.
+    fn name(&self, backend: &LibraryBackend, i: usize) -> bool {
+        let desc = default_graphics_desc(&self.root, &self.vs, &self.pixel[i]);
+        let made = execute_with_library(
+            backend,
+            self.ids[i],
+            &self.names[i],
+            "graphics",
+            &LibraryLoad::Graphics(&self.device, &desc),
+            false,
+            Some([i as u8 + 1; 16]),
+            || Found::Absent,
+            // SAFETY: `desc` names a live root signature and bytecode.
+            |_| unsafe { self.device.CreateGraphicsPipelineState(&desc) },
+        )
+        .unwrap();
+        matches!(made, LibraryOutcome::Compiled { .. })
+    }
+
+    fn compiled(&self, backend: &LibraryBackend, which: std::ops::Range<usize>) -> usize {
+        which.filter(|&i| self.name(backend, i)).count()
+    }
+
+    /// The hold's end and what it writes.
+    fn hold_over(&self, backend: &LibraryBackend) {
+        WARM_OVER.store(true, Ordering::SeqCst);
+        backend.warm_up_over();
+        backend.flush();
+    }
+
+    /// As `super::deferred_over` for the run's own library.
+    fn all_made(&self, backend: &LibraryBackend) {
+        deferred(0);
+        backend.graphics.all_named();
+        backend.flush();
+    }
+
+    fn stored(&self, ending: &str) -> usize {
+        decode_library(&fs::read(self.path(ending)).unwrap()).unwrap().stored_names.len()
+    }
+}
+
+/// `LARP_WARM=used`, the launcher's default: after a change of the stamp the
+/// hold names the drawn pipelines only, and the rest of the file is still
+/// wanted. Two such starts must leave every pipeline in it.
+#[test]
+fn selective_starts_after_a_stamp_change_keep_what_is_left_for_later() {
+    let _starts = one_start_at_a_time();
+    // More than twice the drawn ones, and drawn ones enough for the file's own
+    // counts to ask for a rebuild too, as they did.
+    const DRAWN: usize = COMPACT_MIN;
+    const ALL: usize = 2 * COMPACT_MIN + COMPACT_SLACK + 4;
+    assert!(rebuild_due(ALL, DRAWN));
+    let s = Starts::new("selective", ALL);
+    let backend = s.start([1; 32], false);
+    assert_eq!(s.compiled(&backend, 0..ALL), ALL);
+    s.hold_over(&backend);
+    backend.close();
+    drop(backend);
+    assert_eq!(s.stored(""), ALL);
+
+    for start in 1..=2 {
+        let backend = s.start_with([2; 32], (ALL - DRAWN) as u64);
+        assert_eq!(s.compiled(&backend, 0..DRAWN), 0, "start {start}");
+        assert!(!backend.graphics.rebuilding.load(Ordering::Acquire), "start {start} rebuilds from the drawn ones");
+        s.hold_over(&backend);
+        assert!(!s.path(".compact").exists(), "start {start} marks the file with pipelines left for later");
+        // A few made in a menu, and the run ends.
+        assert_eq!(s.compiled(&backend, DRAWN..DRAWN + start), 0);
+        backend.flush();
+        backend.close();
+        drop(backend);
+        assert_eq!(s.stored(""), ALL, "start {start} lost pipelines");
+    }
+
+    // All of them named at last: nothing to compact.
+    let backend = s.start_with([2; 32], ALL as u64);
+    s.hold_over(&backend);
+    assert_eq!(s.compiled(&backend, 0..ALL), 0);
+    s.all_made(&backend);
+    assert!(!s.path(".compact").exists());
+    backend.close();
+    drop(backend);
+    // And with nothing left for later a file no one names is still marked.
+    let backend = s.start([3; 32], true);
+    assert_eq!(s.compiled(&backend, 0..3), 0);
+    s.hold_over(&backend);
+    s.all_made(&backend);
+    assert!(s.path(".compact").exists());
+    backend.close();
+}
+
+/// A rebuild in such starts goes on from one run to the next, and loses
+/// neither what it has not moved nor what was compiled meanwhile.
+#[test]
+fn a_rebuild_keeps_its_source_until_everything_left_for_later_has_moved() {
+    let _starts = one_start_at_a_time();
+    const ALL: usize = COMPACT_MIN + 8;
+    let s = Starts::new("rebuild-later", ALL + 1);
+    let backend = s.start([1; 32], false);
+    assert_eq!(s.compiled(&backend, 0..ALL), ALL);
+    s.hold_over(&backend);
+    backend.close();
+    drop(backend);
+    fs::write(s.path(".compact"), b"").unwrap();
+
+    // The hold names 3 and compiles a new one; then the run ends.
+    let backend = s.start([1; 32], true);
+    assert_eq!(s.compiled(&backend, 0..3), 0);
+    assert!(backend.graphics.rebuilding.load(Ordering::Acquire));
+    assert!(s.name(&backend, ALL));
+    s.hold_over(&backend);
+    backend.close();
+    drop(backend);
+    assert_eq!((s.stored(""), s.stored(".source")), (4, ALL), "the old file is lost with pipelines not moved");
+    assert!(s.path(".compact").exists());
+
+    // The next one goes on with both: nothing is compiled again.
+    let backend = s.start([1; 32], true);
+    assert_eq!(s.compiled(&backend, 0..10), 0);
+    assert!(!s.name(&backend, ALL));
+    s.hold_over(&backend);
+    backend.close();
+    drop(backend);
+    assert_eq!((s.stored(""), s.stored(".source")), (11, ALL));
+
+    // Ended between the two renames of a first flush: the old file comes back.
+    let (whole, so_far) = (fs::read(s.path(".source")).unwrap(), fs::read(s.path("")).unwrap());
+    fs::remove_file(s.path("")).unwrap();
+    let backend = s.start([1; 32], true);
+    assert_eq!(s.compiled(&backend, 0..ALL), 0);
+    backend.close();
+    drop(backend);
+    assert_eq!(s.stored(""), ALL);
+    // The library so far damaged: the same.
+    let mut torn = so_far.clone();
+    torn.truncate(so_far.len() - 5);
+    fs::write(s.path(""), &torn).unwrap();
+    fs::write(s.path(".source"), &whole).unwrap();
+    let backend = s.start([1; 32], true);
+    assert_eq!(s.compiled(&backend, 0..ALL), 0);
+    backend.close();
+    drop(backend);
+
+    // Everything left for later made: the source and the mark go.
+    fs::write(s.path(""), &so_far).unwrap();
+    fs::write(s.path(".source"), &whole).unwrap();
+    fs::write(s.path(".compact"), b"").unwrap();
+    let backend = s.start([1; 32], true);
+    s.hold_over(&backend);
+    assert_eq!(s.compiled(&backend, 0..15), 0);
+    s.all_made(&backend);
+    backend.close();
+    drop(backend);
+    assert_eq!(s.stored(""), 16);
+    assert!(!s.path(".source").exists() && !s.path(".compact").exists());
+    let backend = s.start([1; 32], true);
+    assert_eq!(s.compiled(&backend, 0..15), 0);
+    assert!(!backend.graphics.rebuilding.load(Ordering::Acquire));
+    backend.close();
+}
+
+/// Every `LARP_` name `host.rs` and `make.rs` read is in the stamp or does not
+/// change what a pipeline is made of. (`LARP_TRIM_OUTPUTS`, `LARP_ROOT_STATIC_CBV`
+/// and `LARP_ROOT_DENY_FLAGS` were in neither: the start that switched one passed
+/// over every warm pipeline, and compiled each at its first draw.)
+#[test]
+fn every_switch_of_the_makers_is_in_the_stamp_or_has_no_say_in_a_name() {
+    // Read by `current_warm_stamp` itself.
+    const BY_VALUE: [&str; 3] = ["LARP_LEAVE_OUT", "LARP_AMD_GLASS_PREPASS", "LARP_SKIP_PIPELINES"];
+    const NO_SAY: [(&str, &str); 16] = [
+        ("LARP_RT_OMM_ALL", "a capture's hook sees more micromaps; no pipeline differs"),
+        ("LARP_ASYNC_PIPELINES", "whether a draw waits"),
+        ("LARP_PIPELINE_WAIT_MS", "how long a draw waits"),
+        ("LARP_QUAD_VARIANT_WAIT", "whether a draw waits"),
+        ("LARP_PIPELINE_STARTUP_WAIT", "whether the menu waits"),
+        ("LARP_KEEP_DRAWN_PIPELINES", "what stays in memory"),
+        ("LARP_KEEP_WORLD_LOAD", "what stays in memory"),
+        ("LARP_MAX_LIVE_PSOS", "what stays in memory"),
+        ("LARP_PSO_EVICT_SECS", "what stays in memory"),
+        ("LARP_QUAD_PREWARM", "which are made before a draw asks; a variant has a key of its own"),
+        ("LARP_PRELOAD", "the run leaves after the warm-up"),
+        ("LARP_PRELOAD_FLUSH_S", "how long that run waits for its writes"),
+        ("LARP_PRELOAD_THREADS", "how many threads make them"),
+        ("LARP_PRELOAD_CPU", "how many threads make them"),
+        ("LARP_PIPELINE_HOLD_PRIORITY", "at what priority they are made"),
+        ("LARP_WORKER_STACK_MB", "the makers' stacks"),
+    ];
+    let mut read = std::collections::BTreeSet::new();
+    for source in [include_str!("../host.rs"), include_str!("../make.rs")] {
+        let source = larp_shader::identity::normalized(source);
+        for piece in source.split('"') {
+            let name = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+            if piece.starts_with("LARP_") && piece.chars().all(name) {
+                read.insert(piece.to_owned());
+            }
+        }
+    }
+    assert!(read.contains("LARP_TRIM_OUTPUTS"), "the scan finds nothing");
+    let in_stamp = |name: &str| {
+        BY_VALUE.contains(&name)
+            || NAMED_BY.iter().any(|(by, _)| *by == name)
+            || larp_shader::SWITCHES.contains(&name)
+    };
+    for name in &read {
+        let no_say = NO_SAY.iter().any(|(by, _)| by == name);
+        assert!(
+            in_stamp(name) || no_say,
+            "{name} is not in the warm keys' stamp (`NAMED_BY` in library.rs): put it there if it changes a root \
+             signature, a shader or a state, else here with the reason"
+        );
+        assert!(!(in_stamp(name) && no_say), "{name} is on both lists");
+    }
+    for (name, _) in NO_SAY {
+        assert!(read.contains(name), "{name} is read by neither file any more: take it off the list");
+    }
 }

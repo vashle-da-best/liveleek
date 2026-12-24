@@ -1016,6 +1016,9 @@ public:
     // larp: releases a spare empty heap, respecting MinBlockCount.
     UINT64 TrimEmptyBlock();
 
+    // larp: the empty heap kept for the next allocation; null: none.
+    ID3D12Heap* EmptyHeap();
+
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 
     \param[out] pStats %Statistics of the current pool.

@@ -168,6 +168,22 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes on the card the layer made and released since the start: whole
+/// objects and heaps, not the pieces taken of a heap, and not the streamed
+/// textures' heaps, which D3D12 Memory Allocator makes. Counted for the
+/// processor lines alone (`crate::hitch::frames_line`).
+static ON_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn on_card() -> [u64; 2] {
+    ON_CARD.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
+fn moved(place: Place, released: bool, bytes: u64) {
+    if place == Place::Card && crate::cpuline::on() {
+        ON_CARD[usize::from(released)].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
@@ -223,11 +239,13 @@ pub(crate) fn alias_heap_bytes() -> u64 {
 /// [`heap_of_pieces_gone`] when it is released.
 pub(crate) fn heap_of_pieces(place: Place, bytes: u64) {
     HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+    moved(place, false, bytes);
 }
 
 /// A heap [`heap_of_pieces`] counted was released.
 pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
     HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    moved(place, true, bytes);
 }
 
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
@@ -260,6 +278,7 @@ fn tag_as(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, target: b
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    moved(place, false, bytes);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -325,6 +344,7 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            moved(tag.place, true, tag.bytes);
             if tag.target {
                 TARGETS[0].fetch_sub(1, Ordering::Relaxed);
                 TARGETS[1].fetch_sub(tag.bytes, Ordering::Relaxed);
@@ -728,6 +748,25 @@ fn continued(text: &str) -> String {
         }
     }
     out
+}
+
+/// The pool and the bytes a live object is counted with, if it is.
+#[cfg(test)]
+pub(crate) fn counted(object: &ID3D12Object) -> Option<(Pool, u64)> {
+    let mut found: *mut c_void = std::ptr::null_mut();
+    let mut size = size_of::<*mut c_void>() as u32;
+    // SAFETY: room for the one pointer an interface is kept as; the
+    // reference it comes with goes with `unknown`, and only `tag_as` puts
+    // anything, a `Tag`, under this key.
+    unsafe {
+        object.GetPrivateData(&KEY, &mut size, Some((&raw mut found).cast())).ok()?;
+        if found.is_null() {
+            return None;
+        }
+        let _unknown = IUnknown::from_raw(found);
+        let tag = &*found.cast::<Tag>();
+        Some((tag.pool, tag.bytes))
+    }
 }
 
 #[cfg(test)]

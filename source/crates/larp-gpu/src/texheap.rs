@@ -41,8 +41,8 @@
 //! class's other pool, so the pools of their own make no heap the pools
 //! without them would not have.
 //!
-//! With `LARP_TEX_COMPACT=1` (#4113) the bytes taken in each heap are
-//! counted, and a thread of `crate::mips`' (`packer`) moves the textures of
+//! With `LARP_CACHE_BEFORE_DETAIL` or `LARP_TEX_COMPACT=1` (#4113) the
+//! bytes taken in each heap are counted; with the second a thread of `crate::mips`' (`packer`) moves the textures of
 //! under-half-full heaps into fuller heaps of the same pool ([`strict`],
 //! [`where_is`]), so that heaps empty and go back.
 //!
@@ -86,6 +86,10 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_trim_empty(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_trim_spares(heaps: *mut c_void, which: u32, all: i32, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_spare(heaps: *mut c_void, pool: u32) -> u64;
+    fn larp_d3d12ma_leaving(heap: u64, on: i32) -> i32;
+    fn larp_d3d12ma_heap_used(heap: u64) -> u64;
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_transient_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_pool_blocks(heaps: *mut c_void, count: *mut [u64; 3], bytes: *mut [u64; 3]);
@@ -131,8 +135,8 @@ pub(crate) fn transient_pools_on() -> bool {
 pub(crate) struct Where {
     /// Its heap, as a number.
     pub(crate) heap: u64,
-    /// The bytes taken in that heap, the heap's size (its pool's), and its
-    /// own piece's.
+    /// The bytes taken in that heap, the heap's own size, and its own
+    /// piece's.
     pub(crate) used: u64,
     pub(crate) size: u64,
     pub(crate) len: u64,
@@ -146,6 +150,16 @@ pub(crate) struct Where {
 /// whether a fuller heap has its room (a pass over the heaps), else that is
 /// false.
 pub(crate) fn where_is(texture: &ID3D12Resource, fuller: bool) -> Option<Where> {
+    place_of(texture, fuller).and_then(|(w, own)| (!own).then_some(w))
+}
+
+/// [`where_is`], or the heap of its own a texture has that is no pool's:
+/// nothing can be moved there, but that heap goes back with it.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<Where> {
+    place_of(texture, false).map(|(w, _)| w)
+}
+
+fn place_of(texture: &ID3D12Resource, fuller: bool) -> Option<(Where, bool)> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let mut w = Where { heap: 0, used: 0, size: 0, len: 0, fuller: false };
     let mut found = 0;
@@ -156,7 +170,7 @@ pub(crate) fn where_is(texture: &ID3D12Resource, fuller: bool) -> Option<Where> 
         larp_d3d12ma_where(allocator.0, texture.as_raw(), &mut w.heap, &mut w.used, &mut w.size, &mut w.len, asked)
     };
     w.fuller = found != 0;
-    (pooled != 0).then_some(w)
+    (pooled != 0).then_some((w, pooled == 2))
 }
 
 thread_local! {
@@ -164,6 +178,8 @@ thread_local! {
     /// or not at all, and only in a heap fuller than the one named
     /// ([`strict`]): that heap and its bytes taken.
     static STRICT: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    /// The heap named in [`STRICT`] is to be emptied ([`strict_emptying`]).
+    static EMPTYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last texture made under [`strict`] found no fuller heap: its
     /// piece went back before a texture was made ([`not_fuller`]).
     static NOT_FULLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -193,6 +209,21 @@ pub(crate) fn strict<R>(away: (u64, u64), f: impl FnOnce() -> R) -> R {
     STRICT.with(|s| s.set(Some(away)));
     let _normal = Normal;
     f()
+}
+
+/// [`strict`] for a move out of a heap that is to be emptied (`crate::mips`
+/// `spend_kept`): that heap is mostly full of what goes after, so the search
+/// for a piece passes over it, and over each heap the move may not land in.
+pub(crate) fn strict_emptying<R>(away: (u64, u64), f: impl FnOnce() -> R) -> R {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            EMPTYING.with(|e| e.set(false));
+        }
+    }
+    EMPTYING.with(|e| e.set(true));
+    let _back = Back;
+    strict(away, f)
 }
 
 /// Whether the last texture made under [`strict`] on this thread was not
@@ -301,13 +332,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
             let block = block_size(host);
-            // The heaps' counts only with the packer (`LARP_TEX_COMPACT=1`).
-            match make_allocator(host, block, crate::mips::packer_on()) {
+            // The heaps' counts only for the packer (`LARP_TEX_COMPACT=1`) and the
+            // spending of the cache (`LARP_CACHE_BEFORE_DETAIL`).
+            match make_allocator(host, block, crate::mips::heaps_counted()) {
                 Ok(allocator) => {
                     let [med, top, tiny, ..] = pool_blocks(block);
                     tracing::info!(
                         transient = transient_pools_on(),
                         compact = crate::mips::packer_on(),
+                        counted = crate::mips::heaps_counted(),
                         "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
                          (top block {} MB, med {} MB, tiny {} MB), a heap made while the card's budget allows; \
                          streamed mips in pools of their own: LARP_TEX_TRANSIENT, heaps packed: LARP_TEX_COMPACT",
@@ -463,8 +496,8 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let strict = STRICT.with(std::cell::Cell::get);
-    // 2: a move of the packer's ([`strict`]).
-    let grow: i32 = if strict.is_some() { 2 } else { crate::cardmem::may_grow(block_size(host)).into() };
+    // 2: a move of the packer's ([`strict`]); 3: out of a heap to be emptied.
+    let grow: i32 = if strict.is_some() { 2 + i32::from(EMPTYING.with(std::cell::Cell::get)) } else { crate::cardmem::may_grow(block_size(host)).into() };
     let (away, more_than) = strict.unwrap_or((0, 0));
     let transient = TRANSIENT.with(std::cell::Cell::get) && transient_pools_on();
     // SAFETY: the allocator and the device are live; `desc` is a whole
@@ -488,7 +521,7 @@ pub(crate) fn texture(
     };
     if made.is_err() || texture.is_null() {
         // A move finding no room, or none fuller, is no error ([`strict`]).
-        if grow == 2 {
+        if grow >= 2 {
             NOT_FULLER.with(|n| n.set(made == NOT_FULLER_HR));
             return None;
         }
@@ -612,6 +645,50 @@ pub(crate) fn trim_empty() -> (u64, u64) {
         all_bytes += bytes;
     }
     (all_count, all_bytes)
+}
+
+/// Gives back the empty heap of each of the layer's pools in `which` (a bit
+/// a pool, [`leaving`]) whose other heaps have two heaps' room free: their
+/// count and bytes. The allocator keeps one empty heap a pool so that the
+/// next texture needs none made in a frame; a pool with less room keeps it.
+/// `all`: each pool's, wanted or not (over the budget).
+/// Not the targets' pool, nor the title's own textures' ([`TITLE_ALLOCATOR`]).
+pub(crate) fn trim_spares(which: u32, all: bool) -> (u64, u64) {
+    ALLOCATOR.get().and_then(Option::as_ref).map_or((0, 0), |a| trim_spares_of(a, which, all))
+}
+
+/// [`trim_spares`] for every pool of both allocators but the targets'.
+pub(crate) fn trim_all_spares() -> (u64, u64) {
+    let of = |a: &OnceLock<Option<Allocator>>| a.get().and_then(Option::as_ref).map_or((0, 0), |a| trim_spares_of(a, u32::MAX, false));
+    let ((n, bytes), (title_n, title_bytes)) = (of(&ALLOCATOR), of(&TITLE_ALLOCATOR));
+    (n + title_n, bytes + title_bytes)
+}
+
+fn trim_spares_of(allocator: &Allocator, which: u32, all: bool) -> (u64, u64) {
+    let (mut count, mut bytes) = (0, 0);
+    // SAFETY: the allocator lives for the run, and the shim locks each pool.
+    unsafe { larp_d3d12ma_trim_spares(allocator.0, which, all.into(), &mut count, &mut bytes) };
+    (count, bytes)
+}
+
+/// Whether `heap` stands empty in `pool` ([`leaving`]) as the one it keeps for
+/// its next texture: [`heap_used`] says 0, but the card's memory is still taken.
+pub(crate) fn is_spare(pool: u32, heap: u64) -> bool {
+    // SAFETY: the allocator lives for the run; the pool is read under its lock.
+    ALLOCATOR.get().and_then(Option::as_ref).is_some_and(|a| unsafe { larp_d3d12ma_spare(a.0, pool) } == heap)
+}
+
+/// `heap` ([`Where::heap`]) is being emptied (`on`), or no more: while it is,
+/// no move lands in it. Its pool, if anything lies in it.
+pub(crate) fn leaving(heap: u64, on: bool) -> Option<u32> {
+    // SAFETY: a look-up by number in the shim's counts, under its lock.
+    u32::try_from(unsafe { larp_d3d12ma_leaving(heap, on.into()) }).ok()
+}
+
+/// The bytes taken in `heap` now: 0 once it is empty ([`is_spare`]) or gone.
+pub(crate) fn heap_used(heap: u64) -> u64 {
+    // SAFETY: as [`leaving`].
+    unsafe { larp_d3d12ma_heap_used(heap) }
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
@@ -1163,6 +1240,232 @@ mod tests {
         };
         assert!(shim.place_as(&one, 2, false, (a, a_used)).is_err());
         assert_eq!(shim.pool(0)[0], heaps, "a move makes no heap");
+    }
+
+    /// A heap spent (`crate::mips` `spend_kept`), on real heaps: A holds one
+    /// texture shown, 5 kept and 2 free pieces, B 4 textures. Counting all A
+    /// holds, B is no fuller; counting what is shown, an ordinary move ends at
+    /// A's own hole, and one that empties A goes past it into B. Then the
+    /// kept ones go, and A goes back to the system.
+    #[test]
+    fn a_heap_of_kept_textures_empties_and_goes_back_on_warp() {
+        let _one = counts();
+        let mut shim = Shim::with(8 * MIB, true);
+        let one = texture(512, 512, 1, false);
+        for _ in 0..12 {
+            assert_eq!(shim.place(&one, true).map(|p| p.pool), Ok(Some(0)));
+        }
+        assert_eq!(shim.pool(0)[0], 2);
+        let b = shim.kept.split_off(8);
+        shim.kept.truncate(6);
+        let place = |shim: &Shim, t: &ID3D12Resource| where_in(shim, t).map(|w| (w.0, w.1)).unwrap();
+        let ((a, a_used), (b_heap, b_used)) = (place(&shim, &shim.kept[0]), place(&shim, &b[0]));
+        assert_eq!((a_used, b_used), (6 * MIB, 4 * MIB));
+        assert!(shim.place_as(&one, 3, false, (a, a_used)).is_err(), "B holds less than all of A");
+        assert_eq!(shim.pool(0)[2], 10, "what was refused went back");
+        let moved = shim.place_as(&one, 3, false, (a, MIB)).expect("a move into B");
+        assert_eq!((moved.pool, moved.how), (Some(0), 0));
+        assert_eq!(place(&shim, shim.kept.last().unwrap()).0, b_heap);
+        assert_eq!(shim.pool(0)[2], 11);
+        // The shown one's old texture and the kept ones go.
+        shim.kept.drain(..6);
+        let (mut count, mut bytes) = (0, 0);
+        for _ in 0..200 {
+            // SAFETY: the shim owns the allocator; both out pointers are ours.
+            unsafe { super::larp_d3d12ma_trim_empty(shim.heaps, &mut count, &mut bytes) };
+            if count > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!((count, bytes), (1, 8 * MIB));
+        assert_eq!(shim.pool(0), [1, 8 * MIB, 5]);
+    }
+
+    /// A heap being emptied takes no move, whichever heap the move is out of
+    /// (else the heap spent before takes what the next one gives, and neither
+    /// empties); and a heap's count tells when it has emptied.
+    #[test]
+    fn no_move_lands_in_a_heap_that_is_being_emptied_on_warp() {
+        let _one = counts();
+        let mut shim = Shim::with(8 * MIB, true);
+        let one = texture(512, 512, 1, false);
+        for _ in 0..12 {
+            assert_eq!(shim.place(&one, true).map(|p| p.pool), Ok(Some(0)));
+        }
+        // A: 6 of 8, B: 4 of 8.
+        let b = shim.kept.split_off(8);
+        shim.kept.truncate(6);
+        let place = |shim: &Shim, t: &ID3D12Resource| where_in(shim, t).map(|w| (w.0, w.1)).unwrap();
+        let ((a, _), (b_heap, b_used)) = (place(&shim, &shim.kept[0]), place(&shim, &b[0]));
+        assert_eq!(super::leaving(a, true), Some(0));
+        for grow in [2, 3] {
+            assert!(shim.place_as(&one, grow, false, (b_heap, b_used)).is_err(), "A is going");
+        }
+        assert_eq!((super::heap_used(a), super::heap_used(b_heap)), (6 * MIB, 4 * MIB));
+        // It is not going after all: moves may land in it again.
+        assert_eq!(super::leaving(a, false), Some(0));
+        assert!(shim.place_as(&one, 3, false, (b_heap, b_used)).is_ok());
+        assert_eq!(place(&shim, shim.kept.last().unwrap()).0, a);
+        shim.kept.clear();
+        for _ in 0..200 {
+            if super::heap_used(a) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!((super::heap_used(a), super::leaving(a, true)), (0, None));
+    }
+
+    /// The heap to be emptied has more holes than a search went past before
+    /// 1.3.58's second change (16), and it is walked first: the move still
+    /// finds the other heap.
+    #[test]
+    fn a_move_out_goes_past_all_the_holes_of_its_own_heap_on_warp() {
+        let _one = counts();
+        let mut shim = Shim::with(8 * MIB, true);
+        // 128 KiB, 64 to a heap: A keeps 44 (20 holes), B, last made, 20.
+        let small = texture(128, 256, 1, false);
+        for _ in 0..128 {
+            shim.place(&small, true).unwrap();
+        }
+        let mut b = shim.kept.split_off(64);
+        b.truncate(20);
+        let mut a: Vec<_> = std::mem::take(&mut shim.kept);
+        a.truncate(44);
+        let (heap, pool) = (where_in(&shim, &a[0]).unwrap().0, where_in(&shim, &b[0]).unwrap().0);
+        assert_ne!(heap, pool);
+        let moved = shim.place_as(&small, 3, false, (heap, 128 * KIB));
+        assert!(moved.is_ok(), "{moved:?}");
+        assert_eq!(where_in(&shim, shim.kept.last().unwrap()).unwrap().0, pool);
+    }
+
+    /// More holes than the 64 refused pieces a search held before: 68 in the
+    /// heap to be emptied, and as many in one let go before it and not empty
+    /// yet, both walked before the emptier one there is room in. Each move
+    /// finds that one, and takes no hole of the others.
+    #[test]
+    fn a_heap_of_many_holes_can_be_emptied_on_warp() {
+        let _one = counts();
+        let mut shim = Shim::with(8 * MIB, true);
+        // 64 KiB, 128 to a heap: A and B keep 60 each (20 of A's are shown,
+        // the rest is cache), C, last made, 30.
+        let small = texture(128, 128, 1, false);
+        assert_eq!(shim.size(&small), 64 * KIB);
+        for _ in 0..3 * 128 {
+            shim.place(&small, true).unwrap();
+        }
+        let mut c = shim.kept.split_off(256);
+        let mut b = shim.kept.split_off(128);
+        let mut a = std::mem::take(&mut shim.kept);
+        a.truncate(60);
+        b.truncate(60);
+        c.truncate(30);
+        let heap = |shim: &Shim, t: &ID3D12Resource| where_in(shim, t).unwrap().0;
+        let [a_heap, b_heap, c_heap] = [&a, &b, &c].map(|of| heap(&shim, &of[0]));
+        assert!(a_heap != b_heap && b_heap != c_heap && a_heap != c_heap);
+        super::leaving(b_heap, true);
+        super::leaving(a_heap, true);
+        for n in 0..20 {
+            let moved = shim.place_as(&small, 3, false, (a_heap, 20 * 64 * KIB));
+            assert!(moved.is_ok(), "{n}: {moved:?}");
+            assert_eq!(heap(&shim, shim.kept.last().unwrap()), c_heap, "{n}");
+        }
+        assert_eq!((super::heap_used(a_heap), super::heap_used(b_heap)), (60 * 64 * KIB, 60 * 64 * KIB));
+    }
+
+    /// A streamed texture that spilled into a pool that is not the transient
+    /// ones' is moved within the pool it lies in, whatever the switch says.
+    #[test]
+    fn a_spilled_transient_texture_moves_within_the_pool_it_lies_in_on_warp() {
+        let _one = counts();
+        let mut shim = Shim::with(8 * MIB, true);
+        let one = texture(512, 512, 1, false);
+        for _ in 0..12 {
+            assert_eq!(shim.place(&one, true).map(|p| p.pool), Ok(Some(0)));
+        }
+        let b = shim.kept.split_off(8);
+        shim.kept.truncate(2);
+        let (a, _) = where_in(&shim, &shim.kept[0]).map(|w| (w.0, w.1)).unwrap();
+        let moved = shim.place_as(&one, 3, true, (a, 2 * MIB)).expect("a move within the plain pool");
+        assert_eq!(moved.pool, Some(0));
+        assert_eq!(where_in(&shim, shim.kept.last().unwrap()).unwrap().0, where_in(&shim, &b[0]).unwrap().0);
+    }
+
+    /// The empty heap a pool keeps for its next texture stays while the pool
+    /// has no room elsewhere, goes once two heaps' room is free in the
+    /// others, and only in the pools asked for; the targets' always stays.
+    #[test]
+    fn a_pool_keeps_the_spare_heap_it_wants_on_warp() {
+        let trim_as = |shim: &Shim, which: u32, all: bool| {
+            let (mut count, mut bytes) = (0, 0);
+            // SAFETY: the shim owns the allocator; both out pointers are ours.
+            unsafe { super::larp_d3d12ma_trim_spares(shim.heaps, which, all.into(), &mut count, &mut bytes) };
+            (count, bytes)
+        };
+        let trim = |shim: &Shim, which: u32| trim_as(shim, which, false);
+        let (one, target) = (texture(512, 512, 1, false), texture(512, 512, 1, true));
+        for (holes, goes) in [(15, false), (16, true)] {
+            let mut shim = Shim::new(8 * MIB);
+            // An empty heap in the targets' pool.
+            assert_eq!(shim.place(&target, true).unwrap().pool, Some(1));
+            shim.kept.clear();
+            // SAFETY: the shim owns the allocator.
+            let spare = |shim: &Shim, pool| unsafe { super::larp_d3d12ma_spare(shim.heaps, pool) };
+            assert_ne!(spare(&shim, 1), 0);
+            // Four full heaps and a fifth with one piece; then `holes` pieces
+            // go from the four, none of them emptied, and the fifth's last.
+            for _ in 0..33 {
+                shim.place(&one, true).unwrap();
+            }
+            assert_eq!(shim.pool(0), [5, 40 * MIB, 33]);
+            let last = shim.kept.pop();
+            assert_eq!(spare(&shim, 0), 0, "none is empty");
+            let mut n = 0;
+            shim.kept.retain(|_| {
+                n += 1;
+                (n - 1) % 8 >= 4 || (n - 1) / 8 * 4 + (n - 1) % 8 >= holes
+            });
+            drop(last);
+            assert_eq!(shim.pool(0), [5, 40 * MIB, 32 - holes]);
+            // The one that emptied and stays is known for what it is.
+            assert_ne!(spare(&shim, 0), 0);
+            assert_eq!([spare(&shim, 3), spare(&shim, 99)], [0, 0]);
+            assert_eq!(trim(&shim, 1 << 3), (0, 0), "another pool was asked");
+            assert_eq!(trim(&shim, u32::MAX), if goes { (1, 8 * MIB) } else { (0, 0) }, "{holes} MiB free elsewhere");
+            assert_eq!(shim.pool(0)[0], 5 - u64::from(goes));
+            assert_eq!(spare(&shim, 0) == 0, goes);
+            assert_eq!(shim.pool(1), [1, 8 * MIB, 0], "the targets' spare stays");
+            // Over the budget it goes, wanted or not; the targets' still stays.
+            assert_eq!(trim_as(&shim, u32::MAX, true), if goes { (0, 0) } else { (1, 8 * MIB) });
+            assert_eq!([shim.pool(0)[0], shim.pool(1)[0]], [4, 1]);
+        }
+    }
+
+    /// A heap is said to be as large as it is: its pool's size, for a texture of
+    /// more than half of it too (the allocator gives those a heap of their own
+    /// only in pools with no heap size set, not here); and one too large for the
+    /// pools has its own heap, which counts too and goes back with it.
+    #[test]
+    fn a_heap_is_said_to_be_as_large_as_it_is_on_warp() {
+        let _one = counts();
+        let mut shim = Shim::with(8 * MIB, true);
+        let lies = |shim: &mut Shim, desc: &D3D12_RESOURCE_DESC| {
+            let size = shim.size(desc);
+            shim.place(desc, true).unwrap();
+            (size, where_in(shim, shim.kept.last().unwrap()).map(|w| (w.1, w.2, w.3)))
+        };
+        assert_eq!(lies(&mut shim, &texture(512, 512, 1, false)), (MIB, Some((MIB, 8 * MIB, MIB))));
+        let (size, own) = lies(&mut shim, &texture(1024, 1280, 1, false));
+        assert!(size > 4 * MIB && size < 8 * MIB, "{size}");
+        assert_eq!(own, Some((size, 8 * MIB, size)));
+        assert_eq!(shim.pool(4), [1, 8 * MIB, 1]);
+        let (size, own) = lies(&mut shim, &texture(2048, 2048, 1, false));
+        assert_eq!((size, own), (16 * MIB, Some((16 * MIB, 16 * MIB, 16 * MIB))));
+        let heap = where_in(&shim, shim.kept.last().unwrap()).unwrap().0;
+        assert_eq!((super::heap_used(heap), super::leaving(heap, true)), (16 * MIB, None));
+        shim.kept.clear();
+        assert_eq!(super::heap_used(heap), 0);
     }
 
     /// The counts' own cases (`d3d12ma/shim.cpp`, #4113): a move lands only

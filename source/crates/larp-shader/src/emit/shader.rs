@@ -10,6 +10,9 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`Module::listing`] of the last module finished on this thread, after
+    /// its clean-up, for tests.
+    pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -134,6 +137,10 @@ pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
 pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 
+/// The last byte offset a raw access may have ([`Shader::op`]): past every
+/// view.
+const RAW_MOST: u32 = 0x7fff_ffc0;
+
 /// The view-heap slot of the raw view of the title memory the card reads
 /// in place (the title's graphics heap), which a table's constants are
 /// read through by offset ([`CONSTANTS_IN_HEAP`]): the first slot past the
@@ -244,6 +251,7 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -251,6 +259,7 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_16BIT: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -401,6 +410,9 @@ pub(crate) struct Shader {
     /// cannot wrap. (Not [`Shader::bounded`]: a bound on the shift alone
     /// is shared by loads far apart, which keeps it live across them.)
     pub shifts: std::collections::HashSet<V>,
+    /// Byte offsets that [`Shader::shifted`] has bounded already, with the
+    /// largest constant each may still take before it passes [`RAW_MOST`].
+    fits: std::collections::HashMap<V, u32>,
 }
 
 impl Shader {
@@ -494,6 +506,7 @@ impl Shader {
             entry,
             bounded: Default::default(),
             shifts: Default::default(),
+            fits: Default::default(),
         }
     }
 
@@ -612,7 +625,7 @@ impl Shader {
             // the first coordinate.
             139 | 140 | 68 | 69 | 79 | 78 if clamp => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { RAW_MOST };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     // (Byte offsets only: an element index wraps by other steps.)
@@ -620,7 +633,9 @@ impl Shader {
                     // including Wave32/NVIDIA so consecutive loads share one `UMin`, fold
                     // `+k` into immediate offsets, and vectorize (`LDG.E.64`/`.128`) while
                     // keeping every wrapped offset strictly `< most`.
-                    let v = if matches!(opcode, 139 | 140) {
+                    let v = if most == RAW_MOST && self.fits.contains_key(&args[at]) {
+                        args[at]
+                    } else if matches!(opcode, 139 | 140) {
                         self.bound(block, args[at], most)
                     } else {
                         let last = self.m.i32(most);
@@ -672,7 +687,10 @@ impl Shader {
     /// constants alone, and the host compiler merges them and takes the
     /// constant as the instruction's offset, as the console code does,
     /// instead of a bound per dword.
-    fn bound(&mut self, block: usize, x: V, most: u32) -> V {
+    pub(in crate::emit) fn bound(&mut self, block: usize, x: V, most: u32) -> V {
+        if most == RAW_MOST && self.fits.contains_key(&x) {
+            return x;
+        }
         let i32t = self.t.i32;
         let split = self.m.add_operands(x).and_then(|(a, b)| {
             let k = |v: V| self.m.int_sum(v);
@@ -691,6 +709,9 @@ impl Shader {
         if let Some((base, k)) = split
             && k > 0
         {
+            if most == RAW_MOST && self.fits.get(&base).is_some_and(|&room| k <= room) {
+                return x;
+            }
             let reach = CONSTANTS_REACH as u32;
             let (last, most_k) = if self.bounded.contains(&base) || self.shifts.contains(&base) {
                 (reach, most - reach)
@@ -706,6 +727,81 @@ impl Shader {
         }
         let last = self.m.i32(most);
         self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[x, last])
+    }
+
+    /// The shift `shift` of a list's word read at a place the program computes, for
+    /// [`Shader::shifted`]. Past the list such a word is any number, and so is its shift: with
+    /// `LARP_ONE_BOUND` nothing after the sum would keep it below [`RAW_MOST`]. Stopped at
+    /// [`CONSTANTS_REACH`], which no view's shift passes, the access reads nothing.
+    pub fn held_shift(&mut self, block: usize, shift: V) -> V {
+        let reach = CONSTANTS_REACH as u32;
+        if super::trims().bound == super::OneBound::Off || self.m.known_u32_max(shift, 12) <= reach {
+            return shift;
+        }
+        let (i32t, last) = (self.t.i32, self.m.i32(reach));
+        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, last])
+    }
+
+    /// The byte offset `off` through a raw view that begins `shift` bytes
+    /// early (at most `shift_max`): `off + shift`, or `off` itself where the
+    /// sum passes 2^32. Such an `off` lies above 2^31 with every shift there
+    /// is, so [`Shader::bound`] then takes it to [`RAW_MOST`].
+    ///
+    /// With `LARP_ONE_BOUND` ([`super::OneBound`]) the bound comes first:
+    /// `min(off, RAW_MOST - shift) + shift` is that same byte, with no sum
+    /// that can wrap and so no test for it. What stands in `fits` is not
+    /// bounded again, so `shift` must keep to `shift_max`
+    /// ([`Shader::held_shift`]).
+    pub fn shifted(&mut self, block: usize, off: V, shift: V, shift_max: u32) -> V {
+        use super::OneBound;
+        use super::bitcode::{Bin, pred};
+        // (no shift: the offset itself; tequila 9c7bb0883)
+        if self.m.int_value(shift) == Some(0) {
+            return off;
+        }
+        // `off <= u32::MAX - shift_max` guarantees `off + shift <= u32::MAX`
+        // (cannot wrap 32 bits).
+        if self.m.known_u32_max(off, 12) <= u32::MAX - shift_max {
+            return self.m.bin(block, Bin::Add, off, shift);
+        }
+        let form = super::trims().bound;
+        if form == OneBound::Off || u64::from(shift_max) > CONSTANTS_REACH {
+            let biased = self.m.bin(block, Bin::Add, off, shift);
+            let wrapped = self.m.cmp(block, pred::IULT, biased, shift);
+            return self.m.select(block, wrapped, off, biased);
+        }
+        // Room for the constant and for one more: both stay past
+        // `CONSTANTS_REACH`, so past every view, and within `RAW_MOST`.
+        const ROOM: u32 = 63;
+        let small = |k: Option<u32>| k.filter(|k| (1..=ROOM).contains(k));
+        let split = match self.m.add_operands(off) {
+            Some((a, b)) if form == OneBound::Shared => match (small(self.m.int_sum(a)), small(self.m.int_sum(b))) {
+                (_, Some(k)) => Some((a, k)),
+                (Some(k), _) => Some((b, k)),
+                _ => None,
+            },
+            _ => None,
+        };
+        // (`(x - 1) * stride` and the dwords after it: at 0 the sum comes back to the first
+        // bytes, which the console reads. Such a sum is bounded whole.)
+        let (base, k) = split.filter(|&(base, _)| !self.m.takes_away(base)).unwrap_or((off, 0));
+        let (last, room) = match form {
+            OneBound::Shared => (RAW_MOST - 2 * (ROOM + 1), ROOM),
+            _ => (RAW_MOST, 0),
+        };
+        let last = self.m.i32(last);
+        let last = self.m.bin(block, Bin::Sub, last, shift);
+        let i32t = self.t.i32;
+        let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[base, last]);
+        let v = self.m.bin(block, Bin::Add, v, shift);
+        self.fits.insert(v, if k == 0 { room } else { 2 * room });
+        if k == 0 {
+            return v;
+        }
+        let k = self.m.i32(k);
+        let v = self.m.bin(block, Bin::Add, v, k);
+        self.fits.insert(v, room);
+        v
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -1002,6 +1098,10 @@ impl Shader {
                 host_wave: if super::lower::host_uses_wave32() { 32 } else { 64 },
                 title_lds_dwords: self.lds_dwords,
                 total_lds_dwords: self.lds_dwords,
+                legacy_mul: super::legacy_mul(),
+                list_hoist: super::list_forms().hoist,
+                list_loops: super::list_forms().loops,
+                nan_halves: super::trims().nan_halves,
             };
             self.m.optimise_with_key_and_ctx(passes | super::shader_d2(), self.code_key, &ctx);
             if self.pixel && passes & super::bitcode::opt::DEAD != 0 {
@@ -1014,6 +1114,7 @@ impl Shader {
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::MIN_PRECISION | flags::NATIVE_16BIT, used.native_16bit),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -1029,7 +1130,16 @@ impl Shader {
             if recover_early_depth && self.can_recover_early_depth(&used) {
                 self.flags |= flags::EARLY_DEPTH;
             }
+            if used.native_16bit {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+            }
+        } else if self.m.usage().native_16bit {
+            self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+        } else {
+            self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
+        #[cfg(test)]
+        LISTING.with(|l| l.replace(self.m.listing()));
     }
 
     /// Whether a pixel program tested late by the console can safely declare
@@ -1409,6 +1519,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

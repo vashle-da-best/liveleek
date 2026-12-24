@@ -3345,6 +3345,15 @@ impl HostTexture {
         Self::own(texture, 0)
     }
 
+    /// The host copy of a title texture, made in host layout `layout`.
+    #[cfg(test)]
+    pub(crate) fn titles_for_test(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        layout: u32,
+    ) -> HostTexture {
+        Self::new(texture, layout)
+    }
+
     /// The host copy of a resource object at a loaded handle
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
@@ -4145,13 +4154,16 @@ fn new_resource(
     })
 }
 
-impl Drop for Resource {
-    fn drop(&mut self) {
+impl Resource {
+    /// Out of the tables that find a resource by its memory: at its end, or
+    /// before, when the title uses the memory anew while a list written down
+    /// still names the resource (`crate::list::keep_back`). Each entry goes
+    /// by the resource's own identity, so a second time finds none.
+    fn leave_addresses(&self) {
         // Out of the table of textures first: whoever looks at the ones in
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
-            crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -4176,6 +4188,29 @@ impl Drop for Resource {
                     }
                 }
             }
+        }
+        if let Backing::Address(at) = self.backing {
+            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
+        }
+        if self.desc.dimension == BUFFER {
+            crate::shadow::unregister(
+                std::ptr::from_ref::<Resource>(self) as usize,
+                self.data() as u64,
+            );
+        }
+    }
+
+    /// The bytes of its memory (1 if they are not known).
+    fn bytes(&self) -> u64 {
+        if self.desc.dimension == BUFFER { self.desc.width } else { footprint(&self.desc).map_or(1, |title| title.size) }
+    }
+}
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        self.leave_addresses();
+        if self.desc.dimension != BUFFER {
+            crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
         }
         let made = self
             .host
@@ -4218,18 +4253,9 @@ impl Drop for Resource {
             }
             crate::host::retire_release(bytes, (host, twin));
         }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
-        }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        if self.desc.dimension == BUFFER {
-            crate::shadow::unregister(
-                std::ptr::from_ref::<Resource>(self) as usize,
-                self.data() as u64,
-            );
-        }
         // The title's last Release of an object at a loaded handle: the
         // object names the handle no longer (its host copy, the handle's
         // texture, was retired above with the lists that hold it).
@@ -4414,6 +4440,12 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         "resource at an address"
     );
+    // (A texture the layer makes for a placed view passes no device.)
+    if !this.is_null() {
+        crate::list::made_anew(address, || {
+            if desc.dimension == BUFFER { desc.width } else { footprint(&desc).map_or(1, |title| title.size) }
+        });
+    }
     const DEFAULT: HeapProperties = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -4587,6 +4619,18 @@ pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(&address)
         .then_some(ObjectAt::Created)
+}
+
+/// The bytes of the texture object at `address`, the largest if there are
+/// several: none if there is no such object ([`object_at`]), `Some(None)` if
+/// its size is not known.
+pub(crate) fn bytes_at(address: u64) -> Option<Option<u64>> {
+    // (Each under its table's lock: a texture leaves the table before it is
+    // freed.)
+    let bytes = |object: usize| footprint(&resource(object as This).desc).map(|f| f.size);
+    let target = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).get(&address).map(|&o| bytes(o));
+    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    addressed.get(&address).into_iter().flatten().map(|&o| bytes(o)).chain(target).max()
 }
 
 /// Diagnostics: what is known of the textures whose memory starts at
@@ -5010,6 +5054,9 @@ pub(crate) extern "system" fn create_placed(
         );
         return E_INVALIDARG;
     }
+    // SAFETY: the offset lies in the heap's memory (`fits`).
+    let at = unsafe { h.memory.ptr.as_ptr().add(offset as usize) } as u64;
+    crate::list::made_anew(at, || footprint(&desc).map_or(1, |info| info.size));
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
     let made = hand_out_resource(
@@ -5030,6 +5077,53 @@ pub(crate) extern "system" fn create_placed(
     made
 }
 
+/// A texture the title makes at `address` (64 x 64, RGBA8), as its call does.
+#[cfg(test)]
+pub(crate) fn texture_for_test(address: u64) -> This {
+    let desc = ResourceDesc1 {
+        dimension: 3,
+        alignment: 0,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0,
+        mip_region: [0; 3],
+    };
+    let (device, mut out) = (std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast(), std::ptr::null());
+    assert_eq!(create_at_address(device, address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+    out
+}
+
+/// A buffer of `len` bytes the title makes, and where its bytes are.
+#[cfg(test)]
+pub(crate) fn buffer_for_test(len: u64) -> (This, *mut u8) {
+    let desc = ResourceDesc {
+        dimension: BUFFER,
+        alignment: 0,
+        width: len,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags: 0,
+    };
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+    let mut out = std::ptr::null();
+    assert_eq!(
+        create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out),
+        S_OK
+    );
+    (out, buffer_bytes(out).unwrap().0)
+}
+
 extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         RESOURCE,
@@ -5038,8 +5132,19 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
         out,
     )
 }
+/// (The last release waits while a list written down is not translated: a
+/// table it reads may name the resource, `crate::list::keep_back`.)
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_or_keep::<Resource>(this, crate::list::releases_wait, |this| {
+        let r = resource(this);
+        crate::list::keep_back(
+            this,
+            r.data() as u64,
+            r.bytes(),
+            |this| resource(this).leave_addresses(),
+            object::free_kept::<Resource>,
+        );
+    })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.

@@ -431,42 +431,42 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
-        println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        larp_core::say!("settings       menu: panel_shown -> {}", name(o.values[to].1));
         return;
     }
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
             if let Err(e) = set_controls_value(o.key, value) {
-                println!("settings       menu: controls.ini not written ({e})");
+                larp_core::say!("settings       menu: controls.ini not written ({e})");
             }
         }
     }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         larp_gpu::overlay::panels::set(o.key, value);
-        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        larp_core::say!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
         return;
     }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
-        println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        larp_core::say!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
     if o.key == "ds_trigger_strength" {
         crate::modules::gameinput::set_dualsense_trigger_intensity(value);
-        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        larp_core::say!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_lightbar" {
         crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
-        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        larp_core::say!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_haptics" {
         let now = crate::modules::gameinput::set_dualsense_haptics(value);
-        println!(
+        larp_core::say!(
             "settings       menu: ds_haptics -> {}{}",
             name(o.values[to].1),
             if now { "" } else { " at the next start" }
@@ -477,10 +477,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         if let Ok(db) = value.parse::<f32>() {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
-        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        larp_core::say!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
         return;
     }
-    println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    larp_core::say!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 
 /// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
@@ -502,7 +502,7 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
         return;
     }
     menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
-    println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
+    larp_core::say!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
@@ -610,12 +610,15 @@ pub(super) fn restart() -> bool {
     larp_gpu::pipeline::save_pipeline_cache();
     match cmd.spawn() {
         Ok(_) => {
-            println!("settings       menu: restarting");
+            larp_core::say!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
+            larp_core::logging::flush();
+            // (The exit ends the sampler: not while it has this thread stopped.)
+            larp_loader::sampling::hold().for_good();
             std::process::exit(0);
         }
         Err(e) => {
-            println!("settings       menu: restart not started ({e})");
+            larp_core::say!("settings       menu: restart not started ({e})");
             false
         }
     }
@@ -633,7 +636,7 @@ static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
 /// cause of 0x887A0005, #2925).
 pub fn shader_heap_is(read: Option<Option<u32>>) {
     if let Some(line) = heap_line(read) {
-        println!("nvidia         {line}");
+        larp_core::say!("nvidia         {line}");
     }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
 }
@@ -692,7 +695,7 @@ pub(super) fn set_heap(mb: u32) -> bool {
     if started {
         *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
+    larp_core::say!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
     started
 }
 
@@ -939,5 +942,71 @@ mod tests {
 
         assert!(is_fixed);
         assert_eq!(shown, "streamline");
+    }
+
+    /// A real process (this test again) whose output nobody reads any more,
+    /// as when the launcher was closed: the menu and Alt+Enter still work.
+    #[test]
+    fn a_change_with_the_launcher_gone_ends_nothing() {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        const CHILD: &str = "LARP_TEST_SETTINGS_CHILD";
+        const READY: &str = "ready to change";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            // The test program's own lines are out; then until our output is closed.
+            larp_core::say!("{READY}");
+            let _ = std::io::stdin().read(&mut [0]);
+            let mut s = State {
+                path: std::path::PathBuf::from(dir).join("settings.ini"),
+                file: super::super::file::File::parse(""),
+                opts: Vec::new(),
+                menu: super::super::menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            };
+            let row = start("panel_scale").expect("panel_scale");
+            set(&mut s, row, 1);
+            alt_enter_switched(&mut s, true);
+            menu::switch_console(&mut s);
+            shader_heap_is(Some(None));
+            std::process::exit(5);
+        }
+        let dir = std::env::temp_dir().join(format!("larp-extra-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "settings::extra::tests::a_change_with_the_launcher_gone_ends_nothing", "--nocapture"])
+            .env(CHILD, &dir)
+            .env_remove("LARP_DISPLAY_MODE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut out, mut said, mut byte) = (child.stdout.take().unwrap(), Vec::new(), [0]);
+        while !said.ends_with(READY.as_bytes()) {
+            assert_eq!(out.read(&mut byte).unwrap(), 1, "the child did not start");
+            said.push(byte[0]);
+        }
+        drop(out);
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let code = child.wait().unwrap().code();
+        let kept = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, Some(5));
+        assert!(kept.contains("display_mode = borderless") && kept.contains("console = series-s"), "{kept:?}");
+    }
+
+    /// `println!` panics when nobody reads: here it is `larp_core::say!`.
+    #[test]
+    fn the_settings_never_use_println() {
+        for (file, text) in [
+            ("settings.rs", include_str!("../settings.rs")),
+            ("extra.rs", include_str!("extra.rs")),
+            ("menu.rs", include_str!("menu.rs")),
+            ("share.rs", include_str!("share.rs")),
+        ] {
+            assert!(!text.contains(concat!("print", "ln!(")), "{file}");
+        }
     }
 }

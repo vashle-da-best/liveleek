@@ -41,9 +41,10 @@
 //!   past 200 characters.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -71,14 +72,52 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 /// I/O. Set `LARP_SYNC_LOG=1` to write synchronously (for crash triage).
 const ASYNC_LOG_CAPACITY: usize = 4096;
 
+/// How long [`flush`] waits at most. Whoever reads the log may have stopped
+/// reading or be gone; the process ends all the same.
+const FLUSH_LIMIT: Duration = Duration::from_secs(1);
+
 enum LogMsg {
     Bytes(Vec<u8>),
-    Flush(mpsc::SyncSender<()>),
+    /// All before it is wanted out; its number is then in `AsyncSink::flushed`.
+    Flush(u64),
 }
 
 struct AsyncSink {
     tx: SyncSender<LogMsg>,
     dropped: AtomicU64,
+    /// Flushes asked for, and the last one done.
+    asked: AtomicU64,
+    flushed: Arc<AtomicU64>,
+}
+
+impl AsyncSink {
+    /// Queues `msg`, waiting for room until `end`.
+    fn send_until(&self, mut msg: LogMsg, end: Instant) -> bool {
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(back)) if Instant::now() < end => msg = back,
+                Err(_) => return false,
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until every line queued so far is written, until `end` at most.
+    /// Allocates nothing: a crash report calls it too.
+    fn flush_until(&self, end: Instant) -> bool {
+        let number = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+        if !self.send_until(LogMsg::Flush(number), end) {
+            return false;
+        }
+        while self.flushed.load(Ordering::Acquire) < number {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
 }
 
 static ASYNC_SINK: OnceLock<AsyncSink> = OnceLock::new();
@@ -89,6 +128,8 @@ fn sync_log_enabled(val: Option<&str>) -> bool {
 
 fn spawn_async_sink<W: Write + Send + 'static>(mut writer: W) -> AsyncSink {
     let (tx, rx) = mpsc::sync_channel::<LogMsg>(ASYNC_LOG_CAPACITY);
+    let flushed = Arc::new(AtomicU64::new(0));
+    let done = flushed.clone();
     let _ = std::thread::Builder::new().name("larp-log".into()).spawn(move || {
         while let Ok(msg) = rx.recv() {
             match msg {
@@ -100,34 +141,56 @@ fn spawn_async_sink<W: Write + Send + 'static>(mut writer: W) -> AsyncSink {
                             LogMsg::Bytes(more) => {
                                 let _ = writer.write_all(&more);
                             }
-                            LogMsg::Flush(done) => {
+                            LogMsg::Flush(number) => {
                                 let _ = writer.flush();
-                                let _ = done.send(());
+                                done.fetch_max(number, Ordering::Release);
                             }
                         }
                     }
                     let _ = writer.flush();
                 }
-                LogMsg::Flush(done) => {
+                LogMsg::Flush(number) => {
                     let _ = writer.flush();
-                    let _ = done.send(());
+                    done.fetch_max(number, Ordering::Release);
                 }
             }
         }
         let _ = writer.flush();
     });
-    AsyncSink { tx, dropped: AtomicU64::new(0) }
+    AsyncSink { tx, dropped: AtomicU64::new(0), asked: AtomicU64::new(0), flushed }
 }
 
-/// Flushes all queued async log lines to stderr (no-op if synchronous logging
-/// is active or logging has not been initialized).
-pub fn flush() {
-    if let Some(sink) = ASYNC_SINK.get() {
-        let (done_tx, done_rx) = mpsc::sync_channel(1);
-        if sink.tx.send(LogMsg::Flush(done_tx)).is_ok() {
-            let _ = done_rx.recv();
-        }
+/// Waits until the lines logged so far are out, [`FLUSH_LIMIT`] at most: false
+/// if they were not by then. Call it before every deliberate end of the
+/// process, or the line that says why is lost: a thread of its own writes them.
+/// (Nothing to do if logging is synchronous or not set up.)
+pub fn flush() -> bool {
+    if WRITER_ENDED.load(Ordering::Acquire) {
+        return ASYNC_SINK.get().is_none();
     }
+    ASYNC_SINK.get().is_none_or(|sink| sink.flush_until(Instant::now() + FLUSH_LIMIT))
+}
+
+static WRITER_ENDED: AtomicBool = AtomicBool::new(false);
+
+/// The thread that writes the log was ended with the others (the end of the
+/// process): nothing waits for it any more.
+pub fn writer_ended() {
+    WRITER_ENDED.store(true, Ordering::Release);
+}
+
+/// `println!` that goes on when nobody reads: the launcher that reads our
+/// output may be gone, and `println!` panics then. For whatever is said while
+/// the title runs. In one piece, like `println!`'s own line.
+#[macro_export]
+macro_rules! say {
+    ($($what:tt)*) => { $crate::logging::say_line(::std::format!($($what)*)) };
+}
+
+/// See [`say!`](crate::say).
+pub fn say_line(mut line: String) {
+    line.push('\n');
+    let _ = io::stdout().write_all(line.as_bytes());
 }
 
 #[derive(Clone, Copy)]
@@ -155,9 +218,9 @@ impl Drop for AsyncLineWriter {
         }
         if let Some(sink) = ASYNC_SINK.get() {
             let buf = std::mem::take(&mut self.buf);
-            if std::thread::panicking() {
-                let _ = sink.tx.send(LogMsg::Bytes(buf));
-                flush();
+            if std::thread::panicking() && !WRITER_ENDED.load(Ordering::Acquire) {
+                let end = Instant::now() + FLUSH_LIMIT;
+                let _ = sink.send_until(LogMsg::Bytes(buf), end) && sink.flush_until(end);
                 return;
             }
             match sink.tx.try_send(LogMsg::Bytes(buf)) {
@@ -218,7 +281,9 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
 
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);
     impl Write for SharedBuf {
@@ -247,9 +312,152 @@ mod tests {
         let sink = spawn_async_sink(SharedBuf(out.clone()));
         sink.tx.send(LogMsg::Bytes(b"first\n".to_vec())).unwrap();
         sink.tx.send(LogMsg::Bytes(b"second\n".to_vec())).unwrap();
-        let (done_tx, done_rx) = mpsc::sync_channel(1);
-        sink.tx.send(LogMsg::Flush(done_tx)).unwrap();
-        done_rx.recv().unwrap();
+        assert!(sink.flush_until(Instant::now() + Duration::from_secs(30)));
         assert_eq!(&*out.lock().unwrap(), b"first\nsecond\n");
+    }
+
+    /// A writer that never comes back: the wait ends in time, with room in
+    /// the queue and without.
+    #[test]
+    fn a_flush_that_cannot_be_done_ends_in_time() {
+        struct Stuck;
+        impl Write for Stuck {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                loop {
+                    std::thread::park();
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = spawn_async_sink(Stuck);
+        sink.tx.send(LogMsg::Bytes(b"held\n".to_vec())).unwrap();
+        let limit = Duration::from_millis(200);
+        for fill in [false, true] {
+            while fill && sink.tx.try_send(LogMsg::Bytes(Vec::new())).is_ok() {}
+            let start = Instant::now();
+            assert!(!sink.flush_until(start + limit));
+            assert!(start.elapsed() >= limit && start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        }
+    }
+
+    // ---- a real process that ends on purpose
+
+    const CHILD: &str = "LARP_TEST_LOGGING_CHILD";
+    const LINES: usize = 500;
+    const READY: &str = "ready to say it";
+
+    /// Not a test by itself: what the two below start.
+    #[test]
+    fn child() {
+        let Ok(what) = std::env::var(CHILD) else { return };
+        if what == "said" {
+            // The test program's own lines are out; then until the parent has
+            // closed our output.
+            println!("{READY}");
+            let _ = io::stdin().read(&mut [0]);
+            crate::say!("{what}: to nobody");
+            let print = std::panic::catch_unwind(|| println!("to nobody"));
+            // The code tells what `println!` does there.
+            std::process::exit(if print.is_err() { 81 } else { 82 });
+        }
+        if what == "ended" {
+            init();
+            writer_ended();
+            let start = Instant::now();
+            let done = flush();
+            std::process::exit(if !done && start.elapsed() < Duration::from_millis(900) { 83 } else { 84 });
+        }
+        init();
+        for i in 0..LINES {
+            tracing::error!("{what}: line {i} {}", "x".repeat(200));
+        }
+        tracing::error!("{what}: the last line");
+        let start = Instant::now();
+        let done = flush();
+        let ms = start.elapsed().as_millis();
+        // The code tells the parent what the log cannot.
+        std::process::exit(if done { 78 } else if (900..4000).contains(&ms) { 79 } else { 80 });
+    }
+
+    fn start(what: &str) -> Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "logging::tests::child", "--nocapture", "--test-threads=1"])
+            .env(CHILD, what)
+            .env_remove("LARP_LOG")
+            .env_remove("RUST_LOG")
+            .env_remove("LARP_SYNC_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_deliberate_exit_keeps_its_last_line() {
+        let mut child = start("kept");
+        let mut log = String::new();
+        // Slow at first, so the lines are still queued when the child wants to go.
+        std::thread::sleep(Duration::from_millis(300));
+        child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(78));
+        assert_eq!(log.lines().filter(|l| l.contains("kept: line ")).count(), LINES);
+        assert!(log.trim_end().ends_with("kept: the last line"), "{log}");
+    }
+
+    /// The pipe is open and full, and nobody reads it.
+    #[test]
+    fn a_deliberate_exit_does_not_wait_for_a_log_nobody_reads() {
+        let mut child = start("unread");
+        let end = Instant::now() + Duration::from_secs(60);
+        let code = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.code();
+            }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                panic!("the child did not end");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(code, Some(79));
+    }
+
+    /// The reader is gone: nothing to wait for.
+    #[test]
+    fn a_deliberate_exit_with_the_reader_gone() {
+        let mut child = start("gone");
+        drop(child.stderr.take());
+        assert_eq!(child.wait().unwrap().code(), Some(78));
+    }
+
+    /// The thread that writes the log was ended: no second is lost on it.
+    #[test]
+    fn a_flush_does_not_wait_for_a_writer_that_was_ended() {
+        assert_eq!(start("ended").wait().unwrap().code(), Some(83));
+    }
+
+    /// The launcher is gone: what is said goes nowhere and ends nothing,
+    /// where `println!` panics.
+    #[test]
+    fn what_is_said_to_nobody_ends_nothing() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "logging::tests::child", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "said")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut out, mut said, mut byte) = (child.stdout.take().unwrap(), Vec::new(), [0]);
+        while !said.ends_with(READY.as_bytes()) {
+            assert_eq!(out.read(&mut byte).unwrap(), 1, "the child did not start");
+            said.push(byte[0]);
+        }
+        drop(out);
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(81));
     }
 }

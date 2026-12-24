@@ -19,7 +19,19 @@ namespace Liveleek {
             public IntPtr Handle { get; }
             public WindowOwner(IntPtr handle) { Handle=handle; }
         }
-        internal bool WebRunning => Running;
+        internal bool WebRunning => Running || benchmark!=null;
+        internal static string[] Pages => LauncherPages;
+        /// Bench: the controls of the page shown, all of them or those that have a window of their own.
+        internal int ControlCount(bool created) {
+            int count=0;
+            var pending=new Stack<Control>(); pending.Push(main);
+            while(pending.Count>0) {
+                var c=pending.Pop();
+                if(!created || c.IsHandleCreated) count++;
+                foreach(Control child in c.Controls) pending.Push(child);
+            }
+            return count;
+        }
         internal bool TakeMinimizeRequest() { bool result=webMinimizeRequested; webMinimizeRequested=false; return result; }
         readonly Dictionary<Control,int> webIds=new Dictionary<Control,int>();
         readonly Dictionary<int,Control> webControls=new Dictionary<int,Control>();
@@ -30,13 +42,15 @@ namespace Liveleek {
             return id;
         }
         internal int WebPad() {
-            if(Running || WebWindowHandle==IntPtr.Zero || GetForegroundWindow()!=WebWindowHandle) return -1;
+            // The benchmark takes no input from the pad, so Stop can be reached with it.
+            if(Running && benchmark==null || WebWindowHandle==IntPtr.Zero || GetForegroundWindow()!=WebWindowHandle) return -1;
             return TryReadController(out int buttons) ? buttons : -1;
         }
         internal object WebDispatch(JsonElement request) {
             string kind=request.GetProperty("kind").GetString();
             if(kind=="pad") return new { kind="pad", buttons=WebPad() };
             if(kind=="pictures") return WebPictures(request);
+            if(kind=="catalog") return WebCatalogRows(request.GetProperty("mode").GetString()=="advanced");
             switch(kind) {
                 case "ready": case "poll": break;
                 case "navigate":
@@ -54,12 +68,19 @@ namespace Liveleek {
                 case "set":
                     ChangeWebControl(request.GetProperty("id").GetInt32(),request.GetProperty("value")); break;
                 case "mods": WebMods(request); break;
+                case "catalog-set": WebCatalogSet(request); break;
+                case "catalog-reset": WebCatalogReset(); break;
+                case "tour": WebTourDone(); break;
+                case "saves": WebSaves(request); break;
+                case "benchmark": WebBenchmark(request); break;
+                case "crash": WebCrash(request); break;
                 case "click":
                     var target=FindWebControl(request.GetProperty("id").GetInt32());
                     if(!(target is PillButton button)) throw new InvalidOperationException("Not a button.");
                     button.WebClick(); break;
                 default: throw new ArgumentException("Unknown launcher message.");
             }
+            if(install.Reread) ShowReread();
             return WebSnapshot();
         }
         Control FindWebControl(int id) {
@@ -100,22 +121,26 @@ namespace Liveleek {
         internal object WebSnapshot() {
             string failure;
             try { failure=install.Check(profile); } catch(Exception error) { failure=error.Message; }
-            bool running=Running;
-            int limit;
-            string pace=Int32.TryParse(profile.MaxFps,out limit) ? limit+" fps" : profile.Refresh=="Automatic" ?
-                (profile.TitleCap=="Title default"?profile.TitleCap:profile.TitleCap+" FPS") : profile.Refresh+" Hz";
+            bool running=Running || benchmark!=null;
             string output=profile.Resolution;
             try { if(output!="Profile default") output=install.Output(profile).Replace("x"," × "); } catch { }
             webControls.Clear();
-            foreach(var c in webIds.Keys.Where(c=>c.IsDisposed || !main.Contains(c)).ToArray()) webIds.Remove(c);
+            // A panel does not contain itself: without naming `main`, the root of the tree got a new
+            // number in every answer, and the page redrew itself at each poll, every 0.8 seconds.
+            foreach(var c in webIds.Keys.Where(c=>c.IsDisposed || (c!=main && !main.Contains(c))).ToArray()) webIds.Remove(c);
+            bool failed=applyFailed;
+            applyFailed=false;
             return new {
-                kind="state", page, version=BuildIdentity.Version, message=message.Text,
+                kind="state", page, version=BuildIdentity.Version, message=message.Text, failed,
                 running, ready=failure==null && !running,
-                status=running?"Game running":failure==null?"Ready to play":"Setup needed",
-                reason=running?"Session active":failure??"Game files checked",
+                status=running?(benchmark!=null?"Benchmark running":"Game running"):failure==null?"Ready to play":"Setup needed",
+                reason=running?"Session active":failure??install.ReadyLine(profile),
                 fix=running?null:FixingTab(failure), console=ConsoleName(profile.Console),
-                resolution=output, pacing=pace, rendering=(profile.Upscaler??"off").ToUpperInvariant()+" / "+(profile.FrameGen=="off"?"Off":profile.FrameGen),
+                resolution=output, pacing=Install.RateLine(profile), rendering=Install.RenderingLine(profile),
                 mods=page=="Mods"?Mods.View():page=="Play"?ModsLine():null,
+                // On the other pages only its result, which comes up wherever the player is by then.
+                benchmark=page=="Play" || benchmark==null && benchmarkResult!=null?BenchmarkView():null,
+                tour=WebTour(), saves=WebSavesView(), crash=CrashView(),
                 tree=page=="Play" || page=="Mods"?null:DescribeWeb(main)
             };
         }
@@ -125,10 +150,14 @@ namespace Liveleek {
             if(c is DarkCombo combo) return new { id, type=combo.DropDownStyle==ComboBoxStyle.DropDownList?"select":"editable", text=combo.Text,
                 selected=combo.SelectedIndex, options=combo.Items.Cast<object>().Select(combo.GetItemText).ToArray(), enabled=combo.Enabled, name=combo.AccessibleName };
             if(c is CheckBox cb) return new { id, type="check", text=cb.Text, value=cb.Checked, enabled=cb.Enabled, name=cb.AccessibleName };
-            if(c is TextBox tb) return new { id, type=tb.Multiline?"textarea":"text", text=tb.Text, enabled=tb.Enabled, readOnly=tb.ReadOnly, name=tb.AccessibleName };
+            if(c is TextBox tb) return new { id, type=tb.Multiline?"textarea":"text", text=tb.Text, enabled=tb.Enabled, readOnly=tb.ReadOnly, name=tb.AccessibleName,
+                placeholder=tb.PlaceholderText, max=tb.MaxLength<1000 ? tb.MaxLength : 0, problem=tb.AccessibleDescription,
+                // A text that is saved by a button of its own: whether it differs from what was saved.
+                unsaved=tb.Tag is string saved ? tb.Text.Replace("\r\n","\n")!=saved.Replace("\r\n","\n") : (bool?)null };
             if(c is ListBox lb) return new { id, type="list", selected=lb.SelectedIndex, options=lb.Items.Cast<object>().Select(lb.GetItemText).ToArray(), enabled=lb.Enabled };
             if(c is NumericUpDown num) return new { id, type="number", value=num.Value, min=num.Minimum, max=num.Maximum, step=num.Increment, enabled=num.Enabled };
-            if(c is Label l) return new { id, type="label", text=l.Text, heading=l.Font.Size>=16, muted=l.ForeColor==Theme.Muted };
+            if(c is Label l) return new { id, type="label", text=l.Text, heading=l.Font.Size>=16, muted=l.ForeColor==Theme.Muted, hint=l.AccessibleDescription };
+            if(c is WebCatalog catalog) return new { id, type="catalog", data=WebCatalogValues(catalog.Advanced) };
             if(c is InputFrame) return c.Controls.Count>0 ? DescribeWeb(c.Controls[0]) : null;
             if(c is TableLayoutPanel table) {
                 // Column/row positions preserve the original relationships between captions,
@@ -139,7 +168,7 @@ namespace Liveleek {
                 }).OrderBy(x=>x.row).ThenBy(x=>x.col);
                 foreach(var group in positioned.GroupBy(x=>x.row))
                     rows.Add(group.Select(x=>new { col=x.col, node=DescribeWeb(x.child) }).ToArray());
-                return new { id, type="table", columns=table.ColumnCount, rows };
+                return new { id, type="table", columns=table.ColumnCount, rows, title=table.AccessibleName };
             }
             var children=c.Controls.Cast<Control>();
             // WinForms Top-docked children are laid out in reverse z order (catalog detail).

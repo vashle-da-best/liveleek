@@ -2116,7 +2116,7 @@ fn let_go_idle_copies() {
     // handed out in between): the same copy, still free to go. Keys and ends unchanged.
     let now = crate::host::now_ms();
     let gone: Vec<Arc<Shadow>> = {
-        let mut map = buffers_mut_entries();
+        let mut map = buffers_mut();
         found
             .into_iter()
             .filter_map(|(_, key, at, _)| {
@@ -2412,6 +2412,70 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    // Counted by a walk of the shader table, at most once a minute by this
+    // line's own clock (`pack::census`).
+    if let Some(c) = crate::pipeline::pack::census(now) {
+        let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
+        let both = |pair: [[u64; 2]; 2]| [pair[0][0] + pair[1][0], pair[0][1] + pair[1][1]];
+        let (main, quad, lists) = (both(c.main), both(c.quad), both(c.lists));
+        // Console bytes are let go once the store on disk gives them back
+        // (`pipeline::bytes`): what that freed, and what reading back cost.
+        let back = crate::pipeline::bytes::read_back_counts();
+        let ms = |ns: u64| ns as f64 / 1e6;
+        tracing::info!(
+            "  shaders: {} programs; console bytes {:.1} MB in memory of {:.1} MB seen, {:.1} MB let go ({} on disk), \
+             read back {} times {:.1} MB in {:.0} ms (longest {:.1} ms), refused {} ({} walks of the store); flags read \
+             in {:.0} ms{}",
+            c.containers[0],
+            mb(c.held[1]),
+            mb(c.containers[1]),
+            mb(c.containers[1] - c.held[1]),
+            c.placed,
+            back[0],
+            mb(back[1]),
+            ms(back[2]),
+            ms(back[3]),
+            back[4],
+            back[5],
+            ms(back[6]),
+            crate::pipeline::bytes::kept_why().map_or_else(String::new, |why| format!("; all kept in memory ({why})")),
+        );
+        // A compute program's host code is let go once its pipeline is made
+        // and the pack on disk holds it: what is still in memory, what went,
+        // and what bringing it back for another pipeline cost. Then what is
+        // never let go: the variants, and the rectangle stages made from
+        // translations (`pipeline::host`).
+        let code = crate::pipeline::bytes::code_counts();
+        let rect = crate::pipeline::host::rect_stages();
+        tracing::info!(
+            "  shader translations: {} in memory {:.1} MB (graphics {} of {:.1} MB, compute {} of {:.1} MB), let go {} \
+             of {:.1} MB, brought back from the pack {} times {:.1} MB in {:.0} ms, refused {}; variants {} quad \
+             {:.1} MB, {} through the lists {:.1} MB, {} rectangle stages {:.1} MB; largest in memory {:.1} MB; {} \
+             translations {:.1} MB waiting for the pack's write, {} compute programs waiting for it to let go",
+            main[0],
+            mb(main[1]),
+            c.main[1][0],
+            mb(c.main[1][1]),
+            c.main[0][0],
+            mb(c.main[0][1]),
+            c.let_go[0],
+            mb(c.let_go[1]),
+            code[0],
+            mb(code[1]),
+            ms(code[2]),
+            code[3],
+            quad[0],
+            mb(quad[1]),
+            lists[0],
+            mb(lists[1]),
+            rect[0],
+            mb(rect[1]),
+            mb(c.largest),
+            c.pending[0],
+            mb(c.pending[1]),
+            code[4],
+        );
+    }
     copies_census();
     crate::mip_bias::summarise_if_due();
     crate::rt::narrow_summary();
@@ -2426,7 +2490,7 @@ pub(crate) fn evict_pool_range(from: usize, to: usize) {
     let mut retired: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = buffers_mut();
-        for (&(start, _), entry) in map.iter_mut() {
+        for (&(start, _), entry) in map.range_mut(..) {
             if entry.end > from_u64 && start < to_u64 {
                 if let Some(shadow) = entry.shadow.take() {
                     crate::descriptor::stage::changed(start, entry.end);
@@ -2459,7 +2523,7 @@ pub(crate) fn evict_pool_before(before: u64) -> usize {
     let mut retired: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = buffers_mut();
-        for (&(start, _), entry) in map.iter_mut() {
+        for (&(start, _), entry) in map.range_mut(..) {
             let stale = entry.shadow.as_ref().is_some_and(|s| {
                 let p = crate::poolheap::resource_placement(&s.buffer);
                 p != 0 && p < before
@@ -3149,6 +3213,7 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        crate::draw::count::declared(address, len);
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
@@ -4316,6 +4381,8 @@ impl Shadow {
 }
 
 struct Entry<S = Arc<Shadow>> {
+    /// Never assigned in the table: [`BufferIndex`] has it too. Another end
+    /// is another entry, put in with [`Buffers::insert`].
     end: u64,
     shadow: Option<S>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
@@ -4335,36 +4402,52 @@ struct Entry<S = Arc<Shadow>> {
 }
 
 /// Title buffers by (start address, resource), with their copy once made,
-/// plus a lazy max-end segment tree (`BufferIndex`) for O(log n) containment
+/// with their ends in blocks beside them (`BufferIndex`), for containment
 /// queries without the `.take(64)` truncation bug on deeply nested buffers.
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
 static BUFFERS: RwLock<Buffers> = RwLock::new(Buffers::new());
 
+/// The map and its index change together, under the one lock: every key goes
+/// in and out through [`Buffers::insert`] and [`Buffers::remove`].
 struct Buffers {
     map: BTreeMap<(u64, usize), Entry>,
-    index: std::sync::OnceLock<BufferIndex>,
+    index: BufferIndex,
 }
 
 impl Buffers {
     const fn new() -> Self {
-        Self {
-            map: BTreeMap::new(),
-            index: std::sync::OnceLock::new(),
-        }
+        Self { map: BTreeMap::new(), index: BufferIndex::new() }
     }
 
     fn index(&self) -> &BufferIndex {
-        let idx = self.index.get_or_init(|| BufferIndex::of(&self.map));
-        debug_assert_eq!(idx.keys.len(), self.map.len());
-        idx
+        &self.index
     }
 
-    /// Invalidates the lazy segment-tree index after a structural map change
-    /// (key insertion/removal or `Entry::end` change).
-    fn invalidate_index(&mut self) {
-        self.index = std::sync::OnceLock::new();
+    fn insert(&mut self, key: (u64, usize), entry: Entry) -> Option<Entry> {
+        self.index.insert(key, entry.end);
+        let old = self.map.insert(key, entry);
+        debug_assert_eq!(self.index.len, self.map.len());
+        old
+    }
+
+    fn remove(&mut self, key: &(u64, usize)) -> Option<Entry> {
+        self.index.remove(*key);
+        let old = self.map.remove(key);
+        debug_assert_eq!(self.index.len, self.map.len());
+        old
+    }
+
+    fn get_mut(&mut self, key: &(u64, usize)) -> Option<&mut Entry> {
+        self.map.get_mut(key)
+    }
+
+    fn range_mut(
+        &mut self,
+        keys: impl std::ops::RangeBounds<(u64, usize)>,
+    ) -> std::collections::btree_map::RangeMut<'_, (u64, usize), Entry> {
+        self.map.range_mut(keys)
     }
 }
 
@@ -4376,105 +4459,276 @@ impl std::ops::Deref for Buffers {
     }
 }
 
-impl std::ops::DerefMut for Buffers {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.map
+/// The most buffers a block of [`BufferIndex`] holds.
+const BLOCK: usize = 24;
+
+/// Buffers next to each other in [`Buffers::map`]'s order, and their ends.
+struct Block {
+    keys: Vec<(u64, usize)>,
+    ends: Vec<u64>,
+}
+
+impl Block {
+    fn highest(&self) -> u64 {
+        self.ends.iter().copied().max().unwrap_or(0)
     }
 }
 
-/// Power-of-two max-end segment tree over `Buffers::map` in sorted key order.
-/// Answers "rightmost buffer starting at or below `address` with `end >= end_req`"
-/// and range-maximum `end` queries in O(log n).
+/// The buffers of [`Buffers::map`] and their ends in its order, for the
+/// questions a walk of the map answers in as many steps as buffers lie
+/// between: in blocks of up to [`BLOCK`], none empty, with each block's first
+/// buffer beside them and their highest ends in a tree. Changed with the map, a block at a
+/// time ([`Buffers::insert`], [`Buffers::remove`]), never made anew: the
+/// reader after a change walked the whole map for it before, with the other
+/// readers waiting.
 struct BufferIndex {
-    keys: Vec<(u64, usize)>,
-    ends: Vec<u64>,
+    blocks: Vec<Block>,
+    first: Vec<(u64, usize)>,
+    highest: Highest,
+    len: usize,
+}
+
+/// The blocks' highest ends as the leaves of a tree whose every node has the
+/// highest of its two below (`size` leaves, a power of two; the root at 1).
+struct Highest {
+    nodes: Vec<u64>,
     size: usize,
 }
 
+impl Highest {
+    fn of(blocks: &[Block]) -> Self {
+        let size = blocks.len().next_power_of_two();
+        let mut nodes = vec![0; 2 * size];
+        for (node, block) in nodes[size..].iter_mut().zip(blocks) {
+            *node = block.highest();
+        }
+        for at in (1..size).rev() {
+            nodes[at] = nodes[2 * at].max(nodes[2 * at + 1]);
+        }
+        Self { nodes, size }
+    }
+
+    fn get(&self, block: usize) -> u64 {
+        self.nodes[self.size + block]
+    }
+
+    /// Block `at` was split in two, with the highest ends `low` and `high`:
+    /// `blocks` with the new one. The leaves behind it move by one; no block
+    /// is looked at.
+    fn split(&mut self, at: usize, low: u64, high: u64, blocks: usize) {
+        if blocks > self.size {
+            let mut nodes = vec![0; 4 * self.size];
+            nodes[2 * self.size..3 * self.size].copy_from_slice(&self.nodes[self.size..]);
+            (self.nodes, self.size) = (nodes, 2 * self.size);
+            // (Everything above the leaves is new.)
+            self.rise(0, blocks);
+        }
+        let (leaf, end) = (self.size + at, self.size + blocks);
+        self.nodes.copy_within(leaf + 1..end - 1, leaf + 2);
+        (self.nodes[leaf], self.nodes[leaf + 1]) = (low, high);
+        self.rise(at, blocks);
+    }
+
+    /// Block `at` is gone, of `blocks` with it.
+    fn gone(&mut self, at: usize, blocks: usize) {
+        let (leaf, end) = (self.size + at, self.size + blocks);
+        self.nodes.copy_within(leaf + 1..end, leaf);
+        self.nodes[end - 1] = 0;
+        self.rise(at, blocks);
+    }
+
+    /// The nodes over the leaves `from..to` (at least one) made anew.
+    fn rise(&mut self, from: usize, to: usize) {
+        let (mut from, mut last) = (self.size + from, self.size + to - 1);
+        while from > 1 {
+            (from, last) = (from / 2, last / 2);
+            for at in from..=last {
+                self.nodes[at] = self.nodes[2 * at].max(self.nodes[2 * at + 1]);
+            }
+        }
+    }
+
+    fn set(&mut self, block: usize, highest: u64) {
+        let mut at = self.size + block;
+        self.nodes[at] = highest;
+        while at > 1 {
+            at /= 2;
+            let both = self.nodes[2 * at].max(self.nodes[2 * at + 1]);
+            if self.nodes[at] == both {
+                return;
+            }
+            self.nodes[at] = both;
+        }
+    }
+
+    /// The last block below `below` whose highest end is `end` or past it.
+    fn last_reaching(&self, below: usize, end: u64) -> Option<usize> {
+        let mut at = self.size + below;
+        // Up, until the node to the left has one.
+        loop {
+            if at <= 1 {
+                return None;
+            }
+            if at & 1 == 1 && self.nodes[at - 1] >= end {
+                at -= 1;
+                break;
+            }
+            at /= 2;
+        }
+        while at < self.size {
+            at = 2 * at + usize::from(self.nodes[2 * at + 1] >= end);
+        }
+        Some(at - self.size)
+    }
+
+    /// The highest end of the blocks `from..to`; 0 for none.
+    fn over(&self, from: usize, to: usize) -> u64 {
+        let (mut from, mut to, mut most) = (self.size + from, self.size + to, 0);
+        while from < to {
+            if from & 1 == 1 {
+                most = most.max(self.nodes[from]);
+                from += 1;
+            }
+            if to & 1 == 1 {
+                to -= 1;
+                most = most.max(self.nodes[to]);
+            }
+            (from, to) = (from / 2, to / 2);
+        }
+        most
+    }
+}
+
 impl BufferIndex {
+    const fn new() -> Self {
+        Self { blocks: Vec::new(), first: Vec::new(), highest: Highest { nodes: Vec::new(), size: 0 }, len: 0 }
+    }
+
+    #[cfg(test)]
     fn of(map: &BTreeMap<(u64, usize), Entry>) -> Self {
-        let size = map.len().next_power_of_two().max(1);
-        let mut ends = vec![0u64; 2 * size];
-        let mut keys = Vec::with_capacity(map.len());
-        for (at, (key, entry)) in map.iter().enumerate() {
-            keys.push(*key);
-            ends[size + at] = entry.end;
+        let mut index = Self::new();
+        for (key, entry) in map {
+            index.insert(*key, entry.end);
         }
-        for node in (1..size).rev() {
-            ends[node] = ends[2 * node].max(ends[2 * node + 1]);
-        }
-        Self { keys, ends, size }
+        index
     }
 
-    /// Index in `keys` of the rightmost buffer starting at or below `address`
-    /// whose `end >= end_req`.
-    fn find_index(&self, address: u64, end_req: u64) -> Option<(usize, usize)> {
-        let below = self.keys.partition_point(|key| *key <= (address, usize::MAX));
-        let last = below.checked_sub(1)?;
-        let mut node = self.size + last;
-        if self.ends[node] < end_req {
-            loop {
-                if node == 1 {
-                    return None;
+    /// The block `key` lies in, or would.
+    fn block_of(&self, key: (u64, usize)) -> usize {
+        self.first.partition_point(|first| *first <= key).saturating_sub(1)
+    }
+
+    /// The buffer `key` ends at `end`, whether it was there or not.
+    fn insert(&mut self, key: (u64, usize), end: u64) {
+        if self.blocks.is_empty() {
+            self.blocks.push(Block { keys: vec![key], ends: vec![end] });
+            self.first.push(key);
+            self.highest = Highest::of(&self.blocks);
+            self.len = 1;
+            return;
+        }
+        let at = self.block_of(key);
+        let block = &mut self.blocks[at];
+        match block.keys.binary_search(&key) {
+            Ok(i) => {
+                block.ends[i] = end;
+                self.highest.set(at, block.highest());
+            }
+            Err(i) => {
+                block.keys.insert(i, key);
+                block.ends.insert(i, end);
+                self.first[at] = block.keys[0];
+                self.highest.set(at, self.highest.get(at).max(end));
+                self.len += 1;
+            }
+        }
+        if block.keys.len() > BLOCK {
+            let half = block.keys.len() / 2;
+            let upper = Block { keys: block.keys.split_off(half), ends: block.ends.split_off(half) };
+            let (low, high) = (block.highest(), upper.highest());
+            self.first.insert(at + 1, upper.keys[0]);
+            self.blocks.insert(at + 1, upper);
+            self.highest.split(at, low, high, self.blocks.len());
+        }
+    }
+
+    /// The buffer `key` is gone.
+    fn remove(&mut self, key: (u64, usize)) {
+        let at = self.block_of(key);
+        let Some(block) = self.blocks.get_mut(at) else { return };
+        let Ok(i) = block.keys.binary_search(&key) else { return };
+        block.keys.remove(i);
+        let end = block.ends.remove(i);
+        self.len -= 1;
+        if block.keys.is_empty() {
+            self.highest.gone(at, self.blocks.len());
+            self.blocks.remove(at);
+            self.first.remove(at);
+            return;
+        }
+        self.first[at] = block.keys[0];
+        if end == self.highest.get(at) {
+            self.highest.set(at, block.highest());
+        }
+    }
+
+    /// The block of the last buffer that starts at or below `address`, and
+    /// how many buffers of that block do.
+    fn below(&self, address: u64) -> Option<(usize, usize)> {
+        let key = (address, usize::MAX);
+        let at = self.first.partition_point(|first| *first <= key).checked_sub(1)?;
+        Some((at, self.blocks[at].keys.partition_point(|k| *k <= key)))
+    }
+
+    /// The last buffer starting at or below `address` whose `end >= end_req`,
+    /// as its block and its place there, `(last, n)` being [`Self::below`]'s;
+    /// and the highest end of the buffers passed over, those after it.
+    #[inline]
+    fn holder(&self, (last, n): (usize, usize), end_req: u64) -> Option<(usize, usize, u64)> {
+        // (One walk down that stops: mostly none is passed.)
+        let down = |ends: &[u64]| {
+            let mut passed = 0;
+            for (i, &end) in ends.iter().enumerate().rev() {
+                if end >= end_req {
+                    return (Some(i), passed);
                 }
-                if node & 1 == 1 && self.ends[node - 1] >= end_req {
-                    node -= 1;
-                    break;
-                }
-                node >>= 1;
+                passed = passed.max(end);
             }
-            while node < self.size {
-                node = if self.ends[2 * node + 1] >= end_req {
-                    2 * node + 1
-                } else {
-                    2 * node
-                };
-            }
+            (None, passed)
+        };
+        let (found, passed) = down(&self.blocks[last].ends[..n]);
+        if let Some(i) = found {
+            return Some((last, i, passed));
         }
-        let idx = node - self.size;
-        (idx < self.keys.len()).then_some((idx, below))
+        let at = self.highest.last_reaching(last, end_req)?;
+        let (found, there) = down(&self.blocks[at].ends);
+        Some((at, found?, passed.max(there).max(self.highest.over(at + 1, last))))
     }
 
-    /// Maximum `end` over `keys[l..r]` (0 if `l >= r`).
-    fn max_end(&self, mut l: usize, mut r: usize) -> u64 {
-        if l >= r || l >= self.keys.len() {
-            return 0;
-        }
-        r = r.min(self.keys.len());
-        l += self.size;
-        r += self.size;
-        let mut best = 0u64;
-        while l < r {
-            if l & 1 == 1 {
-                best = best.max(self.ends[l]);
-                l += 1;
-            }
-            if r & 1 == 1 {
-                r -= 1;
-                best = best.max(self.ends[r]);
-            }
-            l >>= 1;
-            r >>= 1;
-        }
-        best
-    }
-
+    /// The last buffer starting at or below `address` whose `end >= end_req`.
     fn find(&self, address: u64, end_req: u64) -> Option<(u64, usize)> {
-        let (idx, _) = self.find_index(address, end_req)?;
-        self.keys.get(idx).copied()
+        let (at, i, _) = self.holder(self.below(address)?, end_req)?;
+        Some(self.blocks[at].keys[i])
     }
 
+    /// [`Self::find`]'s buffer, with the span of addresses it answers for
+    /// ([`holding_span`]).
     fn find_span(&self, address: u64, end_req: u64) -> Option<((u64, usize), u64, u64)> {
-        let (holder, below) = self.find_index(address, end_req)?;
-        let from = self.keys[below - 1].0;
-        let passed = self.max_end(holder + 1, below);
-        let until = self.keys.get(below).map_or(u64::MAX, |k| k.0);
-        Some((self.keys[holder], from.max(passed), until))
+        let (last, n) = self.below(address)?;
+        let (at, i, passed) = self.holder((last, n), end_req)?;
+        let block = &self.blocks[last];
+        let from = block.keys[n - 1].0;
+        let until = block.keys.get(n).or_else(|| self.first.get(last + 1)).map_or(u64::MAX, |k| k.0);
+        Some((self.blocks[at].keys[i], from.max(passed), until))
     }
 
+    /// Whether a buffer shares a byte with `[start, end)`.
     fn meets_range(&self, start: u64, end: u64) -> bool {
-        let below = self.keys.partition_point(|key| key.0 < end);
-        self.max_end(0, below) > start
+        let Some(at) = self.first.partition_point(|key| key.0 < end).checked_sub(1) else {
+            return false;
+        };
+        let n = self.blocks[at].keys.partition_point(|key| key.0 < end);
+        self.blocks[at].ends[..n].iter().any(|&e| e > start) || self.highest.over(0, at) > start
     }
 }
 
@@ -4482,25 +4736,11 @@ fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Write lock for structural changes (key insert/remove or `Entry::end`
-/// change): bumps [`OPENED`] and invalidates the segment-tree index so the
-/// next read rebuilds it.
+/// The table for a change of its entries: bumps [`OPENED`].
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // Under the lock, before anything changes: an answer a thread kept
-    // ([`Kept`]) is given no more, and the segment tree index is rebuilt on
-    // the next read.
-    OPENED.fetch_add(1, Ordering::Release);
-    map.invalidate_index();
-    map
-}
-
-/// Write lock for metadata-only updates (`Entry::shadow` / `Entry::upload`)
-/// that never add/remove keys or alter `Entry::end`: bumps [`OPENED`] so
-/// thread-local [`Kept`] caches refresh, while preserving [`BufferIndex`]
-/// without forcing an O(n) rebuild under the write lock.
-fn buffers_mut_entries() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    // Under the lock, before anything changes: an answer a thread kept
+    // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
     map
 }
@@ -4730,7 +4970,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
         insert_entry(
-            &mut map,
+            &mut *map,
             (start, resource),
             Entry { end, shadow: None, taken, upload, object, dropped_ms: 0 },
             &mut told,
@@ -4820,7 +5060,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         return Some(true);
     }
     let shadow = {
-        let mut map = buffers_mut_entries();
+        let mut map = buffers_mut();
         let entry = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
         match &entry.shadow {
             Some(shadow) if shadow.taken => shadow.clone(),
@@ -4840,7 +5080,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 /// not yet. True if it went up now.
 pub(crate) fn readback_written(start: u64) -> bool {
     let shadow = {
-        let mut map = buffers_mut_entries();
+        let mut map = buffers_mut();
         let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
             return false;
         };
@@ -4877,6 +5117,47 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
         crate::host::retire(shadow);
     }
     any
+}
+
+/// The title is about to let go of the buffer object or taken buffer at
+/// `start` while a list written down may still name it (`crate::list`): its
+/// copy, if no call asked for it yet, is made now, since the memory is
+/// another's after this. Returns the copies of the taken entries there.
+pub(crate) fn before_release(start: u64) -> Vec<Arc<Shadow>> {
+    let there = |of: fn(&Entry) -> bool| -> Vec<(u64, Option<Arc<Shadow>>)> {
+        buffers()
+            .range((start, 0)..=(start, usize::MAX))
+            .filter(|(_, e)| of(e))
+            .map(|(_, e)| (e.end - start, e.shadow.clone()))
+            .collect()
+    };
+    for (len, copy) in there(|e| e.taken || e.object.is_some()) {
+        if copy.is_none() {
+            let _ = find(start, len);
+        }
+    }
+    there(|e| e.taken).into_iter().filter_map(|(_, copy)| copy).collect()
+}
+
+/// [`let_go_taken`] of a buffer kept past its release: the entries with one
+/// of `copies` ([`before_release`]), and none registered there since.
+pub(crate) fn let_go_kept(start: u64, copies: &[Arc<Shadow>]) {
+    {
+        let mut map = buffers_mut();
+        let keys: Vec<(u64, usize)> = map
+            .range((start, 0)..=(start, usize::MAX))
+            .filter(|(_, e)| e.taken && e.shadow.as_ref().is_some_and(|s| copies.iter().any(|c| Arc::ptr_eq(c, s))))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            if let Some(e) = map.remove(&key) {
+                crate::descriptor::stage::changed(start, e.end);
+            }
+        }
+    }
+    for copy in copies {
+        crate::host::retire(copy.clone());
+    }
 }
 
 /// Why a taken buffer's or a buffer object's bytes go up from title
@@ -5425,31 +5706,42 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 }
 
 fn insert_entry<S>(
-    map: &mut BTreeMap<(u64, usize), Entry<S>>,
+    map: &mut impl BufferMap<S>,
     key: (u64, usize),
     entry: Entry<S>,
     told: &mut u64,
     stale: &mut Vec<S>,
 ) {
-    if let Some(old) = map.insert(key, entry) {
+    if let Some(old) = map.put(key, entry) {
         *told = (*told).max(old.end);
         stale.extend(old.shadow);
     }
 }
 
+/// The table's two changes of keys, for the functions tests run on a map of
+/// their own.
 trait BufferMap<S> {
-    fn map_mut(&mut self) -> &mut BTreeMap<(u64, usize), Entry<S>>;
+    fn put(&mut self, key: (u64, usize), entry: Entry<S>) -> Option<Entry<S>>;
+    fn take(&mut self, key: &(u64, usize)) -> Option<Entry<S>>;
 }
 
 impl<S> BufferMap<S> for BTreeMap<(u64, usize), Entry<S>> {
-    fn map_mut(&mut self) -> &mut BTreeMap<(u64, usize), Entry<S>> {
-        self
+    fn put(&mut self, key: (u64, usize), entry: Entry<S>) -> Option<Entry<S>> {
+        self.insert(key, entry)
+    }
+
+    fn take(&mut self, key: &(u64, usize)) -> Option<Entry<S>> {
+        self.remove(key)
     }
 }
 
 impl BufferMap<Arc<Shadow>> for Buffers {
-    fn map_mut(&mut self) -> &mut BTreeMap<(u64, usize), Entry<Arc<Shadow>>> {
-        &mut self.map
+    fn put(&mut self, key: (u64, usize), entry: Entry) -> Option<Entry> {
+        self.insert(key, entry)
+    }
+
+    fn take(&mut self, key: &(u64, usize)) -> Option<Entry> {
+        self.remove(key)
     }
 }
 
@@ -5464,7 +5756,7 @@ fn unregister_from<S, M: BufferMap<S>, G: std::ops::DerefMut<Target = M>>(
         let mut guard = lock();
         // Another buffer or a window answers for its range from now on (told
         // under the lock).
-        guard.map_mut().remove(&(start, resource)).and_then(|entry| {
+        guard.take(&(start, resource)).and_then(|entry| {
             on_change(start, entry.end);
             entry.shadow
         })
@@ -5620,8 +5912,8 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
     );
 }
 
-/// The innermost title buffer holding `[address, end)`, found in O(log n)
-/// via [`BufferIndex`].
+/// The innermost title buffer holding `[address, end)`, found by
+/// [`BufferIndex`].
 fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
     map.index().find(address, end)
 }
@@ -6021,11 +6313,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
-        // Stored under the write lock, the entry found again. Keys and
-        // `Entry::end` are unchanged here, so `BufferIndex` stays valid and
-        // `holding(&map, ...)` avoids an O(n) rebuild under the write lock.
+        // Stored under the write lock, the entry found again.
         loop {
-            let mut map = buffers_mut_entries();
+            let mut map = buffers_mut();
             let entry = match holding(&map, address, end) {
                 Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
                 _ => None,
@@ -7124,7 +7414,7 @@ mod snapshot_pool_tests {
 
 #[cfg(test)]
 mod buffer_index_tests {
-    use super::{BufferIndex, Entry};
+    use super::{BLOCK, BufferIndex, Buffers, Entry};
     use std::collections::BTreeMap;
 
     fn entry(end: u64) -> Entry {
@@ -7189,6 +7479,256 @@ mod buffer_index_tests {
         );
         assert!(idx.meets_range(addr, addr + 0x100));
         assert!(!idx.meets_range(0x2000_0000, 0x2000_1000));
+    }
+
+    fn random(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        }
+    }
+
+    /// The index in its order, its blocks as they say they are.
+    fn assert_whole(b: &Buffers) {
+        let i = &b.index;
+        assert_eq!(i.first.len(), i.blocks.len());
+        // The tree is what one made anew has, but for its room.
+        let (tree, size) = (&i.highest.nodes, i.highest.size);
+        assert_eq!(tree.len(), 2 * size);
+        assert!(size >= i.blocks.len() && (size == 0 || size.is_power_of_two()));
+        assert!(tree.iter().skip(size + i.blocks.len()).all(|&end| end == 0));
+        assert!((1..size).all(|at| tree[at] == tree[2 * at].max(tree[2 * at + 1])));
+        for (k, block) in i.blocks.iter().enumerate() {
+            assert!(!block.keys.is_empty() && block.keys.len() <= BLOCK && block.keys.len() == block.ends.len());
+            assert_eq!((i.first[k], i.highest.get(k)), (block.keys[0], block.highest()));
+        }
+        let all: Vec<_> = i.blocks.iter().flat_map(|b| b.keys.iter().copied().zip(b.ends.iter().copied())).collect();
+        assert_eq!(i.len, all.len());
+        assert!(all.iter().copied().eq(b.map.iter().map(|(k, e)| (*k, e.end))));
+    }
+
+    fn assert_answers(b: &Buffers, asks: usize, reach: u64, next: &mut impl FnMut() -> u64) {
+        for _ in 0..asks {
+            let addr = next() % reach;
+            let end = addr + (next() % 400 + 1) * 8;
+            assert_eq!(b.index().find(addr, end), oracle_find(&b.map, addr, end));
+            assert_eq!(b.index().find_span(addr, end), oracle_find_span(&b.map, addr, end));
+            assert_eq!(b.index().meets_range(addr, end), oracle_meets(&b.map, addr, end));
+        }
+    }
+
+    /// Buffers put in, taken out and put in again with another end: the
+    /// index answers as a walk of the map.
+    #[test]
+    fn index_kept_through_changes_answers_as_the_map() {
+        let mut next = random(0x9E37_79B9_7F4A_7C15);
+        let mut b = Buffers::new();
+        for round in 0..200 {
+            // Grows, then shrinks to nothing, then grows.
+            let puts = match round {
+                0..80 => 80,
+                80..130 => 5,
+                _ => 60,
+            };
+            for _ in 0..100 {
+                if next() % 100 < puts || b.map.is_empty() {
+                    let (start, id) = (next() % 6000 * 16, next() as usize % 3 + 1);
+                    // (One in fifty holds many others.)
+                    let len = if next() % 50 == 0 { next() % 60_000 + 16 } else { next() % 100 * 16 + 16 };
+                    b.insert((start, id), entry(start + len));
+                } else {
+                    let from = (next() % 6000 * 16, 0);
+                    let key = b.map.range(from..).next().or_else(|| b.map.iter().next()).map(|(k, _)| *k).unwrap();
+                    assert!(b.remove(&key).is_some());
+                    assert!(b.remove(&key).is_none());
+                }
+            }
+            assert_whole(&b);
+            assert_answers(&b, 40, 6200 * 16, &mut next);
+        }
+        while let Some(key) = b.map.keys().next().copied() {
+            b.remove(&key);
+        }
+        assert_whole(&b);
+        assert!(b.index.blocks.is_empty() && !b.index().meets_range(0, u64::MAX));
+    }
+
+    /// Sizes around a block's.
+    #[test]
+    fn index_answers_at_the_blocks_edges() {
+        let mut next = random(77);
+        for n in [0u64, 1, BLOCK as u64 - 1, BLOCK as u64, BLOCK as u64 + 1, 255, 256, 257, 5000] {
+            for up in [true, false] {
+                let mut b = Buffers::new();
+                for i in 0..n {
+                    let start = (if up { i } else { n - 1 - i }) * 64;
+                    b.insert((start, 1), entry(start + if i % 97 == 0 { 9000 } else { 48 }));
+                }
+                assert_whole(&b);
+                assert_answers(&b, 300, n * 64 + 200, &mut next);
+            }
+        }
+    }
+
+    /// The index as it was, made anew at the first look after a change: a
+    /// Power-of-two max-end segment tree over `Buffers::map` in sorted key order.
+    /// Answers "rightmost buffer starting at or below `address` with `end >= end_req`"
+    /// and range-maximum `end` queries in O(log n).
+    struct TreeIndex {
+        keys: Vec<(u64, usize)>,
+        ends: Vec<u64>,
+        size: usize,
+    }
+
+    #[allow(dead_code)]
+    impl TreeIndex {
+        fn of(map: &BTreeMap<(u64, usize), Entry>) -> Self {
+            let size = map.len().next_power_of_two().max(1);
+            let mut ends = vec![0u64; 2 * size];
+            let mut keys = Vec::with_capacity(map.len());
+            for (at, (key, entry)) in map.iter().enumerate() {
+                keys.push(*key);
+                ends[size + at] = entry.end;
+            }
+            for node in (1..size).rev() {
+                ends[node] = ends[2 * node].max(ends[2 * node + 1]);
+            }
+            Self { keys, ends, size }
+        }
+
+        /// Index in `keys` of the rightmost buffer starting at or below `address`
+        /// whose `end >= end_req`.
+        fn find_index(&self, address: u64, end_req: u64) -> Option<(usize, usize)> {
+            let below = self.keys.partition_point(|key| *key <= (address, usize::MAX));
+            let last = below.checked_sub(1)?;
+            let mut node = self.size + last;
+            if self.ends[node] < end_req {
+                loop {
+                    if node == 1 {
+                        return None;
+                    }
+                    if node & 1 == 1 && self.ends[node - 1] >= end_req {
+                        node -= 1;
+                        break;
+                    }
+                    node >>= 1;
+                }
+                while node < self.size {
+                    node = if self.ends[2 * node + 1] >= end_req {
+                        2 * node + 1
+                    } else {
+                        2 * node
+                    };
+                }
+            }
+            let idx = node - self.size;
+            (idx < self.keys.len()).then_some((idx, below))
+        }
+
+        /// Maximum `end` over `keys[l..r]` (0 if `l >= r`).
+        fn max_end(&self, mut l: usize, mut r: usize) -> u64 {
+            if l >= r || l >= self.keys.len() {
+                return 0;
+            }
+            r = r.min(self.keys.len());
+            l += self.size;
+            r += self.size;
+            let mut best = 0u64;
+            while l < r {
+                if l & 1 == 1 {
+                    best = best.max(self.ends[l]);
+                    l += 1;
+                }
+                if r & 1 == 1 {
+                    r -= 1;
+                    best = best.max(self.ends[r]);
+                }
+                l >>= 1;
+                r >>= 1;
+            }
+            best
+        }
+
+        fn find(&self, address: u64, end_req: u64) -> Option<(u64, usize)> {
+            let (idx, _) = self.find_index(address, end_req)?;
+            self.keys.get(idx).copied()
+        }
+
+        fn find_span(&self, address: u64, end_req: u64) -> Option<((u64, usize), u64, u64)> {
+            let (holder, below) = self.find_index(address, end_req)?;
+            let from = self.keys[below - 1].0;
+            let passed = self.max_end(holder + 1, below);
+            let until = self.keys.get(below).map_or(u64::MAX, |k| k.0);
+            Some((self.keys[holder], from.max(passed), until))
+        }
+
+        fn meets_range(&self, start: u64, end: u64) -> bool {
+            let below = self.keys.partition_point(|key| key.0 < end);
+            self.max_end(0, below) > start
+        }
+    }
+
+    /// The table as the index's questions find it: `n` buffers next to each
+    /// other in runs inside some large ones, as the graphics heap's.
+    fn layout(n: u64) -> Buffers {
+        let mut next = random(5);
+        let mut b = Buffers::new();
+        b.insert((0, 9), entry(n * 0x1000));
+        for i in 0..n {
+            b.insert((i * 0x1000, 1), entry(i * 0x1000 + 0x100 + next() % 0xf00));
+        }
+        b
+    }
+
+    /// ns a look, with none and with a change before every 1,000 and every 50
+    /// looks (the change with what it costs the next look).
+    #[test]
+    #[ignore = "benchmark: run alone, optimised"]
+    fn bench_index_kept_against_made_anew() {
+        const LOOKS: u64 = 20_000;
+        let spread = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            format!("{:.1} ({:.1} to {:.1})", v[v.len() / 2], v[0], v[v.len() - 1])
+        };
+        for n in [2_000u64, 20_000, 80_000] {
+            let mut b = layout(n);
+            for each in [u64::MAX, 1_000, 50] {
+                let (mut was, mut now) = (Vec::new(), Vec::new());
+                for run in 0..11u64 {
+                    for (kept, out) in [(false, &mut was), (true, &mut now)] {
+                        let mut next = random(run + 3);
+                        let mut tree = TreeIndex::of(&b.map);
+                        let mut sink = 0;
+                        let looks = if each == 50 && !kept { LOOKS / 20 } else { LOOKS };
+                        let t = std::time::Instant::now();
+                        for i in 0..looks {
+                            if i % each == each - 1 {
+                                let start = next() % n * 0x1000;
+                                b.map.remove(&(start, 1));
+                                b.map.insert((start, 1), entry(start + 0x800));
+                                if kept {
+                                    b.index.remove((start, 1));
+                                    b.index.insert((start, 1), start + 0x800);
+                                } else {
+                                    tree = TreeIndex::of(&b.map);
+                                }
+                            }
+                            let at = next() % (n * 0x1000);
+                            let found = if kept { b.index.find_span(at, at + 64) } else { tree.find_span(at, at + 64) };
+                            sink ^= found.map_or(0, |f| f.1);
+                        }
+                        out.push(t.elapsed().as_nanos() as f64 / looks as f64);
+                        std::hint::black_box(sink);
+                        // (The runs of the tree leave the kept one behind.)
+                        b.index = BufferIndex::of(&b.map);
+                    }
+                }
+                let each = if each == u64::MAX { "no change".into() } else { format!("a change every {each} looks") };
+                println!("index of {n} buffers, {each}: before {} ns a look, now {} ns", spread(was), spread(now));
+            }
+        }
     }
 
     #[test]

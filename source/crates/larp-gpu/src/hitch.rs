@@ -15,8 +15,18 @@
 //!
 //! The counters behind the frame-rate line are emptied once a second; a
 //! difference across that is the new value alone (an undercount there, never
-//! an overcount). At most one line per [`SPACING`]; the hitches not said are
-//! counted into the next.
+//! an overcount). The first hitch is said at once; of those in the
+//! [`SPACING`] after a line the worst is kept and said when it is over, the
+//! others counted. A frame of [`ALWAYS_MS`] or more is said at once whatever
+//! the spacing, up to [`ALWAYS_AT_MOST`] in [`ALWAYS_OVER`]; past that it is
+//! kept like the others. (Before 1.3.58 what came within the spacing was
+//! counted only: a run's freezes of 168 and 199 ms were in no line while
+//! frames of 62 to 73 ms were.)
+//!
+//! Apart from that log, with the processor lines (`crate::cpuline`, on by
+//! default): every five seconds how many of the title's frames took over
+//! [`SMOOTH_MS`] and [`FELT_MS`], and the longest with what it held
+//! ([`frames_line`]).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -34,6 +44,11 @@ const FLOOR_MS: f64 = 45.0;
 const TIMES: f64 = 1.2;
 /// The least time between two lines.
 const SPACING: Duration = Duration::from_secs(2);
+/// A frame this long is said at once, whatever the spacing.
+const ALWAYS_MS: f64 = 95.0;
+/// So many of them at most in [`ALWAYS_OVER`]: a load can be one after another.
+const ALWAYS_AT_MOST: usize = 8;
+const ALWAYS_OVER: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 struct Snap {
@@ -96,8 +111,96 @@ struct State {
     usual_zones: [f64; crate::submitzones::PLACES],
     frames: u64,
     prev: Snap,
-    said: Option<Instant>,
+    lines: Lines<Hitch>,
+}
+
+/// A hitch and what its line says of it, taken at the end of the frame.
+struct Hitch {
+    usual_ms: f64,
+    /// The number of the title's frame that began when it ended.
+    frame: u64,
+    s: Snap,
+    p: Snap,
+    zones: [f64; crate::submitzones::PLACES],
+    usual_zones: [f64; crate::submitzones::PLACES],
+    lists_ready: usize,
+    pressure: u8,
+    squeeze: u8,
+    /// The texture allocator's heap blocks.
+    blocks: u64,
+}
+
+/// Why a hitch is said.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Why {
+    /// The first after a quiet time.
+    First,
+    /// [`ALWAYS_MS`] or more.
+    Long,
+    /// The worst of those kept since the last line.
+    Worst,
+}
+
+/// A hitch to say: its frame's ms, when that ended, what is kept of it, why,
+/// and how many since the last line are in none.
+struct Said<T> {
+    ms: f64,
+    at: Instant,
+    what: T,
+    why: Why,
     unsaid: u64,
+}
+
+/// Which hitches are said when (the module's comment).
+struct Lines<T> {
+    /// When the last line was, and the last [`ALWAYS_AT_MOST`] of [`Why::Long`].
+    last: Option<Instant>,
+    long: std::collections::VecDeque<Instant>,
+    /// The worst since the last line, and how many there were with it.
+    worst: Option<(f64, Instant, T)>,
+    waiting: u64,
+}
+
+impl<T> Lines<T> {
+    const fn new() -> Self {
+        Lines { last: None, long: std::collections::VecDeque::new(), worst: None, waiting: 0 }
+    }
+
+    /// A hitch of `ms` ended at `at`: said now, or kept if it is the worst
+    /// (`what` is only made for one that is said or kept).
+    fn hitch(&mut self, ms: f64, at: Instant, what: impl FnOnce() -> T) -> Option<Said<T>> {
+        while self.long.front().is_some_and(|&t| at.saturating_duration_since(t) >= ALWAYS_OVER) {
+            self.long.pop_front();
+        }
+        let why = if ms >= ALWAYS_MS && self.long.len() < ALWAYS_AT_MOST {
+            self.long.push_back(at);
+            Why::Long
+        } else if self.worst.is_none() && self.last.is_none_or(|t| at.saturating_duration_since(t) >= SPACING) {
+            Why::First
+        } else {
+            self.waiting += 1;
+            if self.worst.as_ref().is_none_or(|w| ms > w.0) {
+                self.worst = Some((ms, at, what()));
+            }
+            return None;
+        };
+        // One said for its length leaves the spacing and what is kept alone:
+        // the worst of the others is said in its time.
+        if why == Why::First {
+            self.last = Some(at);
+        }
+        Some(Said { ms, at, what: what(), why, unsaid: if why == Why::First { std::mem::take(&mut self.waiting) } else { 0 } })
+    }
+
+    /// The worst one kept, once the spacing is over.
+    fn due(&mut self, now: Instant) -> Option<Said<T>> {
+        if self.worst.is_none() || self.last.is_some_and(|t| now.saturating_duration_since(t) < SPACING) {
+            return None;
+        }
+        let (ms, at, what) = self.worst.take()?;
+        self.last = Some(now);
+        Some(Said { ms, at, what, why: Why::Worst, unsaid: std::mem::take(&mut self.waiting).saturating_sub(1) })
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -106,7 +209,7 @@ fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = enabled(std::env::var("LARP_HITCH_LOG").ok().as_deref());
-        tracing::info!(on, "hitches: a title frame of {FLOOR_MS} ms and {TIMES} times the usual or more is said with what happened over it (LARP_HITCH_LOG)");
+        tracing::info!(on, "hitches: a title frame of {FLOOR_MS} ms and {TIMES} times the usual or more is said with what happened over it, the worst one in each {} s and each of {ALWAYS_MS} ms or more (LARP_HITCH_LOG)", SPACING.as_secs());
         on
     })
 }
@@ -121,13 +224,127 @@ fn is_hitch(ms: f64, usual: f64) -> bool {
     ms >= FLOOR_MS && ms >= usual * TIMES
 }
 
+/// The time of a frame at 30 a second.
+const SMOOTH_MS: f64 = 33.4; // 30 a second exactly is 33.33
+const FELT_MS: f64 = 50.0;
+/// The shortest longest frame that is said with what it held.
+const TOLD_MS: f64 = 90.0;
+
+/// What the longest frame since the last line held.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Longest {
+    ms: f64,
+    /// The place a thread stayed in longest without a break, microseconds.
+    stay: Option<(usize, u64)>,
+    /// The longest `ExecuteCommandLists`, microseconds and lists.
+    execute: Option<(u64, u64)>,
+    /// Card memory the layer made and released (`crate::hostmem::on_card`),
+    /// and how much more of the card the system says we use, bytes.
+    card: [u64; 2],
+    used: i64,
+}
+
+/// The title's frames since the last line.
+#[derive(Default)]
+struct Frames {
+    /// The present frame's begin and the card's figures at it.
+    begun: Option<(Instant, [u64; 2], u64)>,
+    frames: u32,
+    over: [u32; 2],
+    longest: Longest,
+}
+
+static FRAMES: Mutex<Frames> =
+    Mutex::new(Frames { begun: None, frames: 0, over: [0; 2], longest: Longest { ms: 0.0, stay: None, execute: None, card: [0; 2], used: 0 } });
+
+impl Frames {
+    fn frame(&mut self, f: Longest) {
+        self.frames += 1;
+        self.over[0] += u32::from(f.ms > SMOOTH_MS);
+        self.over[1] += u32::from(f.ms > FELT_MS);
+        if f.ms > self.longest.ms {
+            self.longest = f;
+        }
+    }
+
+    /// The line, and from here on the next one's frames.
+    fn line(&mut self) -> Option<String> {
+        let (frames, over, longest) =
+            (std::mem::take(&mut self.frames), std::mem::take(&mut self.over), std::mem::take(&mut self.longest));
+        if frames == 0 {
+            return None;
+        }
+        let share = |n: u32| 100.0 * f64::from(n) / f64::from(frames);
+        let held = if longest.ms > TOLD_MS { held(&longest) } else { String::new() };
+        Some(format!(
+            "  title frames since the last line: {frames}, {:.0}% over {SMOOTH_MS} ms, {:.0}% over {FELT_MS:.0} ms, the longest \
+             {:.1} ms{held}",
+            share(over[0]),
+            share(over[1]),
+            longest.ms
+        ))
+    }
+}
+
+/// What the longest frame held. (A stay or a call that began in the frame
+/// before counts to the frame it ended in.)
+fn held(f: &Longest) -> String {
+    let ms = |us: u64| us as f64 / 1e3;
+    let mb = |bytes: u64| bytes >> 20;
+    let stay = match f.stay {
+        Some((place, us)) => format!("longest single stay {:.1} in {}", ms(us), crate::submitzones::name(place)),
+        None => "no stage of ours timed".to_owned(),
+    };
+    let execute = match f.execute {
+        Some((us, lists)) => format!("longest ExecuteCommandLists of any thread {:.1} ({lists} lists)", ms(us)),
+        None => "no ExecuteCommandLists".to_owned(),
+    };
+    format!(
+        ": in it, ms: {stay}, {execute}; card memory made {} MB, freed {} MB, the system's count of our use {:+} MB",
+        mb(f.card[0]),
+        mb(f.card[1]),
+        f.used / (1 << 20)
+    )
+}
+
+/// The line of the title's frames since the last one; `None` without any.
+pub(crate) fn frames_line() -> Option<String> {
+    FRAMES.lock().unwrap_or_else(|e| e.into_inner()).line()
+}
+
+/// A title frame begins at `now`: the one before it is counted. A lock that
+/// only the line's reader takes too, once in five seconds.
+fn count_frame(now: Instant) {
+    let (stay, execute) = crate::cpuline::parts::take_longest();
+    let card = crate::hostmem::on_card();
+    // (The look of this frame, where the pressure's tick made one before us.)
+    let used = crate::cardmem::last_used();
+    let mut all = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((began, card_then, used_then)) = all.begun.replace((now, card, used)) {
+        all.frame(Longest {
+            ms: now.saturating_duration_since(began).as_secs_f64() * 1e3,
+            stay,
+            execute,
+            card: [0, 1].map(|i| card[i].saturating_sub(card_then[i])),
+            used: used as i64 - used_then as i64,
+        });
+    }
+}
+
 /// At a title frame's begin.
 pub(crate) fn frame_begun() {
+    let line = crate::cpuline::on();
+    if !line && !on() {
+        return;
+    }
+    let now = Instant::now();
+    if line {
+        count_frame(now);
+    }
     if !on() {
         return;
     }
     let Ok(mut g) = STATE.try_lock() else { return };
-    let now = Instant::now();
     let s = snap();
     let Some(st) = g.as_mut() else {
         *g = Some(State {
@@ -136,8 +353,7 @@ pub(crate) fn frame_begun() {
             usual_zones: [0.0; crate::submitzones::PLACES],
             frames: 0,
             prev: s,
-            said: None,
-            unsaid: 0,
+            lines: Lines::new(),
         });
         return;
     };
@@ -157,24 +373,45 @@ pub(crate) fn frame_begun() {
         for (u, z) in st.usual_zones.iter_mut().zip(zones) {
             *u = if first { z } else { *u + (z - *u) / 32.0 };
         }
+        let due = st.lines.due(now);
+        drop(g);
+        if let Some(due) = due {
+            say(now, due);
+        }
         return;
     }
-    let usual_zones = st.usual_zones;
-    if st.said.is_some_and(|t| now.duration_since(t) < SPACING) {
-        st.unsaid += 1;
-        return;
-    }
-    st.said = Some(now);
-    let unsaid = std::mem::take(&mut st.unsaid);
-    let usual = st.usual_ms;
+    let (usual_ms, usual_zones) = (st.usual_ms, st.usual_zones);
+    // (A long frame can end the spacing: the worst before it goes first.)
+    let due = st.lines.due(now);
+    let this = st.lines.hitch(ms, now, || Hitch {
+        usual_ms,
+        frame: crate::frame::current(),
+        s,
+        p,
+        zones,
+        usual_zones,
+        lists_ready: crate::list::idle_count(),
+        pressure: crate::cardmem::pressure_stage(),
+        squeeze: crate::pager::squeeze_level(),
+        // The allocator's blocks take its lock: read only for one said or kept.
+        blocks: crate::texheap::blocks().map_or(0, |b| b[0]),
+    });
     drop(g);
-    // The allocator's blocks take its lock: read only for a line said.
+    for said in due.into_iter().chain(this) {
+        say(now, said);
+    }
+}
+
+/// One hitch's line.
+fn say(now: Instant, said: Said<Hitch>) {
+    let Said { ms, at, what, why, unsaid } = said;
+    let Hitch { usual_ms: usual, frame, s, p, zones, usual_zones, lists_ready, pressure, squeeze, blocks } = what;
     let blocks = {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-        let now = crate::texheap::blocks().map_or(0, |b| b[0]);
-        let last = LAST.swap(now, std::sync::atomic::Ordering::Relaxed);
-        (now, if last == u64::MAX { 0 } else { now as i64 - last as i64 })
+        let last = LAST.swap(blocks, std::sync::atomic::Ordering::Relaxed);
+        (blocks, if last == u64::MAX { 0 } else { blocks as i64 - last as i64 })
     };
+    let why = why_said(why, now.saturating_duration_since(at));
     let mb = |b: u64| b >> 20;
     let signed = |new: u64, old: u64| (mb(new) as i64) - (mb(old) as i64);
     let over = s.budget > 0 && s.used > s.budget;
@@ -186,7 +423,7 @@ pub(crate) fn frame_begun() {
          mip changes {} from kept textures, {} not kept ({} made again), {} kept textures dropped ({} MB); \
          texture pressure stage {}, streaming budget squeeze {}; {} hitches since the last line not said; \
          the layer's places over it, the most above their usual (ms, all threads): {} (of the preparing, {:.1} ms waiting for flights; {} textures made by drains; mip copies left for later submissions {}; textures placed past the budget's target {}, in a heap of their own {}; \
-         the texture allocator's heap blocks {} ({:+} since the last line))",
+         the texture allocator's heap blocks {} ({:+} since the last line)); {why}, before the title's frame {frame}",
         d(s.submission_us[0], p.submission_us[0]) as f64 / 1000.0,
         d(s.submission_us[1], p.submission_us[1]) as f64 / 1000.0,
         mb(s.used),
@@ -201,14 +438,14 @@ pub(crate) fn frame_begun() {
         d(s.pipelines[1], p.pipelines[1]),
         d(s.placed, p.placed),
         d(s.lists_made, p.lists_made),
-        crate::list::idle_count(),
+        lists_ready,
         d(s.mips[0], p.mips[0]),
         d(s.mips[1], p.mips[1]),
         d(s.mips[2], p.mips[2]),
         d(s.dropped[0], p.dropped[0]),
         mb(d(s.dropped[1], p.dropped[1])),
-        crate::cardmem::pressure_stage(),
-        crate::pager::squeeze_level(),
+        pressure,
+        squeeze,
         unsaid,
         places(&zones, &usual_zones),
         s.settled_us.saturating_sub(p.settled_us) as f64 / 1000.0,
@@ -219,6 +456,15 @@ pub(crate) fn frame_begun() {
         blocks.0,
         blocks.1,
     );
+}
+
+/// How a line names the reason for it.
+fn why_said(why: Why, ago: Duration) -> String {
+    match why {
+        Why::First => "said at once".into(),
+        Why::Long => format!("said at once for its {ALWAYS_MS} ms or more"),
+        Why::Worst => format!("the worst frame since the last such line, {:.1} s ago", ago.as_secs_f64()),
+    }
 }
 
 /// The places that took most above their usual over a frame, the largest
@@ -258,12 +504,100 @@ mod tests {
     }
 
     #[test]
+    fn the_titles_frames_are_counted_and_the_longest_said_with_what_it_held() {
+        let mut all = Frames::default();
+        assert_eq!(all.line(), None);
+        for ms in [20.0, 33.33, 33.5, 41.0, 50.0, 50.1, 20.0, 20.0] {
+            all.frame(Longest { ms, ..Longest::default() });
+        }
+        assert_eq!(
+            all.line().as_deref(),
+            Some("  title frames since the last line: 8, 50% over 33.4 ms, 12% over 50 ms, the longest 50.1 ms")
+        );
+        // The next line has its own frames only.
+        assert_eq!(all.line(), None);
+        let long = Longest {
+            ms: 97.4,
+            stay: Some((crate::submitzones::Place::MipPublish as usize, 34_100)),
+            execute: Some((28_000, 14)),
+            card: [210 << 20, 95 << 20],
+            used: -(115 << 20),
+        };
+        all.frame(long);
+        all.frame(Longest { ms: 20.0, stay: Some((0, 1)), ..Longest::default() });
+        let line = all.line().unwrap();
+        println!("{line}");
+        assert_eq!(
+            line,
+            format!(
+                "  title frames since the last line: 2, 50% over 33.4 ms, 50% over 50 ms, the longest 97.4 ms: in it, ms: \
+                 longest single stay 34.1 in {}, longest ExecuteCommandLists of any thread 28.0 (14 lists); card memory made 210 MB, \
+                 freed 95 MB, the system's count of our use -115 MB",
+                crate::submitzones::name(crate::submitzones::Place::MipPublish as usize)
+            )
+        );
+        all.frame(Longest { ms: 91.0, ..Longest::default() });
+        assert!(all.line().unwrap().contains(": in it, ms: no stage of ours timed, no ExecuteCommandLists; card memory made 0 MB"));
+    }
+
+    #[test]
     fn a_hitch_is_long_against_the_usual_and_the_floor() {
         assert!(!is_hitch(44.0, 30.0), "under the floor");
         assert!(is_hitch(45.0, 37.0));
         assert!(is_hitch(78.9, 43.0));
         assert!(!is_hitch(52.0, 45.0), "not 1.2 times the usual");
         assert!(is_hitch(560.0, 42.0));
+    }
+
+    /// Feeds hitches of (seconds, ms), a frame begun every tenth of a second
+    /// between them; what is said: (seconds, ms, why, unsaid).
+    fn said_of(hitches: &[(f64, f64)], until: f64) -> Vec<(f64, f64, Why, u64)> {
+        let start = Instant::now();
+        let mut lines = Lines::new();
+        let mut out = Vec::new();
+        let mut next = hitches.iter().peekable();
+        for tenth in 0..=(until * 10.0) as u32 {
+            let second = f64::from(tenth) / 10.0;
+            let now = start + Duration::from_millis(u64::from(tenth) * 100);
+            let due = lines.due(now);
+            let hitch = next.next_if(|h| h.0 <= second).and_then(|h| lines.hitch(h.1, now, || h.1));
+            for said in due.into_iter().chain(hitch) {
+                assert_eq!(said.what, said.ms, "the line has its own frame's figures");
+                out.push((second, said.ms, said.why, said.unsaid));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_large_hitch_after_a_small_one_is_said() {
+        // 62 ms, then 73 and 88 within the spacing: the 88 when it is over.
+        let said = said_of(&[(1.0, 62.0), (1.5, 73.0), (2.0, 88.0), (2.5, 50.0)], 6.0);
+        assert_eq!(said, [(1.0, 62.0, Why::First, 0), (3.0, 88.0, Why::Worst, 2)]);
+        // 199 ms: at once, and the smaller ones around it keep their line.
+        let said = said_of(&[(1.0, 62.0), (1.5, 73.0), (1.8, 199.0), (2.5, 70.0)], 6.0);
+        assert_eq!(said, [(1.0, 62.0, Why::First, 0), (1.8, 199.0, Why::Long, 0), (3.0, 73.0, Why::Worst, 1)]);
+    }
+
+    #[test]
+    fn frames_of_95_ms_are_always_said_but_not_without_end() {
+        let load: Vec<_> = (0..60).map(|i| (1.0 + f64::from(i) * 0.1, 100.0 + f64::from(i))).collect();
+        let said = said_of(&load, 12.0);
+        println!("{said:?}");
+        assert_eq!(said.iter().filter(|s| s.2 == Why::Long).count(), ALWAYS_AT_MOST);
+        // Past the bound the worst of each spacing is still said, the last too.
+        assert_eq!(said.last().map(|s| (s.1, s.2)), Some((159.0, Why::Worst)));
+        assert!(said.len() <= ALWAYS_AT_MOST + 5, "{}", said.len());
+        // Ten seconds on they are said at once again.
+        let said = said_of(&[(1.0, 100.0), (12.0, 95.0), (12.1, 94.9)], 13.0);
+        assert_eq!(said, [(1.0, 100.0, Why::Long, 0), (12.0, 95.0, Why::Long, 0), (12.1, 94.9, Why::First, 0)]);
+    }
+
+    #[test]
+    fn hitches_far_apart_are_each_said_at_once() {
+        let said = said_of(&[(1.0, 50.0), (4.0, 60.0), (8.0, 55.0)], 12.0);
+        assert_eq!(said.iter().map(|s| (s.0, s.2)).collect::<Vec<_>>(), [(1.0, Why::First), (4.0, Why::First), (8.0, Why::First)]);
+        assert_eq!(why_said(Why::Worst, Duration::from_millis(1_430)), "the worst frame since the last such line, 1.4 s ago");
     }
 
     #[test]

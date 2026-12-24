@@ -2708,7 +2708,11 @@ mod tests {
             wave_size,
             host_wave,
             title_lds_dwords: 64,
+            legacy_mul: Default::default(),
             total_lds_dwords: 128,
+            list_hoist: false,
+            list_loops: false,
+            nan_halves: false,
         }
     }
 

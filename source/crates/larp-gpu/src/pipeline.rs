@@ -61,7 +61,9 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     pub(crate) full_hash: [u8; 32],
-    container: Vec<u8>,
+    /// The container's bytes: in memory, or let go and read back from the
+    /// store on disk ([`Shader::original`]).
+    original: bytes::Original,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -74,8 +76,12 @@ pub(crate) struct Shader {
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
     /// Whether this compute shader is one of the ray-tracing structure builder's
-    /// ([`of_builder`]), cached once on first pipeline creation.
-    builder: OnceLock<bool>,
+    /// ([`of_builder`]). Read from its bytes when it is first seen
+    /// ([`shader_hashed`]), like the flags above: the bytes may be let go later.
+    builder: bool,
+    /// Whether this compute shader fills the title's blend shape mappings
+    /// (`make::initializes_mappings`), read as [`Shader::builder`] is.
+    pub(crate) initializer: bool,
     /// Its translation that reads every table constant view through the lists
     /// ([`Shader::lists_translated`]).
     lists: OnceLock<Option<Translated>>,
@@ -90,8 +96,9 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// For the memory lines: containers seen and their bytes, translations
+/// made and the bytes of their host code. They only go up: what is let go
+/// since (`bytes`) is counted by a walk of the table (`pack::Census`).
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -109,33 +116,65 @@ pub(crate) fn kept() -> [u64; 4] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    shader_hashed(stage, bytes, blake3::hash(bytes))
+    shader_hashed(stage, bytes, blake3::hash(bytes), None)
+}
+
+/// Whether the container `bytes` holds a compute program with a spilled
+/// user-data table: one of the structure builder's ([`of_builder`]).
+fn spilled(bytes: &[u8]) -> bool {
+    use larp_shader::{Container, FourCC};
+    let Ok(c) = Container::parse(bytes) else {
+        return false;
+    };
+    c.part(FourCC::DXIL)
+        .and_then(|part| larp_shader::native_programs(part.data).ok())
+        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
 }
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
-fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
+/// `place` is where the run's store on disk has them, for bytes read from it
+/// (`created::ListedShaders::resolve`): the way back that lets them go
+/// (`bytes::Original`).
+fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash, place: Option<u64>) -> Arc<Shader> {
+    let key = *full.as_bytes();
+    let known = SHADERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|shaders| shaders.get(&key).cloned());
+    let shader = known.unwrap_or_else(|| {
+        // Everything its bytes say is read now, while they are at hand, and
+        // outside the table's lock: a compute program's are parsed.
+        let began = std::time::Instant::now();
+        let compute = stage == "compute";
+        let fresh = Arc::new(Shader {
+            stage,
+            hash: full.to_hex()[..16].to_owned(),
+            full_hash: key,
+            original: bytes::Original::seen(bytes, place, || bytes::let_go() && pack::holds(&key)),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            ambient: compute.then(|| crate::ambient::role(bytes)).flatten(),
+            ambient_light: crate::ambient::light_at(bytes),
+            cull: crate::cullfirst::of_container(stage, bytes),
+            builder: compute && spilled(bytes),
+            initializer: compute && make::initializes_mappings(bytes),
+            lists: OnceLock::new(),
+        });
+        if compute {
+            let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            bytes::FLAGS_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        // (Another thread may have put the same container in meanwhile: its entry stands.)
+        let entry = shaders.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                full_hash: *full.as_bytes(),
-                container: bytes.to_vec(),
-                translated: OnceLock::new(),
-                quad: OnceLock::new(),
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                ambient_light: crate::ambient::light_at(bytes),
-                cull: crate::cullfirst::of_container(stage, bytes),
-                builder: OnceLock::new(),
-                lists: OnceLock::new(),
-            })
-        })
-        .clone()
+            fresh
+        });
+        Arc::clone(entry)
+    });
+    // Also for one the title passed before the store's copy was resolved.
+    if let Some(place) = place {
+        bytes::stored(&shader, place);
+    }
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -165,9 +204,27 @@ pub(crate) struct Translated {
     /// Binding plan derived from this translated shader, initialized lazily
     /// after any `shader_replace::apply` mutation and shared across pipelines.
     plan: OnceLock<Arc<host::Plan>>,
+    /// Where `host.dxil` went if this is a translation whose host code may
+    /// be let go once its pipeline is made (`bytes::Code`); `host.dxil` is
+    /// then empty, and [`Translated::code`] is how the code is read.
+    code: bytes::Code,
 }
 
 impl Translated {
+    /// The host code, held by the reader for as long as it uses it:
+    /// `host.dxil`, or for a translation whose code may be let go
+    /// (`bytes::Code`) a share of it, brought back from the pack if it went.
+    /// `None`, said there, when it cannot be had.
+    pub(crate) fn code(&self) -> Option<bytes::Held<'_>> {
+        self.code.get(&self.host.dxil)
+    }
+
+    /// Whether its host code is in memory, and the code's length
+    /// (`bytes::Code::sizes`).
+    pub(crate) fn code_sizes(&self) -> (bool, u64) {
+        self.code.sizes(self.host.dxil.len())
+    }
+
     /// Returns the shared binding [`host::Plan`] for this shader, building it
     /// once on first use (after any `shader_replace::apply` mutation).
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
@@ -176,16 +233,30 @@ impl Translated {
 }
 
 impl Shader {
-    /// Container bytes passed by the title.
-    pub(crate) fn container(&self) -> &[u8] {
-        &self.container
+    /// The container's bytes as the title passed them: from memory, or read
+    /// back from the store on disk once they were let go
+    /// (`bytes::original`). `None`, said there, when they cannot be had.
+    /// The reader holds them for as long as it uses them.
+    pub(crate) fn original(&self) -> Option<Arc<[u8]>> {
+        bytes::original(self)
+    }
+
+    /// [`Shader::original`], and the bytes stay in memory from here on
+    /// (`bytes::kept`).
+    pub(crate) fn original_kept(&self) -> Option<Arc<[u8]>> {
+        bytes::kept(self)
     }
 
     /// Static IR-based OMM capture metadata, computed on demand when an
     /// alpha-tested pipeline builds its [`host::OmmHookBinding`].
     pub(crate) fn omm_meta(&self) -> Option<&omm_meta::OmmStageMeta> {
-        self.translated()
-            .map(|t| t.omm_meta.get_or_init(|| omm_meta::analyze_container(&self.container)))
+        self.translated().map(|t| {
+            t.omm_meta.get_or_init(|| {
+                // Without its bytes: what a container that does not parse gets.
+                self.original()
+                    .map_or_else(omm_meta::OmmStageMeta::default, |container| omm_meta::analyze_container(&container))
+            })
+        })
     }
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
@@ -200,7 +271,7 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn translated_slow(&self) -> Option<&Translated> {
-        timed(
+        let translated = timed(
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
@@ -213,7 +284,8 @@ impl Shader {
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) =
+                        self.original().and_then(|container| untranslated(&container, &self.hash, self.stage))
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -230,7 +302,10 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    // (In memory: with this set no container is let go, `bytes::kept_why`.)
+                    if let Some(container) = self.original() {
+                        let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &container);
+                    }
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -292,9 +367,10 @@ impl Shader {
                          with their quad"
                     );
                 }
+                // (A diagnostics build lets no container go, `bytes::kept_why`: both reads below are from memory.)
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    let kills = self.original().map_or(0, |container| larp_shader::emit::live_quad_kills(&container));
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -303,18 +379,29 @@ impl Shader {
                     }
                 }
                 #[cfg(feature = "diagnostics")]
-                if done.is_ok() {
+                if done.is_ok()
+                    && let Some(container) = self.original()
+                {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in larp_shader::emit::lane_reads(&container).into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
                         }
                     }
                 }
+                // From here its host code can be let go once its pipeline is made, if it is a
+                // compute program's as the pack holds it (`bytes::manage`): not one read through
+                // the lists, which the pack never holds.
+                if !lists && let Ok(t) = &mut done {
+                    bytes::manage(self.stage, self.full_hash, t);
+                }
                 done.ok()
             },
-        )
+        );
+        // Its own translation is decided: nothing is about to read the container.
+        bytes::release(self);
+        translated
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -353,7 +440,10 @@ impl Shader {
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        // Only for the two counts below: a variant served from the pack reads
+                        // no container, and none is read back for a line nobody prints.
+                        let first = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::TRACE))
+                            && self.original().is_some_and(|container| depth_first(&container));
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -450,7 +540,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.code()?) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -470,19 +560,21 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         resource_heap: false,
         omm_meta: OnceLock::new(),
         plan: OnceLock::new(),
+        code: Default::default(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         full_hash: [0; 32],
-        container: Vec::new(),
+        original: bytes::Original::held(&[], None),
         translated,
         quad: OnceLock::new(),
         ambient: None,
         ambient_light: crate::ambient::LIGHT,
         cull: first.cull,
-        builder: OnceLock::new(),
+        builder: false,
+        initializer: false,
         lists: OnceLock::new(),
     }))
 }
@@ -511,17 +603,19 @@ fn translate_shader(shader: &Shader, quad_masked: bool, lists: bool) -> Result<T
     if !lists && let Some(translated) = pack::get(&shader.full_hash, quad_masked) {
         return Ok(translated);
     }
-    let c = Container::parse(&shader.container).map_err(|e| e.to_string())?;
+    // Held until the translation is made (`Shader::original` says why they could be missing).
+    let container = shader.original().ok_or_else(|| "its console bytes cannot be had".to_owned())?;
+    let c = Container::parse(&container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
     let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(&shader.container)?
+        crate::shader_cache::host_shader_quad_masked(&container)?
     } else if lists {
-        crate::shader_cache::host_shader_with_lists(&shader.container)?
+        crate::shader_cache::host_shader_with_lists(&container)?
     } else {
-        crate::shader_cache::host_shader(&shader.container)?
+        crate::shader_cache::host_shader(&container)?
     };
     let translated = native_half(host, programs);
     if !lists {
@@ -568,6 +662,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         resource_heap,
         omm_meta: OnceLock::new(),
         plan: OnceLock::new(),
+        code: Default::default(),
     }
 }
 
@@ -578,19 +673,8 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
 /// one is dropped (`draw.rs`).
 /// Whether `shaders` are a pipeline of the structure builder.
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use larp_shader::{Container, FourCC};
-    let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    *shader.builder.get_or_init(|| {
-        let Ok(c) = Container::parse(&shader.container) else {
-            return false;
-        };
-        c.part(FourCC::DXIL)
-            .and_then(|part| larp_shader::native_programs(part.data).ok())
-            .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
-    })
+    // (Read from its bytes when the program was first seen, [`spilled`].)
+    matches!(shaders, [shader] if shader.stage == "compute" && shader.builder)
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -716,7 +800,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
+        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.original.len(), hash = %shader.hash, "pipeline: first bind");
     }
 }
 
@@ -1161,6 +1245,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) mod bytes;
 mod catalog;
 mod created;
 pub(crate) mod host;
@@ -1569,6 +1654,7 @@ mod stream_tests {
             resource_heap: false,
             omm_meta: OnceLock::new(),
             plan: OnceLock::new(),
+            code: Default::default(),
         };
 
         let p1 = translated.plan();
@@ -1676,6 +1762,7 @@ mod stream_tests {
             resource_heap: false,
             omm_meta: OnceLock::new(),
             plan: OnceLock::new(),
+            code: Default::default(),
         };
         let n_plans = 20_000usize;
         let t2 = Instant::now();

@@ -70,6 +70,7 @@
         "look.menu_style.new": "nouveau",
         "look.options": "Options",
         "look.pending_restart": "Certains changements s’appliquent au redémarrage du jeu.",
+        "look.perf.full": "Complet (Dév.)",
         "look.perf.medium": "Moyen",
         "look.perf.small": "Petit",
         "look.preset.performance.applied": "Préréglage appliqué. Choisissez Restaurer les valeurs précédentes pour l’annuler.",

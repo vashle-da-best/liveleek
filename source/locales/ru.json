@@ -64,6 +64,7 @@
     "look.menu_style.new": "новое",
     "look.options": "Варианты",
     "look.pending_restart": "Часть изменений применится после перезапуска игры.",
+    "look.perf.full": "Полный (разработка)",
     "look.perf.medium": "Средняя",
     "look.perf.small": "Малая",
     "look.preset.performance.applied": "Пресет производительности применён. Выберите «Вернуть прежние» для отката.",

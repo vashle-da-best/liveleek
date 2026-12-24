@@ -866,6 +866,13 @@ impl HostHeap {
         Some(h)
     }
 
+    /// Tests: the heap, its first descriptor, their step, and the first of
+    /// its staged slots with their count.
+    #[cfg(test)]
+    pub(crate) fn test_staged(&self) -> Option<(ID3D12DescriptorHeap, usize, u32, u32, u32)> {
+        Some((self.heap.clone()?, self.cpu, self.step, self.dynamic_base + SINGLES, STAGED))
+    }
+
     #[cfg(test)]
     pub(crate) fn test_new(gpu: u64, count: u32, dynamic: u32, sampler: bool) -> Self {
         let step = if sampler { 16 } else { 32 };
@@ -2579,7 +2586,7 @@ impl HostHeap {
     /// ([`HostHeap::make_from`]'s `again`).
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
-        super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        super::RECORDS[super::REMADE_ANY].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self.make_from(index, handle, by, true);
     }
 
@@ -3422,7 +3429,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 }
 
 /// The host resource a slot made by [`make`] views, if any.
-pub(super) type Kept = Option<ID3D12Resource>;
+pub(crate) type Kept = Option<ID3D12Resource>;
 
 /// An untyped buffer view (`first`, `count` elements of `element` bytes,
 /// `offset` bytes into its host copy: a structured view and its stride, or
@@ -4582,7 +4589,7 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
-pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+pub(crate) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -5757,9 +5764,11 @@ const SW_NAMES: [&str; SW_COUNT] = [
     "for a list",
 ];
 
+/// The time of these notes, never 0: every host view made notes one, so the
+/// clock is not read for it (`crate::host::coarse_ms`: a tenth of a second
+/// behind at most while frames go on; the classes begin at that).
 fn lost_ms() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+    crate::host::coarse_ms() + 1
 }
 
 /// The slot at `at` was written with a view of a host object (not the

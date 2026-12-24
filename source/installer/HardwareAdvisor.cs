@@ -1105,7 +1105,7 @@ namespace LiveleekHardware {
                   .AppendLine(i + 1 < advList.Count ? "," : "");
             }
             sb.AppendLine("  },");
-            sb.AppendLine("  \"DefaultsAdded\": 69");
+            sb.AppendLine("  \"DefaultsAdded\": 155");
             sb.AppendLine("}");
             return sb.ToString();
         }

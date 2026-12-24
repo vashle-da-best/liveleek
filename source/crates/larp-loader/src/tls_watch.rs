@@ -322,9 +322,9 @@ fn log_small(word: usize, value: u64, context: &CONTEXT) {
     // SAFETY: a plain query of the calling thread.
     let thread = unsafe { GetCurrentThreadId() };
     let frames: Vec<String> = crate::crash::unwind(*context)
-        .into_iter()
+        .iter()
         .skip(1)
-        .map(|pc| locate(pc as usize))
+        .map(|&pc| locate(pc as usize))
         .collect();
     tracing::warn!(
         "TLS write watch: thread {thread} wrote {value:#x} to its title block +{word:#x}; \

@@ -121,7 +121,11 @@ namespace LiveleekHardware {
         public string Quality;
         public string DlssPreset;
         public bool RecommendRayReconstruction;
+        /// "Lower texture detail when VRAM is full". On; `TextureAuto` leaves it to the runtime,
+        /// which has it on for NVIDIA cards with a budget under 16 GB (up to 1.3.57 this was off
+        /// for every card above 12 GB, so a 16 GB card lost its last protection).
         public bool TexturePressure;
+        public bool TextureAuto;
         public string MipEviction;
         public string Warmup;
         public string StreamBudget;
@@ -230,7 +234,7 @@ namespace LiveleekHardware {
                     if (p == null) return (false, "Could not start registry elevation.");
                     p.WaitForExit(30000);
                     if (p.HasExited && p.ExitCode == 0 && IsDeveloperModeEnabled())
-                        return (true, "Windows Developer Mode enabled! D3D12 background shader work will now be disabled during play.");
+                        return (true, "Windows Developer Mode is on. It changes nothing by itself: it lets LARP_D3D12_BACKGROUND=0 stop the driver's background shader work.");
                     return (false, "Registry update exited with code " + (p.HasExited ? p.ExitCode.ToString(CultureInfo.InvariantCulture) : "timeout") + ". You can also enable it in Windows Settings.");
                 }
             } catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223) {
@@ -248,6 +252,11 @@ namespace LiveleekHardware {
 
         /// Fast, self-contained local hardware detection (works in both Launcher and Installer).
         /// Optionally accepts DXGI adapter info from `larp.exe gpu-caps` when available.
+        /// A card's name without the marks some drivers write into it: "Intel(R) Arc(TM) B580 Graphics".
+        internal static string PlainName(string name) {
+            return Regex.Replace(Regex.Replace(name ?? "", @"\((R|TM|C)\)|[®™©]", " ", RegexOptions.IgnoreCase), @"\s+", " ").Trim();
+        }
+
         internal static HardwareSnapshot DetectLocal(
             string runtimeGpuName = null,
             int runtimeVramMiB = 0,
@@ -695,9 +704,6 @@ namespace LiveleekHardware {
 
         static Dictionary<string, string> BaseAdvancedFor(HardwareSnapshot hw, bool rayTracing, bool lowEnd) {
             var adv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
-                ["LARP_KEEP_USED"] = "1",
-                ["LARP_QUAD_NO_WAIT"] = "1",
-                ["LARP_XMA_PRIORITY"] = "2",
                 ["LARP_DSTORAGE_ORDER"] = "oldest",
                 ["LARP_INFLATE"] = "fast",
                 ["LARP_DSTORAGE_RAM_CACHE_MB"] = RecommendedRamCacheMiB(hw.RamGiB).ToString(CultureInfo.InvariantCulture),
@@ -751,7 +757,7 @@ namespace LiveleekHardware {
             var rec = new WizardRecommendation { Hardware = hw };
             string nativeRes = BestNativeResolution(hw);
             string upscaler = hw.SupportsDlss ? "dlss" : "fsr";
-            string dlssPreset = (hw.Arch == GpuArchitecture.NvidiaRtx50 || hw.Arch == GpuArchitecture.NvidiaRtx40) ? "M" : "K";
+            string dlssPreset = (hw.Arch == GpuArchitecture.NvidiaRtx50 || hw.Arch == GpuArchitecture.NvidiaRtx40) ? "Automatic" : "K"; // M and L cost more on older cards
             int cardBudget = RecommendedCardBudget(hw.VramMiB);
             string streamBudget = hw.VramMiB < 10240 ? "2500" : "Automatic";
             string defaultConsole = hw.VramMiB < 10240 ? "series-s" : "series-x";
@@ -838,7 +844,7 @@ namespace LiveleekHardware {
                         Console = defaultConsole, RayTracing = true, Resolution = nativeRes, TitleCap = "60",
                         Upscaler = upscaler, Quality = q60, DlssPreset = dlssPreset,
                         RecommendRayReconstruction = hw.SupportsDlss,
-                        TexturePressure = hw.VramMiB <= 12288, MipEviction = "Least recently used", Warmup = "Selective",
+                        TexturePressure = true, TextureAuto = hw.VramMiB > 12288, MipEviction = "Least recently used", Warmup = "Selective",
                         StreamBudget = streamBudget, CardBudget = cardBudget.ToString(CultureInfo.InvariantCulture),
                         Advanced = BaseAdvancedFor(hw, true, false)
                     });
@@ -853,7 +859,7 @@ namespace LiveleekHardware {
                         Console = defaultConsole, RayTracing = true, Resolution = nativeRes, TitleCap = "30",
                         Upscaler = upscaler, Quality = "quality", DlssPreset = dlssPreset,
                         RecommendRayReconstruction = hw.SupportsDlss,
-                        TexturePressure = hw.VramMiB <= 12288, MipEviction = "Least recently used", Warmup = "Selective",
+                        TexturePressure = true, TextureAuto = hw.VramMiB > 12288, MipEviction = "Least recently used", Warmup = "Selective",
                         StreamBudget = streamBudget, CardBudget = cardBudget.ToString(CultureInfo.InvariantCulture),
                         Advanced = BaseAdvancedFor(hw, true, false)
                     });
@@ -877,7 +883,7 @@ namespace LiveleekHardware {
                         Console = defaultConsole, RayTracing = true, Resolution = nativeRes, TitleCap = "60",
                         Upscaler = upscaler, Quality = "performance", DlssPreset = dlssPreset,
                         RecommendRayReconstruction = hw.SupportsDlss,
-                        TexturePressure = hw.VramMiB <= 12288, MipEviction = "Least recently used", Warmup = "Selective",
+                        TexturePressure = true, TextureAuto = hw.VramMiB > 12288, MipEviction = "Least recently used", Warmup = "Selective",
                         StreamBudget = streamBudget, CardBudget = cardBudget.ToString(CultureInfo.InvariantCulture),
                         Advanced = BaseAdvancedFor(hw, true, false)
                     });
@@ -891,7 +897,7 @@ namespace LiveleekHardware {
                         Console = defaultConsole, RayTracing = false, Resolution = res60, TitleCap = "60",
                         Upscaler = upscaler, Quality = "performance", DlssPreset = dlssPreset,
                         RecommendRayReconstruction = false,
-                        TexturePressure = hw.VramMiB <= 12288, MipEviction = "Least recently used", Warmup = "Selective",
+                        TexturePressure = true, TextureAuto = hw.VramMiB > 12288, MipEviction = "Least recently used", Warmup = "Selective",
                         StreamBudget = streamBudget, CardBudget = cardBudget.ToString(CultureInfo.InvariantCulture),
                         Advanced = BaseAdvancedFor(hw, false, false)
                     });
@@ -906,7 +912,7 @@ namespace LiveleekHardware {
                         Console = defaultConsole, RayTracing = true, Resolution = nativeRes, TitleCap = "30",
                         Upscaler = upscaler, Quality = "balanced", DlssPreset = dlssPreset,
                         RecommendRayReconstruction = hw.SupportsDlss,
-                        TexturePressure = hw.VramMiB <= 12288, MipEviction = "Least recently used", Warmup = "Selective",
+                        TexturePressure = true, TextureAuto = hw.VramMiB > 12288, MipEviction = "Least recently used", Warmup = "Selective",
                         StreamBudget = streamBudget, CardBudget = cardBudget.ToString(CultureInfo.InvariantCulture),
                         Advanced = BaseAdvancedFor(hw, true, false)
                     });
@@ -953,6 +959,10 @@ namespace LiveleekHardware {
                     });
                 }
             }
+
+            // An entry the runtime never sees: Profile.TextureAutoKey in the launcher.
+            foreach (var preset in rec.Presets)
+                if (preset.TextureAuto) preset.Advanced["LIVELEEK_TEXTURE_PRESSURE"] = "auto";
 
             // Build Frame Generation choices (Step 3).
             rec.FrameGenChoices.Add(new FrameGenChoice {
@@ -1032,12 +1042,11 @@ namespace LiveleekHardware {
             lines.Add("Ray Tracing: " + (p.RayTracing ? "Enabled" : "Disabled") +
                 (sel.EnableRayReconstruction && p.RayTracing && hw.SupportsDlss ? " + DLSS Ray Reconstruction" : ""));
             lines.Add("Upscaler: " + p.Upscaler.ToUpperInvariant() + " (" + TitleCase(p.Quality) + ")" +
-                (p.Upscaler == "dlss" ? " · Model " + p.DlssPreset : ""));
-            lines.Add("Frame Generation: " + (fg.Multiplier <= 1 ? "Off" : fg.FrameGen + " (" + fg.Generator.ToUpperInvariant() + ")") +
-                "  ·  Host pacing: " + (sel.RefreshHz ?? RecommendedRefresh(hw)) + " Hz");
+                (p.Upscaler == "dlss" ? " · DLSS preset " + p.DlssPreset : ""));
+            lines.Add("Frame Generation: " + (fg.Multiplier <= 1 ? "Off" : fg.FrameGen + " (" + fg.Generator.ToUpperInvariant() + ")"));
             lines.Add("Memory budgets: Card " + p.CardBudget + " MiB  ·  Streaming " + p.StreamBudget +
-                "  ·  Texture pressure " + (p.TexturePressure ? "On" : "Off") + "  ·  Eviction: " + p.MipEviction);
-            var highlights = p.Advanced.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase)
+                "  ·  Texture pressure " + (p.TextureAuto ? "Automatic" : p.TexturePressure ? "On" : "Off") + "  ·  Eviction: " + p.MipEviction);
+            var highlights = p.Advanced.Where(k => k.Key.StartsWith("LARP_", StringComparison.Ordinal)).OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(k => k.Key + "=" + k.Value).ToList();
             lines.Add("Advanced switches (" + highlights.Count + "): " + string.Join(", ", highlights));
             lines.Add("Windows Developer Mode: " + (hw.DeveloperModeEnabled ? "Already enabled" : sel.EnableDeveloperMode ? "Will prompt to enable (Admin)" : "Unchanged"));
@@ -1105,7 +1114,7 @@ namespace LiveleekHardware {
                   .AppendLine(i + 1 < advList.Count ? "," : "");
             }
             sb.AppendLine("  },");
-            sb.AppendLine("  \"DefaultsAdded\": 69");
+            sb.AppendLine("  \"DefaultsAdded\": 158");
             sb.AppendLine("}");
             return sb.ToString();
         }

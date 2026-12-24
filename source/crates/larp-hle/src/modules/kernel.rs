@@ -293,6 +293,9 @@ pub fn report_host_aborts() {
             thread.name().unwrap_or("unnamed"),
             stack.join(" < ")
         ));
+        // The process ends when this returns: the line that says which of the
+        // functions above was called may still be on its way.
+        larp_core::logging::flush();
     }
     const SIGABRT: i32 = 22;
     // SAFETY: the C runtime's `signal` with a handler of the right type.
@@ -326,6 +329,8 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        crate::stands::finish();
+        larp_core::logging::flush();
     }
     host::terminate_process(process, code)
 }

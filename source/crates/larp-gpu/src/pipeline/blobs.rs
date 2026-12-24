@@ -627,11 +627,12 @@ pub(crate) fn warm_graphics_on_disk(pending_key: &str) -> bool {
     super::library::warm_graphics_on_disk(key)
 }
 
-/// Marks the current thread's warming attempt as passed over and counts it.
+/// Marks the current thread's warming attempt as passed over. Not counted here:
+/// `super::make` adds it to [`PASSED_OVER`] once it is released, and one counted at
+/// both was twice in `skipped_with_blob` after every change of the stamp.
 pub(super) fn mark_passed_over() {
     let (warming, _, key) = WARMING.get();
     WARMING.set((warming, true, key));
-    PASSED_OVER.fetch_add(1, Relaxed);
     #[cfg(test)]
     PASSED_OVER_HERE.with(|n| n.set(n.get() + 1));
 }
@@ -884,6 +885,9 @@ pub(crate) fn pipeline_with_library(
         && let Some(name_id) = parse_hex_key_16(name)
     {
         let (warming, _, pending_key) = WARMING.get();
+        // A name good for this run alone (`super::samplers`) is asked for by no later
+        // run: its pipeline must not count as warm there.
+        let pending_key = pending_key.filter(|_| !super::samplers::run_own());
         let store_opt = store();
         let outcome = super::library::execute_with_library(
             backend,
@@ -903,6 +907,7 @@ pub(crate) fn pipeline_with_library(
                 return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
             }
             super::library::LibraryOutcome::LoadedFromLibrary { pso, elapsed } => {
+                said_in_play(name, warming, "loaded", elapsed);
                 COUNTS.with_blob[kind_idx].add(elapsed);
                 LOADED.fetch_add(1, Relaxed);
                 crate::host::trail(|| {
@@ -944,6 +949,7 @@ pub(crate) fn pipeline_with_library(
                 if let Some(code) = refused_code {
                     record_refused(code, &note);
                 }
+                said_in_play(name, warming, "compiled", elapsed);
                 COUNTS.without[kind_idx].add(elapsed);
                 MADE.fetch_add(1, Relaxed);
                 crate::host::trail(|| {
@@ -959,6 +965,24 @@ pub(crate) fn pipeline_with_library(
         }
     }
     pipeline_in(store(), name, kind, create, cached_blob)
+}
+
+/// Says which pipelines were compiled for a draw once the world is on screen,
+/// and which loads were long: the first 64.
+fn said_in_play(name: &str, warming: bool, how: &'static str, driver: Duration) {
+    if warming || !super::make::world_loaded() || (how == "loaded" && driver < Duration::from_millis(100)) {
+        return;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 64 {
+        tracing::info!(
+            how,
+            driver_ms = format_args!("{:.1}", driver.as_secs_f64() * 1e3),
+            what = label_now(),
+            name,
+            "pipeline library: a pipeline made in play"
+        );
+    }
 }
 
 fn record_refused(code: i32, note: &str) {
@@ -1299,11 +1323,18 @@ pub(super) fn write_with_index(
 
 /// Synchronously flushes any dirty pipeline libraries to disk.
 pub(crate) fn flush() {
+    // Asked for by `LARP_PRELOAD` once its warm-up is over, before the run leaves.
+    super::library::warm_up_over();
     super::library::flush();
 }
 
 /// Triggers a background flush of any dirty pipeline libraries without blocking.
+///
+/// `super::make` calls this once the start's warm-up has made every queued
+/// pipeline, which is also what the library waits for before a rebuilt file
+/// takes the old one's place (`library::warm_up_over`).
 pub(crate) fn flush_soon() {
+    super::library::warm_up_over();
     super::library::flush_soon();
 }
 
@@ -1325,7 +1356,7 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    if lib_dirty {
+    if lib_dirty && super::make::library_flush_due() {
         super::library::flush_soon();
     }
     send(Job::Created);
@@ -1336,6 +1367,7 @@ pub(crate) fn save_soon() {
 /// the counts.
 pub(crate) fn end() {
     super::library::flush();
+    super::library::close();
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));

@@ -10,24 +10,43 @@ namespace Liveleek {
     internal sealed partial class Launcher {
         void Launch() {
             Apply(()=>{
-                if(Running) return;
+                if(Running || benchmark!=null) return;
                 foreach(string name in Install.RuntimeProcesses)
                 foreach(Process existing in Process.GetProcessesByName(name)) {
                     using(existing) {
                         if(!existing.HasExited) throw new InvalidOperationException("Close the current LARP session before launching another.");
                     }
                 }
+                RefuseBrokenSaves();
                 install.PlaceCompatRuntime();
                 PrepareMods();
-                var start=install.StartInfo(profile);
+                StartGame(install.StartInfo(profile),"liveleek-",null);
+                if(webBackend) webMinimizeRequested=true; else WindowState=FormWindowState.Minimized;
+            });
+        }
+        /// A program that the game started can outlive it and hold its output open. Play goes on writing
+        /// that down; the benchmark waits this long for it.
+        internal static TimeSpan OutputPatience=TimeSpan.FromSeconds(3);
+        /// Starts the game, writes its output to a log and says when it has ended. `ended` (the
+        /// benchmark's) runs on another thread with the exit code as soon as the process is gone;
+        /// what it returns runs on the window's thread.
+        void StartGame(ProcessStartInfo start,string log,Func<int,Action> ended) {
                 targetScreen=profile.Monitor; targetBorderless=profile.Display=="borderless"; positioned=false;
-                string path=Path.Combine(install.Logs(profile),"liveleek-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".log");
+                string path=Path.Combine(install.Logs(profile),log+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".log");
                 var writer=new StreamWriter(new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite),
                     new System.Text.UTF8Encoding(false),32*1024);
                 var process=new Process { StartInfo=start };
                 var gate=new object();
                 long characters=0;
                 bool capped=false, logDirty=false, logClosed=false;
+                // Past the limit the file is left alone and the newest lines are kept here, so that
+                // the end of a long session (a crash's lines among them) is still written when the
+                // game ends. Before 1.3.57 everything past the limit was lost.
+                const long TailLimit=4L*1024*1024;
+                var tail=new Queue<string>();
+                long tailCharacters=0, tailDropped=0;
+                bool tailing=false;
+                var drained=new System.Threading.CountdownEvent(2);
                 // The pipe readers share a lock. Buffer bursts so neither
                 // reader flushes the file on every line it drains.
                 var flushTimer=new System.Threading.Timer(_=>{
@@ -38,25 +57,41 @@ namespace Liveleek {
                         logDirty=false;
                     }
                 },null,System.Threading.Timeout.Infinite,System.Threading.Timeout.Infinite);
-                Action closeLog=()=>{
+                Action<string> closeLog=last=>{
                     flushTimer.Dispose();
                     lock(gate) {
+                        if(logClosed) return;
                         logClosed=true;
+                        try {
+                            if(tailing && !capped) {
+                                writer.WriteLine("Liveleek capture: "+tailDropped+" characters after the limit are not kept; the newest "+tailCharacters+" follow.");
+                                foreach(string line in tail) writer.WriteLine(line);
+                            }
+                            if(last!=null && !capped) writer.WriteLine(last);
+                        } catch(IOException) { }
+                        tail.Clear();
                         try { writer.Dispose(); }
                         catch(IOException) { }
                     }
                 };
                 DataReceivedEventHandler receive=(s,e)=>{
-                    if(e.Data==null) return;
+                    if(e.Data==null) { drained.Signal(); return; } // one of the two has ended
                     lock(gate) {
                         if(capped || logClosed) return;
+                        if(tailing) {
+                            tail.Enqueue(e.Data); tailCharacters+=e.Data.Length+2;
+                            while(tailCharacters>TailLimit && tail.Count>1) {
+                                long gone=tail.Dequeue().Length+2; tailCharacters-=gone; tailDropped+=gone;
+                            }
+                            return;
+                        }
                         try {
                             writer.WriteLine(e.Data);
                             logDirty=true;
                             characters+=e.Data.Length+2;
                             if(characters>=32L*1024*1024) {
-                                writer.WriteLine("Liveleek capture reached its 32-million-character limit.");
-                                capped=true;
+                                writer.WriteLine("Liveleek capture reached its 32-million-character limit. The newest 4 million characters after it are written when the game ends.");
+                                tailing=true;
                             }
                         } catch(IOException) { capped=true; }
                     }
@@ -65,31 +100,41 @@ namespace Liveleek {
                 process.ErrorDataReceived+=receive;
                 try {
                     writer.WriteLine("Liveleek "+BuildIdentity.Version+" · "+ConsoleName(profile.Console)+" · RT "+(profile.RayTracing?"on":"off")+
-                        " · "+install.Output(profile)+" · "+profile.Refresh+" Hz");
+                        " · "+install.Output(profile)+" · "+Install.RateLine(profile)+
+                        (install.ThreadsLowered(profile) ? " · "+Install.AsyncThreads+" recording threads, because asynchronous compute is on" : ""));
                     writer.Flush();
                     if(!process.Start()) throw new InvalidOperationException("Windows could not start LARP.");
                     process.BeginOutputReadLine(); process.BeginErrorReadLine();
                     flushTimer.Change(1000,1000);
                 } catch {
-                    closeLog(); process.Dispose(); throw;
+                    closeLog(null); process.Dispose(); throw;
                 }
                 child=process;
                 logFile=path;
+                // 1.3.58: how the run ends is judged, and a crash gets a report (CrashWindow.cs).
+                var session=CrashStarted(process,path);
                 System.Threading.Tasks.Task.Run(()=>{
-                    process.WaitForExit();
-                    closeLog();
+                    if(ended==null) process.WaitForExit();
+                    else { while(!process.WaitForExit(Int32.MaxValue)) { } drained.Wait(OutputPatience); }
+                    int code=process.ExitCode;
+                    closeLog("Liveleek capture: the game's process ended with code "+code+" ("+CrashJudge.Hex(code)+").");
+                    Action judge=CrashEnded(session,code);
+                    Action then=ended==null ? null : ended(code);
                     if(!IsDisposed && IsHandleCreated)
                         BeginInvoke(new Action(()=>{
-                            activityText="LARP exited with code "+process.ExitCode+".";
+                            activityText="LARP exited with code "+process.ExitCode+"."+(modsNote==null ? "" : " "+modsNote);
                             if(child==process) child=null;
-                            process.Dispose(); message.Text=activityText; UpdateStatus(); RefreshLog();
+                            if(then!=null) then();
+                            process.Dispose(); UpdateStatus(); RefreshLog();
+                            message.Text=activityText; // last: RefreshLog clears the line
+                            if(then!=null) Push();
                         }));
                     else process.Dispose();
+                    judge();
                 });
-                if(webBackend) webMinimizeRequested=true; else WindowState=FormWindowState.Minimized;
-            });
         }
         void Tick(object sender,EventArgs args) {
+            BenchmarkTick();
             if(Running && !positioned) {
                 child.Refresh();
                 IntPtr window=child.MainWindowHandle;
@@ -106,10 +151,19 @@ namespace Liveleek {
                 }
             }
         }
+        internal int PreviewScale;
+        /// The window as on a screen with another scaling: every font and every size by that factor.
+        /// (Windows cannot be asked for it: the message it sends changes no font while the screen stays.)
+        void ScaleForPreview(int dpi) {
+            float by=dpi/(float)DeviceDpi;
+            void Fonts(Control at) { foreach(Control c in at.Controls) { Fonts(c); c.Font=new Font(c.Font.FontFamily,c.Font.Size*by,c.Font.Style); } }
+            SuspendLayout(); Fonts(this); if(Fallback!=null) Fallback.TestDpi=dpi; Scale(new SizeF(by,by)); ResumeLayout(true);
+        }
         internal void Preview(string path,string tab) {
             CreateControl();
             Location=new Point(-20000,-20000);
             Show();
+            if(PreviewScale>0) ScaleForPreview(PreviewScale*96/100);
             ShowPage(tab);
             Application.DoEvents();
             using(var image=new Bitmap(ClientSize.Width,ClientSize.Height)) {
@@ -123,6 +177,11 @@ namespace Liveleek {
         [STAThread]
         static int Main(string[] args) {
             try {
+                // From the classic window's "Open the full launcher": first that window is gone.
+                bool opened=args.Length==3 && args[0]==FullSetup.OpenArgument;
+                if(opened) { if(!FullSetup.OldGone(args[1],args[2],TimeSpan.FromSeconds(30))) return 0; args=new string[0]; }
+                var stopped=FullSetup.ClassicAfter(args);
+                if(stopped!=null) args=new string[0];
                 if((args.Length==5 || (args.Length==6 && args[5]=="--reopen")) && args[0]=="--apply-liveleek-update")
                     return UpdateWindow.ApplyAndWait(args[1],args[2],args[3],Int32.Parse(args[4]),args.Length==6);
                 if(args.Length==2 && args[0]=="--wordmark") {
@@ -139,34 +198,58 @@ namespace Liveleek {
                 // that fails here is tried again, and said, at the start of the game.
                 try { install.PlaceCompatRuntime(); } catch(IOException) { } catch(UnauthorizedAccessException) { }
                 if(args.Length==2 && args[0]=="--self-test") { Test(install,args[1]); return 0; }
-                Application.EnableVisualStyles();
+                string temporary=TemporaryFolder.Ready(install);
+                string zoom=args.FirstOrDefault(x=>x.StartsWith("--zoom=")); int percent;
+                if(zoom!=null && Int32.TryParse(zoom.Substring(7),out percent) && percent>=50 && percent<=400) Theme.Zoom=percent/100f;
+                TemporaryFolder.Styles();
+                if(TemporaryFolder.None && args.Length==0) args=new[]{"--legacy-ui"};
+                if(args.Length==2 && args[0]=="--classic-self-test") { File.WriteAllText(args[1],ClassicTests.Run(Path.GetDirectoryName(Path.GetFullPath(args[1])))); return 0; }
                 Application.SetCompatibleTextRenderingDefault(false);
                 if(args.Length==2 && args[0]=="--web-self-test") { WebBridgeTests.Run(args[1]); return 0; }
-                Profile p;
-                string notice=null;
-                try { p=install.Read(); }
-                catch(Exception error) {
-                    p=new Profile(); notice="Could not load the saved profile. "+error.Message;
-                    if(install.HasBackup) {
-                        try { p=install.ReadBackup(); notice="Loaded the previous profile because the saved profile is damaged."; }
-                        catch(IOException) { }
-                        catch(ArgumentException) { }
-                        catch(InvalidOperationException) { }
-                        catch(System.Text.Json.JsonException) { }
-                    }
-                }
+                // Asks GitHub for the real file; not part of the other tests, which need no network.
+                if(args.Length==2 && args[0]=="--bench-save-real") { BenchmarkSaveTests.Real(args[1]); return 0; }
+                if(args.Length==2 && args[0]=="--bench") { Bench.Dispatch(args[1]); return 0; }
+                if(args.Length==2 && args[0]=="--fallback-test") { FallbackTests.Alone(args[1]); return 0; }
+                if(args.Length==2 && (args[0]=="--fallback-window-test" || args[0]=="--full-window-test")) { FallbackTests.RealWindow(args[1],args[0]=="--full-window-test"); return 0; }
+                if(args.Length==2 && args[0]=="--web-preview") { WebPreview.Write(args[1]); return 0; }
+                var p=install.Load(out string notice);
+                // Asked before anything can write the profile: no profile yet is a first launch (tour).
+                // The installer writes one for the graphics card it found, so a logs folder counts
+                // too: the first start of the game makes it.
+                bool firstRun=FirstRun(install,p); notice=TemporaryFolder.With(notice,temporary);
                 // A newer public release is offered before the window opens (AutoUpdate).
-                if(args.Length==0 && AutoUpdate.AtStart(install,p)) return 0;
-                if(!args.Contains("--legacy-ui") && !(args.Length>=2 && args[0]=="--preview")) {
-                    if(WebView2Installed()) return WebHost.Run(install,p,notice);
-                    AskForWebView2();
+                if(args.Length==0 && !opened && stopped==null && AutoUpdate.AtStart(install,p)) return 0;
+                FullState full=null; SetupTools tools=null;
+                if(!(args.Length>=2 && args[0]=="--preview")) {
+                    // What is missing is said in the classic window's bar, which can set it up; nothing
+                    // stands in the way of the start. A start that failed is tried again at the next one.
+                    tools=new SetupTools { Log=line=>FullSetup.Log(install,p,line) };
+                    full=stopped ?? FullSetup.Look(tools,UiState.Load(install).OwnWebFolder,install.Temp(p));
+                    // One that died while opening left no word: the classic window, this once. Not when the
+                    // player has just pressed "Try the full launcher again".
+                    if(FullSetup.Died(install.Temp(p)) && !opened && full.Fine) full.Stop("the last start ended before its page opened, without an error");
+                    if(full.Fine && !args.Contains("--legacy-ui")) {
+                        int code=WebHost.Run(install,p,notice,firstRun,full);
+                        if(full.Fine) return code;
+                        try { tools.OpenLauncher(FullSetup.ClassicArguments(full.Why)); return 0; }
+                        catch(Exception e) when(e is System.ComponentModel.Win32Exception || e is InvalidOperationException) { }   // then here
+                    }
+                    if(!full.Fine) tools.Log("classic window instead of the full launcher: "+full.Kind+". "+full.Why);
                 }
+                if(args.Length==3 && args[0]=="--preview" && args[2]=="PreReleaseOffer") { AutoUpdate.PreviewOffer(args[1]); return 0; }
                 using(var launcher=new Launcher(install,p,notice)) {
                     if(args.Length>=2 && args[0]=="--preview") {
                         if(args.Length>=4 && args[3]=="compact") launcher.Size=launcher.MinimumSize;
+                        // [state of the bar] [scaling in percent], for its pictures.
+                        if(args.Length>=5) launcher.ShowFallbackView(args[4]);
+                        if(args.Length>=6) launcher.PreviewScale=Int32.Parse(args[5]);
                         launcher.Preview(args[1],args.Length>=3?args[2]:"Play");
                     }
-                    else Application.Run(launcher);
+                    else {
+                        launcher.ShowFallback(full,tools);
+                        launcher.Shown+=(s,e)=>launcher.WebOpened();
+                        Application.Run(launcher);
+                    }
                 }
                 return 0;
             } catch(Exception error) {
@@ -179,10 +262,13 @@ namespace Liveleek {
         // The launcher's window is Microsoft Edge WebView2 (Photino); .NET is bundled and the
         // runtime's VC++ DLLs ship in bin/, so WebView2 is the one thing a PC may lack (the
         // installer offers it). Its Evergreen runtime registers its version under EdgeUpdate's
-        // client key (machine-wide, or per user); missing, the launcher says where to get it and
-        // opens its classic window.
+        // client key (machine-wide, or per user); FallbackSetup.cs asks WebView2's loader as well.
+        // Missing or broken, the classic window opens with a bar that sets it up (FallbackBar.cs).
         const string WebView2Client=@"Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
-        const string WebView2Download="https://developer.microsoft.com/en-us/microsoft-edge/webview2/";
+        internal static bool FirstRun(Install install,Profile p) {
+            if(!File.Exists(install.Saved) && !install.HasBackup) return true;
+            try { return !Directory.Exists(install.Logs(p)); } catch(ArgumentException) { return false; } catch(NotSupportedException) { return false; } catch(IOException) { return false; }
+        }
         internal static bool WebView2Installed() {
             foreach(var key in new[] {
                 @"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\"+WebView2Client,
@@ -190,21 +276,12 @@ namespace Liveleek {
                 @"HKEY_CURRENT_USER\Software\"+WebView2Client }) {
                 try {
                     if(WebView2Version(Microsoft.Win32.Registry.GetValue(key,"pv",null) as string)) return true;
-                } catch(System.Security.SecurityException) { } catch(IOException) { }
+                } catch(System.Security.SecurityException) { } catch(IOException) { } catch(UnauthorizedAccessException) { }
             }
             return false;
         }
         internal static bool WebView2Version(string pv) {
             return !String.IsNullOrWhiteSpace(pv) && pv.Trim()!="0.0.0.0";
-        }
-        static void AskForWebView2() {
-            const string ask="Liveleek's launcher needs the Microsoft Edge WebView2 Runtime (Evergreen, x64), "+
-                "which this PC does not have.\n\nOpen Microsoft's download page now? Install the Evergreen "+
-                "Bootstrapper or Standalone x64 installer (or run Install Liveleek.exe again), then start Liveleek again.\n\n"+
-                "Until then the launcher opens in its classic window.";
-            if(MessageBox.Show(ask,"Liveleek needs WebView2",MessageBoxButtons.YesNo,MessageBoxIcon.Warning)!=DialogResult.Yes) return;
-            try { Process.Start(new ProcessStartInfo(WebView2Download) { UseShellExecute=true })?.Dispose(); }
-            catch(System.ComponentModel.Win32Exception) { }
         }
         static void TestAutoUpdate() {
             Action<bool,string> check=(ok,what)=>{ if(!ok) throw new InvalidOperationException("Auto-update check: "+what); };
@@ -230,11 +307,43 @@ namespace Liveleek {
             check(AutoUpdate.ShaFile("nothing here")==null,"sha256 file without a hash");
             check(new Profile().CheckUpdates,"updates checked by default");
         }
+        // 1.3.57: after an update only the newest rollback folders stay, and nothing with another name is touched.
+        static void TestPruneBackups(string scratch) {
+            string root=Path.Combine(scratch,"prune-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try {
+                var made=new List<string>();
+                for(int i=0;i<6;i++) {
+                    string folder=Path.Combine(root,"liveleek-update-backup-"+Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(Path.Combine(folder,"bin"));
+                    File.WriteAllText(Path.Combine(folder,"bin","larp.exe"),"inert rollback file");
+                    Directory.SetCreationTimeUtc(folder,new DateTime(2026,12,1+i,0,0,0,DateTimeKind.Utc));
+                    made.Add(folder);
+                }
+                // The update's own folder is the oldest by its date here: it is kept all the same.
+                string newest=made[0];
+                string other=Path.Combine(root,"liveleek-update-backup-notes"), plain=Path.Combine(root,"logs");
+                Directory.CreateDirectory(other); Directory.CreateDirectory(plain);
+                if(PackageUpdate.IsBackupName("liveleek-update-backup-notes") || PackageUpdate.IsBackupName("liveleek-update-backup-"+new string('A',32)) ||
+                    !PackageUpdate.IsBackupName(Path.GetFileName(newest)))
+                    throw new Exception("Rollback folder names are not told apart.");
+                int removed=PackageUpdate.PruneBackups(root,newest);
+                var left=made.Where(Directory.Exists).ToList();
+                if(removed!=3 || left.Count!=PackageUpdate.KeptBackups || !left.Contains(newest) || !left.Contains(made[5]) || !left.Contains(made[4]) ||
+                    !Directory.Exists(other) || !Directory.Exists(plain))
+                    throw new Exception("Old rollback folders are not pruned to the newest "+PackageUpdate.KeptBackups+".");
+                if(PackageUpdate.PruneBackups(root,newest)!=0) throw new Exception("Rollback folders are pruned twice.");
+            } finally { Directory.Delete(root,true); }
+        }
         static void Test(Install packaged,string report) {
             Launcher.TestControllerNavigation();
             if(!WebView2Version("131.0.2903.70") || WebView2Version("0.0.0.0") || WebView2Version(" ") || WebView2Version(null))
                 throw new InvalidOperationException("WebView2 runtime version check");
             TestAutoUpdate();
+            string fallback=FallbackTests.Logic(Path.GetDirectoryName(Path.GetFullPath(report)));
+            TestPruneBackups(Path.GetDirectoryName(Path.GetFullPath(report)));
+            CrashTests.Texts(Path.GetDirectoryName(Path.GetFullPath(report)));
+            PreReleaseTests.Rules();
             string root=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(report)),"smoke-"+Guid.NewGuid().ToString("N"));
             var install=new Install(root);
             Directory.CreateDirectory(install.Shaders);
@@ -267,14 +376,17 @@ namespace Liveleek {
             if(Install.PlaceCompatRuntime(root,false)) throw new Exception("The compat runtime is copied again when it is the same.");
             File.Delete(placed);
             if(!Install.CpuRunsOptimized()) throw new Exception("This PC's CPU is not counted as x86-64-v3 (the build PC has one).");
-            var p=new Profile { Game="Game Folder", Upscaler="off", FrameGen="off", Console="series-s", RayTracing=false, Refresh="180" };
+            var p=new Profile { Game="Game Folder", Upscaler="off", FrameGen="off", Console="series-s", RayTracing=false, Refresh="180", DlssPreset="M" };
             string exe=install.GameExe(p);
             Directory.CreateDirectory(Path.GetDirectoryName(exe));
             File.WriteAllText(exe,"inert test title");
             if(install.Check(p)!=null) throw new Exception(install.Check(p));
+            // 1.3.58: the tour's memory, the Settings switches, save reading, the search and the copy.
+            OverhaulTests.Run(install,p,Path.GetDirectoryName(Path.GetFullPath(report)));
+            AdviceTests.Rules();
             var start=install.StartInfo(p);
             if(!start.Arguments.Contains("--console series-s") || !start.Arguments.Contains("\""+exe+"\"") ||
-                start.EnvironmentVariables["LARP_NO_RT"]!="1" || start.EnvironmentVariables["LARP_UPSCALER_SCALE"]!="0.5" || start.EnvironmentVariables["LARP_HOST_FRAME_RATE"]!="180" ||
+                start.EnvironmentVariables["LARP_NO_RT"]!="1" || start.EnvironmentVariables["LARP_UPSCALER_SCALE"]!="0.5" || start.EnvironmentVariables.ContainsKey("LARP_HOST_FRAME_RATE") ||
                 start.EnvironmentVariables["LARP_PIPELINE_CACHE_DIR"]!=Path.Combine(root,"cache","pipelines") ||
                 start.EnvironmentVariables["TEMP"]!=Path.Combine(root,"temp") ||
                 start.EnvironmentVariables["LARP_WARM"]!="used" || start.EnvironmentVariables["LARP_KEPT_ORDER"]!="0" ||
@@ -284,7 +396,7 @@ namespace Liveleek {
                 throw new Exception("Diagnostic switches reach the runtime with Diagnostic mode off.");
             if(start.EnvironmentVariables.ContainsKey("LARP_VRAM_MARGIN_MB")) throw new Exception("A VRAM margin reaches the runtime with the switch off.");
             p.SmallVramMargin=true; p.Advanced["LARP_VRAM_MARGIN_MB"]="2048";
-            if(install.StartInfo(p).EnvironmentVariables["LARP_VRAM_MARGIN_MB"]!="small") throw new Exception("The small VRAM margin did not reach the runtime.");
+            if(install.StartInfo(p).EnvironmentVariables["LARP_VRAM_MARGIN_MB"]!=Install.VramMargin()) throw new Exception("The small VRAM margin did not reach the runtime.");
             p.SmallVramMargin=false;
             if(install.StartInfo(p).EnvironmentVariables["LARP_VRAM_MARGIN_MB"]!="2048") throw new Exception("The Advanced VRAM margin did not reach the runtime.");
             p.Advanced.Remove("LARP_VRAM_MARGIN_MB");
@@ -318,6 +430,13 @@ namespace Liveleek {
             p.Refresh="240"; install.Save(p);
             if(!install.HasBackup || install.ReadBackup().Refresh!="180" || install.Read().Refresh!="240")
                 throw new Exception("Previous profile was not kept during save.");
+            var older=new Profile { DefaultsAdded=69 }; older.Advanced["LARP_DEFER_LISTS"]="1"; older.Advanced["LARP_INFLATE"]="old";
+            install.Save(older); older=install.Read();
+            if(older.Advanced.ContainsKey("LARP_DEFER_LISTS") || older.Advanced["LARP_INFLATE"]!="old" || older.DefaultsAdded!=Profile.CleanedSet)
+                throw new Exception("A saved LARP_DEFER_LISTS was not turned off, or something else changed.");
+            older.Advanced["LARP_DEFER_LISTS"]="1"; install.Save(older);
+            if(install.Read().Advanced["LARP_DEFER_LISTS"]!="1") throw new Exception("LARP_DEFER_LISTS set again after the update did not stay.");
+            install.Save(p);
             Field setting=install.GameFields.First();
             string ini=install.SettingsFile(p);
             Install.Write(ini,"[unrelated]\nkeep=this\n");
@@ -325,16 +444,16 @@ namespace Liveleek {
             if(Install.ReadIni(ini)["keep"]!="this" || Install.ReadIni(ini)[setting.Key]!=setting.Choices.First())
                 throw new Exception("INI update lost an existing setting.");
             if(packaged.EnvFields.Count<30 || packaged.GameFields.Count<15) throw new Exception("Incomplete settings catalog.");
-            // Frame-rate limit: the title paced at the limit over frame generation's multiplier.
-            Func<string,string,string,string,string,string> rate=(up,fg,gen,refresh,max)=>
-                Install.HostRate(new Profile { Upscaler=up, FrameGen=fg, Generator=gen, Refresh=refresh, MaxFps=max });
-            if(rate("off","off","dlss","180","180")!="180" || rate("dlss","2x","dlss","180","180")!="90" ||
-                rate("dlss","4x","dlss","165","165")!="41" || rate("dlss","4x","dlss","165","Off")!="165" ||
-                rate("dlss","4x","fsr","180","180")!="90" || rate("dlss","2x","dlss","60","180")!="60" ||
-                rate("dlss","2x","dlss","Automatic","Off")!="")
-                throw new Exception("Frame-rate limit does not pace the title at the limit over the frame-generation multiplier.");
+            string classic=ClassicTests.Run(Path.GetDirectoryName(Path.GetFullPath(report)));
+            string features=FeatureTests.Run(packaged,Path.GetDirectoryName(Path.GetFullPath(report)));
             Directory.Delete(root,true);
             File.WriteAllText(report,"PASS: controller stick mapping, profile round-trip, Series X/S, RT, frame pacing, budgets, warmup, mip eviction, portable paths and INI preservation."+Environment.NewLine+
+                "PASS (1.3.58): tour and window memory, "+Quick.All.Length+" Settings switches to their runtime variables, player name, save header reading, search for other builds' saves, copy with every step broken, held open and cut short, backups put back, window placement."+Environment.NewLine+features+Environment.NewLine+
+                fallback+Environment.NewLine+
+                classic+Environment.NewLine+
+                "PASS (1.3.58, crash report): "+CrashTests.Said+Environment.NewLine+
+                "PASS (1.3.58, advice): what held a run back, each suggestion on the PCs it is for, conflicts, last steps, damaged and stopped runs, 38,016 made-up PCs and runs, before and after; settings edited by hand, damaged, held, or changed by another window."+Environment.NewLine+
+                PreReleaseTests.Said+Environment.NewLine+
                 packaged.GameFields.Count+" game settings. "+packaged.EnvFields.Count+" runtime environment keys.");
         }
     }

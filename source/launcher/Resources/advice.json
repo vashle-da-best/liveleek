@@ -1,0 +1,2818 @@
+{
+ "schema": 1,
+ "version": "2026-12-22.2",
+ "runtime": "1.3.58",
+ "evidence": {
+  "pcs": 1,
+  "card": "RTX 5070",
+  "cardMiB": 11943,
+  "processor": "Ryzen 7 5800X3D",
+  "cores": 8,
+  "threads": 16,
+  "output": "3440x1440",
+  "flights": 35,
+  "zonesFlown": [
+   "Island road",
+   "Downtown",
+   "Fast drive"
+  ],
+  "zonesNeverFlown": [
+   "Coast",
+   "Port road",
+   "House"
+  ],
+  "carry": {
+   "card": "Card milliseconds: by pixels and by card. For another card widen a measured range by half each way.",
+   "memory": "Reserve and streaming figures: only cards under 14 GB; the rule changes there.",
+   "processor": "Processor figures: do not carry. Only one processor was flown, so no gain or need may be told from core count."
+  }
+ },
+ "confidence": {
+  "high": 1.0,
+  "medium": 0.7,
+  "low": 0.4,
+  "note": "Weights for ordering only."
+ },
+ "otherCardWiden": 0.5,
+ "thresholds": {
+  "minZoneFrames": {
+   "value": 300,
+   "unit": "frames",
+   "why": "Fewer frames give no steady average.",
+   "sources": [
+    "judgement"
+   ],
+   "confidence": "low"
+  },
+  "capReachedShare": {
+   "value": 0.97,
+   "unit": "share of the limit",
+   "why": "The runtime writes its own warning at the same share. Idle card time then comes from the limit.",
+   "sources": [
+    "code"
+   ],
+   "confidence": "high"
+  },
+  "memoryTightShare": {
+   "value": 0.04,
+   "unit": "share of the budget left",
+   "why": "15 of the 16 flown zones with a frame of 150 ms or more had 0.9 to 2.4 % left. All other zones but one had 6.1 % or more. 4 % lies between.",
+   "sources": [
+    "flights",
+    "residency"
+   ],
+   "confidence": "medium"
+  },
+  "cardLimitedMaxEmpty": {
+   "value": 0.1,
+   "unit": "empty share of a frame",
+   "why": "Island 0 %, downtown about 6 to 14 % on average by setting. The card had work nearly all the time.",
+   "sources": [
+    "flights",
+    "intel"
+   ],
+   "confidence": "medium"
+  },
+  "processorLimitedMinEmpty": {
+   "value": 0.2,
+   "unit": "empty share of a frame",
+   "why": "Fast drive 24 to 32 % with healthy memory. There, 2 to 4 ms of card savings changed the frame by less than the spread.",
+   "sources": [
+    "flights",
+    "heavy",
+    "intel"
+   ],
+   "confidence": "high"
+  },
+  "longFrameMs": {
+   "value": 150,
+   "unit": "ms",
+   "why": "15 of 16 flights with the small memory reserve had a frame this long, 0 of 18 with 900 or 1,536 MB.",
+   "sources": [
+    "flights"
+   ],
+   "confidence": "high"
+  },
+  "longFramesPerMinute": {
+   "value": 1.4,
+   "unit": "frames over 100 ms a minute",
+   "why": "Healthy drives had 0 to 3 in about three minutes.",
+   "sources": [
+    "flights",
+    "judgement"
+   ],
+   "confidence": "low"
+  },
+  "longFramesLeast": {
+   "value": 3,
+   "unit": "frames over 100 ms in a zone",
+   "why": "One lone frame of 95 to 149 ms also came in healthy drives.",
+   "sources": [
+    "flights",
+    "judgement"
+   ],
+   "confidence": "low"
+  },
+  "goodMedianMs": {
+   "value": 34.5,
+   "unit": "ms",
+   "why": "30 frames a second, with room for a limit of 30, whose even frames can read a little over 33.3.",
+   "sources": [
+    "code",
+    "judgement"
+   ],
+   "confidence": "medium"
+  },
+  "goodWithin33": {
+   "value": 90,
+   "unit": "percent of frames, slowest zone",
+   "why": "Only read when the limit is above 31. One slow frame in ten is easy to see.",
+   "sources": [
+    "judgement"
+   ],
+   "confidence": "low"
+  },
+  "minGenerateFps": {
+   "value": 30,
+   "unit": "game frames a second, slowest zone",
+   "why": "AMD says avoid making pictures from under 30, and advises 60.",
+   "sources": [
+    "fsrfg"
+   ],
+   "confidence": "high"
+  },
+  "adviseGenerateFps": {
+   "value": 60,
+   "unit": "game frames a second",
+   "why": "AMD's advice. Between 30 and 60 the advice must mention possible smears and delay.",
+   "sources": [
+    "fsrfg"
+   ],
+   "confidence": "high"
+  },
+  "headroomEmpty": {
+   "value": 0.25,
+   "unit": "empty share in EVERY zone",
+   "why": "Below this, a better picture would cost frames somewhere.",
+   "sources": [
+    "flights",
+    "judgement"
+   ],
+   "confidence": "medium"
+  },
+  "headroomMemory": {
+   "value": 0.08,
+   "unit": "share of the budget left",
+   "why": "Above what the 900 MB reserve leaves.",
+   "sources": [
+    "flights",
+    "judgement"
+   ],
+   "confidence": "low"
+  },
+  "repeatSpread": {
+   "value": 0.07,
+   "unit": "share of the frame time",
+   "why": "Same settings differed by 3 to 7 % between flights. A smaller change is 'no clear difference'.",
+   "sources": [
+    "flights"
+   ],
+   "confidence": "high"
+  },
+  "clearDifference": {
+   "value": 0.1,
+   "unit": "share of the frame time",
+   "why": "Just above the known spread a change can still be chance, and the words say so.",
+   "sources": [
+    "flights",
+    "judgement"
+   ],
+   "confidence": "low"
+  },
+  "maxSuggestions": {
+   "value": 4,
+   "unit": "suggestions",
+   "why": "Asked for: at most 3 to 5.",
+   "sources": [
+    "judgement"
+   ],
+   "confidence": "high"
+  },
+  "minGainMs": {
+   "value": 0.5,
+   "unit": "ms in the middle of the range",
+   "why": "A smaller gain is not worth a change of picture. Changes that cost no picture are kept.",
+   "sources": [
+    "judgement"
+   ],
+   "confidence": "low"
+  }
+ },
+ "passthrough": [
+  {
+   "emptyFrom": 0,
+   "emptyTo": 0.05,
+   "low": 0.5,
+   "high": 1.0,
+   "basis": "estimated",
+   "why": "The card never waits. No setting was compared in such a zone.",
+   "confidence": "low"
+  },
+  {
+   "emptyFrom": 0.05,
+   "emptyTo": 0.2,
+   "low": 0.3,
+   "high": 0.5,
+   "basis": "measured",
+   "why": "Ray Reconstruction off, first 95 s of the drive: 2.5 to 3.8 ms of card time became 1.0 to 2.0 ms of frame.",
+   "confidence": "medium"
+  },
+  {
+   "emptyFrom": 0.2,
+   "emptyTo": 1.01,
+   "low": 0.0,
+   "high": 0.15,
+   "basis": "measured",
+   "why": "The same later in the drive: 0.3 to 0.5 ms. Render scale and 2x: no difference beyond the spread.",
+   "confidence": "medium"
+  }
+ ],
+ "official": {
+  "note": "NVIDIA's rough figures, tool run without a game. The guide's table lost its row labels in the text copy; rows were matched by order and checked against the figures for 5070, 5080 and 5090.",
+  "superResolutionMs": {
+   "RTX 2080 Ti": {
+    "K": {
+     "1920x1080": 1.16,
+     "2560x1440": 1.8,
+     "3840x2160": 3.5
+    },
+    "J": {
+     "1920x1080": 1.16,
+     "2560x1440": 1.8,
+     "3840x2160": 3.5
+    },
+    "L": {
+     "1920x1080": 3.51,
+     "2560x1440": 5.45,
+     "3840x2160": 10.6
+    },
+    "M": {
+     "1920x1080": 1.95,
+     "2560x1440": 3.41,
+     "3840x2160": 7.51
+    }
+   },
+   "RTX 3060": {
+    "K": {
+     "1920x1080": 1.45,
+     "2560x1440": 2.39,
+     "3840x2160": 5.05
+    },
+    "J": {
+     "1920x1080": 1.45,
+     "2560x1440": 2.39,
+     "3840x2160": 5.05
+    },
+    "L": {
+     "1920x1080": 3.96,
+     "2560x1440": 6.53,
+     "3840x2160": 13.81
+    },
+    "M": {
+     "1920x1080": 2.81,
+     "2560x1440": 5.05,
+     "3840x2160": 11.1
+    }
+   },
+   "RTX 3070": {
+    "K": {
+     "1920x1080": 0.93,
+     "2560x1440": 1.53,
+     "3840x2160": 3.17
+    },
+    "J": {
+     "1920x1080": 0.93,
+     "2560x1440": 1.53,
+     "3840x2160": 3.17
+    },
+    "L": {
+     "1920x1080": 2.43,
+     "2560x1440": 4.01,
+     "3840x2160": 8.3
+    },
+    "M": {
+     "1920x1080": 1.74,
+     "2560x1440": 3.03,
+     "3840x2160": 6.56
+    }
+   },
+   "RTX 3080 Ti": {
+    "K": {
+     "1920x1080": 0.65,
+     "2560x1440": 1.02,
+     "3840x2160": 2.06
+    },
+    "J": {
+     "1920x1080": 0.65,
+     "2560x1440": 1.02,
+     "3840x2160": 2.06
+    },
+    "L": {
+     "1920x1080": 1.67,
+     "2560x1440": 2.63,
+     "3840x2160": 5.32
+    },
+    "M": {
+     "1920x1080": 1.19,
+     "2560x1440": 2.04,
+     "3840x2160": 4.35
+    }
+   },
+   "RTX 4070 Ti": {
+    "K": {
+     "1920x1080": 0.56,
+     "2560x1440": 0.91,
+     "3840x2160": 1.97
+    },
+    "J": {
+     "1920x1080": 0.56,
+     "2560x1440": 0.91,
+     "3840x2160": 1.97
+    },
+    "L": {
+     "1920x1080": 0.9,
+     "2560x1440": 1.46,
+     "3840x2160": 3.18
+    },
+    "M": {
+     "1920x1080": 0.68,
+     "2560x1440": 1.18,
+     "3840x2160": 2.74
+    }
+   },
+   "RTX 4080": {
+    "K": {
+     "1920x1080": 0.47,
+     "2560x1440": 0.71,
+     "3840x2160": 1.49
+    },
+    "J": {
+     "1920x1080": 0.47,
+     "2560x1440": 0.71,
+     "3840x2160": 1.49
+    },
+    "L": {
+     "1920x1080": 0.79,
+     "2560x1440": 1.19,
+     "3840x2160": 2.51
+    },
+    "M": {
+     "1920x1080": 0.54,
+     "2560x1440": 0.92,
+     "3840x2160": 2.08
+    }
+   },
+   "RTX 4090": {
+    "K": {
+     "1920x1080": 0.38,
+     "2560x1440": 0.54,
+     "3840x2160": 1.06
+    },
+    "J": {
+     "1920x1080": 0.38,
+     "2560x1440": 0.54,
+     "3840x2160": 1.06
+    },
+    "L": {
+     "1920x1080": 0.59,
+     "2560x1440": 0.85,
+     "3840x2160": 1.67
+    },
+    "M": {
+     "1920x1080": 0.41,
+     "2560x1440": 0.64,
+     "3840x2160": 1.39
+    }
+   },
+   "RTX 5070": {
+    "K": {
+     "1920x1080": 0.64,
+     "2560x1440": 1.02,
+     "3840x2160": 2.11
+    },
+    "J": {
+     "1920x1080": 0.64,
+     "2560x1440": 1.02,
+     "3840x2160": 2.11
+    },
+    "L": {
+     "1920x1080": 1.17,
+     "2560x1440": 1.87,
+     "3840x2160": 3.87
+    },
+    "M": {
+     "1920x1080": 0.75,
+     "2560x1440": 1.33,
+     "3840x2160": 2.98
+    }
+   },
+   "RTX 5080": {
+    "K": {
+     "1920x1080": 0.46,
+     "2560x1440": 0.68,
+     "3840x2160": 1.31
+    },
+    "J": {
+     "1920x1080": 0.46,
+     "2560x1440": 0.68,
+     "3840x2160": 1.31
+    },
+    "L": {
+     "1920x1080": 0.78,
+     "2560x1440": 1.16,
+     "3840x2160": 2.24
+    },
+    "M": {
+     "1920x1080": 0.49,
+     "2560x1440": 0.8,
+     "3840x2160": 1.74
+    }
+   },
+   "RTX 5090": {
+    "K": {
+     "1920x1080": 0.36,
+     "2560x1440": 0.49,
+     "3840x2160": 0.87
+    },
+    "J": {
+     "1920x1080": 0.36,
+     "2560x1440": 0.49,
+     "3840x2160": 0.87
+    },
+    "L": {
+     "1920x1080": 0.56,
+     "2560x1440": 0.77,
+     "3840x2160": 1.37
+    },
+    "M": {
+     "1920x1080": 0.35,
+     "2560x1440": 0.51,
+     "3840x2160": 1.05
+    }
+   }
+  },
+  "rayReconstructionMs1440p": {
+   "RTX 3070": 6.21,
+   "RTX 4070": 2.28,
+   "RTX 5070": 2.72,
+   "RTX 5080": 1.68,
+   "RTX 5090": 1.06
+  },
+  "sources": [
+   "dlss",
+   "rr"
+  ],
+  "confidence": "medium"
+ },
+ "qualityScale": {
+  "native": 1.0,
+  "ultra quality": 0.77,
+  "quality": 0.667,
+  "balanced": 0.58,
+  "performance": 0.5,
+  "ultra performance": 0.333
+ },
+ "gainModels": {
+  "pixelShare": "card time of the zone (1000/fps - card_empty_ms) x share of render pixels removed (negative: added) x low..high, then x passthrough",
+  "perOutputMpx": "output millions of pixels x low..high ms x cardFactor (official Ray Reconstruction figure of this card / that of the RTX 5070; not listed: the same ratio of DLSS model M, which is 0.48 to 0.49 of it on the four cards listed with both; in neither: the next slower listed card of its series, else no figure), then x passthrough",
+  "presetTable": "official.superResolutionMs[nearest listed card, same series, not faster][preset now] minus [K], by output pixels, then x passthrough",
+  "frameShare": "frame time of the zone x low..high; no passthrough",
+  "stutter": "no frame-rate figure; removes long frames",
+  "memory": "no frame-rate figure; stream-auto: the number now less the runtime's own (pager.rs)",
+  "shown": "pictures shown x low..high; the game itself is not faster",
+  "none": "no figure"
+ },
+ "pictureCostPenaltyMs": {
+  "0": 0,
+  "1": 0.3,
+  "2": 1.0,
+  "3": 2.0,
+  "4": 4.0,
+  "note": "Our choice: how many ms of gain a loss of picture must be worth."
+ },
+ "order": [
+  "repairs that cost no picture",
+  "highest score",
+  "lastStep 0 before 1 before 2 before 3",
+  "one move for each group"
+ ],
+ "sources": {
+  "flights": {
+   "kind": "measured",
+   "title": "35 benchmark flights of 22 December 2026 on one PC",
+   "where": "Whiplash/bt; read with flight/read.py and advice/zones.py"
+  },
+  "ledger": {
+   "kind": "report",
+   "title": "Feature ledger",
+   "where": "build58/maps/feature-ledger.md"
+  },
+  "heavy": {
+   "kind": "report",
+   "title": "Heavy ledger: card and frame time saved by each setting",
+   "where": "build58/maps/heavy-ledger.md"
+  },
+  "cardcost": {
+   "kind": "report",
+   "title": "Card cost map",
+   "where": "build58/maps/card-cost.md"
+  },
+  "rrplan": {
+   "kind": "report",
+   "title": "Ray Reconstruction cost plan",
+   "where": "build58/maps/rr-cost-plan.md"
+  },
+  "code": {
+   "kind": "code",
+   "title": "Runtime and launcher source, 1.3.58",
+   "where": "read, not run"
+  },
+  "docs": {
+   "kind": "docs",
+   "title": "Runtime's own setup guide and variable list",
+   "where": "docs/setup-and-quickstart.md, docs/environment-variables.md"
+  },
+  "dlss": {
+   "kind": "official",
+   "title": "NVIDIA DLSS programming guide, section 2.4 (31 March 2026)",
+   "where": "https://github.com/NVIDIA/DLSS/blob/main/doc/DLSS_Programming_Guide_Release.pdf"
+  },
+  "rr": {
+   "kind": "official",
+   "title": "NVIDIA Ray Reconstruction guide, section 2.2",
+   "where": "https://github.com/NVIDIA/DLSS/blob/main/doc/DLSS-RR%20Integration%20Guide.pdf"
+  },
+  "dlss45": {
+   "kind": "official",
+   "title": "NVIDIA: DLSS 4.5 models M and L on RTX 20 and 30",
+   "where": "https://www.nvidia.com/en-us/geforce/news/dlss-4-5-dynamic-multi-frame-gen-6x-2nd-gen-transformer-super-res/"
+  },
+  "nvcards": {
+   "kind": "official",
+   "title": "NVIDIA: which RTX series has which DLSS feature",
+   "where": "https://www.nvidia.com/en-us/geforce/technologies/dlss/"
+  },
+  "fg": {
+   "kind": "official",
+   "title": "NVIDIA Streamline frame generation guide",
+   "where": "https://raw.githubusercontent.com/NVIDIA-RTX/Streamline/main/docs/ProgrammingGuideDLSS_G.md"
+  },
+  "fsrfg": {
+   "kind": "official",
+   "title": "AMD FSR frame generation: cards and frame rate",
+   "where": "https://gpuopen.com/amd-fsr-framegeneration/"
+  },
+  "residency": {
+   "kind": "official",
+   "title": "Microsoft: residency and the video memory budget",
+   "where": "https://learn.microsoft.com/en-us/windows/win32/direct3d12/residency"
+  },
+  "intel": {
+   "kind": "official",
+   "title": "Intel: telling card-bound from processor-bound",
+   "where": "https://www.intel.com/content/www/us/en/docs/gpa/cookbook/2024-3/identify-basic-gpu-cpu-bound-scenarios.html"
+  },
+  "judgement": {
+   "kind": "judgement",
+   "title": "Our choice, not a measurement",
+   "where": "advice-evidence.md, Rules"
+  }
+ },
+ "settings": [
+  {
+   "name": "Console",
+   "keys": [
+    "Console"
+   ],
+   "choices": "Series X, Series S",
+   "helps": [
+    "card",
+    "memory"
+   ],
+   "effect": "Not measured. Series S lowers the output to 1080p unless a resolution is set, and streaming to 2,500 MB.",
+   "basis": "estimated",
+   "sources": [
+    "docs",
+    "code"
+   ],
+   "confidence": "low",
+   "picture": "large",
+   "conflicts": "A set Resolution wins over the console's own.",
+   "cards": "any",
+   "advice": "last step up to 10 GB",
+   "moves": [
+    "series-s"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Ray tracing",
+   "keys": [
+    "RayTracing"
+   ],
+   "choices": "on, off",
+   "helps": [
+    "card",
+    "memory"
+   ],
+   "effect": "Speed gain not measured on any PC.",
+   "basis": "estimated",
+   "sources": [
+    "code",
+    "docs"
+   ],
+   "confidence": "low",
+   "picture": "very large",
+   "conflicts": "Off makes Ray Reconstruction pointless and sets nine light and shadow options.",
+   "cards": "needs DXR 1.1",
+   "advice": "very last step",
+   "moves": [
+    "rt-off"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Resolution",
+   "keys": [
+    "Resolution",
+    "LARP_RESOLUTION"
+   ],
+   "choices": "1080p to 4K, ultrawide",
+   "helps": [
+    "card",
+    "memory"
+   ],
+   "effect": "Estimate: each 10 % fewer pixels saves 2 to 5 % of card time.",
+   "basis": "estimated",
+   "sources": [
+    "heavy",
+    "rr",
+    "dlss"
+   ],
+   "confidence": "low",
+   "picture": "large",
+   "conflicts": "Changes the cost of Ray Reconstruction, upscaling and frame generation.",
+   "cards": "any",
+   "advice": "late step, card-limited only",
+   "moves": [
+    "output-down"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Game frame rate",
+   "keys": [
+    "TitleCap",
+    "LARP_FRAME_RATE"
+   ],
+   "choices": "default, 30, 60",
+   "helps": [
+    "none"
+   ],
+   "effect": "A limit, not a gain. Reaching it makes the card look idle.",
+   "basis": "read",
+   "sources": [
+    "code"
+   ],
+   "confidence": "high",
+   "picture": "none",
+   "conflicts": "The Launch page wins over the game file.",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Upscaler",
+   "keys": [
+    "Upscaler",
+    "LARP_UPSCALER"
+   ],
+   "choices": "off, DLSS, FSR, DittoSR",
+   "helps": [
+    "card"
+   ],
+   "effect": "Not measured against each other. Off is the game's own upscaler, not full resolution.",
+   "basis": "estimated",
+   "sources": [
+    "docs",
+    "dlss"
+   ],
+   "confidence": "low",
+   "picture": "depends",
+   "conflicts": "Frame generation, Ray Reconstruction and quality all need it.",
+   "cards": "DLSS: RTX. FSR: any",
+   "advice": "no: nothing measured",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Upscaling quality",
+   "keys": [
+    "Quality",
+    "LARP_UPSCALER_SCALE"
+   ],
+   "choices": "native to ultra performance",
+   "helps": [
+    "card"
+   ],
+   "effect": "0.58 to 0.50: 2.4 to 2.9 ms less card time, frame time -0.6 to +1.7 ms in the drive (no gain).",
+   "basis": "measured",
+   "sources": [
+    "flights",
+    "heavy"
+   ],
+   "confidence": "high",
+   "picture": "medium",
+   "conflicts": "Decides DLSS preset under Automatic.",
+   "cards": "any",
+   "advice": "card-limited down; real headroom up",
+   "moves": [
+    "scale-down",
+    "scale-up"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "DLSS preset",
+   "keys": [
+    "DlssPreset",
+    "LARP_DLSS_PRESET"
+   ],
+   "choices": "M, L, K, J (Automatic in the coming launcher)",
+   "helps": [
+    "card"
+   ],
+   "effect": "M to K at 1440p: up to 0.3 ms on RTX 40 and 50, 1.0 to 2.7 ms on the listed 20 and 30 cards; 6 ms at 4K on a 3060.",
+   "basis": "estimated",
+   "sources": [
+    "dlss",
+    "dlss45"
+   ],
+   "confidence": "medium",
+   "picture": "small",
+   "conflicts": "Does nothing while Ray Reconstruction is on.",
+   "cards": "RTX",
+   "advice": "card-limited, Ray Reconstruction off",
+   "moves": [
+    "preset-k"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Ray Reconstruction",
+   "keys": [
+    "RayReconstruction",
+    "LARP_RAY_RECONSTRUCTION"
+   ],
+   "choices": "on, off",
+   "helps": [
+    "card",
+    "memory"
+   ],
+   "effect": "Off: 2.5 to 3.8 ms less card time; frame 1.0 to 2.0 ms less in the first 95 s, 0.3 to 0.5 after. About 200 to 250 MB.",
+   "basis": "measured",
+   "sources": [
+    "flights",
+    "heavy",
+    "rrplan"
+   ],
+   "confidence": "medium",
+   "picture": "medium",
+   "conflicts": "Needs DLSS and ray tracing.",
+   "cards": "all RTX",
+   "advice": "late step, card-limited",
+   "moves": [
+    "rr-off"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Frame generation",
+   "keys": [
+    "FrameGen",
+    "LARP_FRAME_GENERATION"
+   ],
+   "choices": "off, 2x, 3x, 4x",
+   "helps": [
+    "shown"
+   ],
+   "effect": "4x showed 82 to 88 pictures a second, 2x 42 to 43. The game's own rate did not change beyond the spread. 384 to 425 MB.",
+   "basis": "measured",
+   "sources": [
+    "flights",
+    "heavy",
+    "fg"
+   ],
+   "confidence": "high",
+   "picture": "small",
+   "conflicts": "Needs an upscaler. Weak under 30 game frames.",
+   "cards": "DLSS 2x: RTX 40, 50. 3x, 4x: RTX 50. MVFG: any",
+   "advice": "smoother picture, never as speed",
+   "moves": [
+    "generation-on",
+    "generation-lower"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Frame generator",
+   "keys": [
+    "Generator",
+    "LARP_FRAME_GENERATOR"
+   ],
+   "choices": "DLSS, FSR, MVFG, DittoSR",
+   "helps": [
+    "shown"
+   ],
+   "effect": "Not compared.",
+   "basis": "estimated",
+   "sources": [
+    "code",
+    "fsrfg",
+    "nvcards"
+   ],
+   "confidence": "low",
+   "picture": "depends",
+   "conflicts": "FSR makes one picture, so 2x at most.",
+   "cards": "see Frame generation",
+   "advice": "only to fit the card",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Frame-rate limit",
+   "keys": [
+    "MaxFps",
+    "LARP_FRAME_CAP"
+   ],
+   "choices": "off, auto, 30 to 360",
+   "helps": [
+    "none"
+   ],
+   "effect": "Old launcher: does nothing. Coming launcher: limits pictures shown, so 60 with 4x would leave the game 15.",
+   "basis": "read",
+   "sources": [
+    "code",
+    "ledger"
+   ],
+   "confidence": "high",
+   "picture": "none",
+   "conflicts": "Divides by the frame generation factor.",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "dead before 1.3.58",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Host pacing",
+   "keys": [
+    "Refresh"
+   ],
+   "choices": "Hz",
+   "helps": [
+    "none"
+   ],
+   "effect": "Nothing reads it.",
+   "basis": "read",
+   "sources": [
+    "code",
+    "ledger"
+   ],
+   "confidence": "high",
+   "picture": "none",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "never",
+   "moves": [],
+   "state": "dead",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Streaming budget",
+   "keys": [
+    "StreamBudget"
+   ],
+   "choices": "default, Automatic, 2000 to 4096",
+   "helps": [
+    "memory"
+   ],
+   "effect": "Not flown. Automatic: a third of the card under 10 GB, 28 % up to 14 GB, less 384 MB each for Ray Reconstruction and frame generation.",
+   "basis": "read",
+   "sources": [
+    "code",
+    "docs"
+   ],
+   "confidence": "medium",
+   "picture": "small",
+   "conflicts": "A fixed number does not make room for those two.",
+   "cards": "any",
+   "advice": "back to Automatic when memory is tight",
+   "moves": [
+    "stream-auto"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Card memory budget",
+   "keys": [
+    "CardBudget"
+   ],
+   "choices": "Automatic, 6 to 12 GB",
+   "helps": [
+    "memory"
+   ],
+   "effect": "The runtime uses the lower of this number and what Windows gives.",
+   "basis": "read",
+   "sources": [
+    "code"
+   ],
+   "confidence": "medium",
+   "picture": "none",
+   "conflicts": "A number above what Windows gives does nothing.",
+   "cards": "any",
+   "advice": "no: too high does nothing",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.2"
+  },
+  {
+   "name": "Warm-up",
+   "keys": [
+    "Warmup",
+    "LARP_WARM"
+   ],
+   "choices": "Selective, Full, Report only",
+   "helps": [
+    "stutter"
+   ],
+   "effect": "Warm starts compiled nothing during a flight. First runs were not compared.",
+   "basis": "read",
+   "sources": [
+    "ledger"
+   ],
+   "confidence": "low",
+   "picture": "none",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Texture eviction",
+   "keys": [
+    "MipEviction",
+    "LARP_KEPT_ORDER"
+   ],
+   "choices": "least recent, title-guided, report",
+   "helps": [
+    "memory"
+   ],
+   "effect": "Not flown.",
+   "basis": "estimated",
+   "sources": [
+    "docs"
+   ],
+   "confidence": "low",
+   "picture": "none",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Texture pressure",
+   "keys": [
+    "TexturePressure",
+    "LARP_TEXTURE_PRESSURE"
+   ],
+   "choices": "on, off (Automatic in the coming launcher)",
+   "helps": [
+    "memory",
+    "stutter"
+   ],
+   "effect": "On against off was not flown. Steps in after 1 s over the budget.",
+   "basis": "read",
+   "sources": [
+    "code"
+   ],
+   "confidence": "medium",
+   "picture": "small, only when full",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "on when memory is tight",
+   "moves": [
+    "brake-on"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Use more VRAM",
+   "keys": [
+    "SmallVramMargin",
+    "LARP_VRAM_MARGIN_MB"
+   ],
+   "choices": "on, off",
+   "helps": [
+    "memory",
+    "stutter"
+   ],
+   "effect": "Small reserve: freeze of 150 ms or more in 15 of 16 flights, 0 of 18 with 900 or 1,536 MB. Same frame time (47.0, 47.1, 46.3 ms).",
+   "basis": "measured",
+   "sources": [
+    "flights",
+    "ledger"
+   ],
+   "confidence": "high",
+   "picture": "none",
+   "conflicts": "The coming launcher sends 900 for this row under 14 GB, which was fine. Go by the switch in the result, not the row.",
+   "cards": "under 14 GB",
+   "advice": "off when it sent 'small'",
+   "moves": [
+    "reserve-back"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Diagnostic mode",
+   "keys": [
+    "DiagnosticMode",
+    "LARP_D3D12_DRED",
+    "LARP_HITCH_LOG"
+   ],
+   "choices": "on, off",
+   "helps": [
+    "any"
+   ],
+   "effect": "Estimate: 2 to 5 % of a frame.",
+   "basis": "estimated",
+   "sources": [
+    "docs"
+   ],
+   "confidence": "medium",
+   "picture": "none",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "off after a poor run",
+   "moves": [
+    "diagnostics-off"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Mods",
+   "keys": [
+    "ModsEnabled",
+    "LARP_NO_MODS"
+   ],
+   "choices": "on, off",
+   "helps": [
+    "any"
+   ],
+   "effect": "Unknown: depends on the mods.",
+   "basis": "none",
+   "sources": [
+    "judgement"
+   ],
+   "confidence": "low",
+   "picture": "none",
+   "conflicts": "The benchmark runs without the player's mods.",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Window and screen",
+   "keys": [
+    "Display",
+    "Monitor",
+    "LARP_DISPLAY_MODE",
+    "LARP_BORDERLESS_TOPMOST",
+    "LARP_DPI_AWARE",
+    "LARP_NO_TEARING"
+   ],
+   "choices": "",
+   "helps": [
+    "none"
+   ],
+   "effect": "No figure.",
+   "basis": "none",
+   "sources": [
+    "code"
+   ],
+   "confidence": "low",
+   "picture": "none",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Disk cache and memory cache",
+   "keys": [
+    "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DSTORAGE_RAM_CACHE_MB",
+    "LARP_DSTORAGE_TURNOVER"
+   ],
+   "choices": "",
+   "helps": [
+    "stutter"
+   ],
+   "effect": "4,096 MB answered 32 % of reads. No effect on frame rate shown; sizes not compared.",
+   "basis": "measured",
+   "sources": [
+    "ledger"
+   ],
+   "confidence": "low",
+   "picture": "none",
+   "conflicts": "Halves itself when Windows is short of memory.",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Texture detail",
+   "keys": [
+    "LARP_TEXTURE_DETAIL"
+   ],
+   "choices": "full, 1 or 2 down",
+   "helps": [
+    "memory"
+   ],
+   "effect": "Not flown. A level cuts about three quarters of the nearest textures' memory.",
+   "basis": "estimated",
+   "sources": [
+    "docs"
+   ],
+   "confidence": "low",
+   "picture": "medium",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "up to 10 GB when memory is tight",
+   "moves": [
+    "texture-detail-down",
+    "texture-detail-up"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Reflex",
+   "keys": [
+    "LARP_REFLEX"
+   ],
+   "choices": "on, off, boost",
+   "helps": [
+    "delay"
+   ],
+   "effect": "Changes delay, not frame rate. Almost no wait when processor-limited.",
+   "basis": "read",
+   "sources": [
+    "code"
+   ],
+   "confidence": "medium",
+   "picture": "none",
+   "conflicts": "DLSS frame generation relies on it.",
+   "cards": "NVIDIA",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Anisotropic filtering",
+   "keys": [
+    "LARP_ANISO"
+   ],
+   "choices": "",
+   "helps": [
+    "card"
+   ],
+   "effect": "Too small to measure on the RTX 5070.",
+   "basis": "measured",
+   "sources": [
+    "code"
+   ],
+   "confidence": "medium",
+   "picture": "medium",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Screen effects",
+   "keys": [
+    "LARP_NO_VIGNETTE",
+    "LARP_NO_SCREEN_GRADIENT",
+    "LARP_NO_SCREEN_OVERLAY",
+    "LARP_NO_DOF"
+   ],
+   "choices": "",
+   "helps": [
+    "card"
+   ],
+   "effect": "Not flown. Changing one prepares shaders again.",
+   "basis": "none",
+   "sources": [
+    "code"
+   ],
+   "confidence": "low",
+   "picture": "taste",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Sharpening, HDR, stretch, detail bias",
+   "keys": [
+    "LARP_SHARPENING",
+    "LARP_HDR",
+    "LARP_STRETCH",
+    "LARP_TITLE_MIP_BIAS",
+    "LARP_EXPOSURE",
+    "LARP_FIRST_PERSON"
+   ],
+   "choices": "",
+   "helps": [
+    "none"
+   ],
+   "effect": "Taste, no figure.",
+   "basis": "none",
+   "sources": [
+    "code"
+   ],
+   "confidence": "low",
+   "picture": "taste",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Smooth pacing",
+   "keys": [
+    "LARP_FRAME_PACING"
+   ],
+   "choices": "",
+   "helps": [
+    "none"
+   ],
+   "effect": "No effect with frame generation; costs average rate without.",
+   "basis": "read",
+   "sources": [
+    "ledger"
+   ],
+   "confidence": "medium",
+   "picture": "none",
+   "conflicts": "Frame generation. Makes the card look idle.",
+   "cards": "any",
+   "advice": "off after a slow run",
+   "moves": [
+    "pacing-off"
+   ],
+   "state": "live",
+   "version": "2026-12-22.2"
+  },
+  {
+   "name": "Driver background threads",
+   "keys": [
+    "LARP_D3D12_BACKGROUND"
+   ],
+   "choices": "confined, free, stopped",
+   "helps": [
+    "processor"
+   ],
+   "effect": "No safe difference in nine flights (-0.8 to +1.3 ms).",
+   "basis": "measured",
+   "sources": [
+    "flights"
+   ],
+   "confidence": "high",
+   "picture": "none",
+   "conflicts": "Stopped needs Developer Mode.",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Recording threads",
+   "keys": [
+    "LARP_SUBRENDER_WORKERS"
+   ],
+   "choices": "5 to 8",
+   "helps": [
+    "processor"
+   ],
+   "effect": "Best number never measured.",
+   "basis": "none",
+   "sources": [
+    "ledger"
+   ],
+   "confidence": "low",
+   "picture": "none",
+   "conflicts": "More than 5 is unsafe with asynchronous compute.",
+   "cards": "any",
+   "advice": "no: lead for a flight",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Deferred lists",
+   "keys": [
+    "LARP_DEFER_LISTS"
+   ],
+   "choices": "0, 1, auto",
+   "helps": [
+    "stutter"
+   ],
+   "effect": "Made stutter worse in drives on the RTX 5070.",
+   "basis": "measured",
+   "sources": [
+    "ledger",
+    "docs"
+   ],
+   "confidence": "high",
+   "picture": "none",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "off when found on",
+   "moves": [
+    "defer-off"
+   ],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "Precise sleep, input polling",
+   "keys": [
+    "LARP_PRECISE_SLEEP",
+    "LARP_INPUT_POLL_MS"
+   ],
+   "choices": "",
+   "helps": [
+    "none"
+   ],
+   "effect": "No frame-rate change measured for precise sleep.",
+   "basis": "measured",
+   "sources": [
+    "code"
+   ],
+   "confidence": "medium",
+   "picture": "none",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  },
+  {
+   "name": "CPU-visible memory, reserve",
+   "keys": [
+    "LARP_CVV",
+    "LARP_VRAM_RESERVE_MB"
+   ],
+   "choices": "",
+   "helps": [
+    "memory"
+   ],
+   "effect": "Not flown.",
+   "basis": "none",
+   "sources": [
+    "code"
+   ],
+   "confidence": "low",
+   "picture": "none",
+   "conflicts": "",
+   "cards": "any",
+   "advice": "no",
+   "moves": [],
+   "state": "live",
+   "version": "2026-12-22.1"
+  }
+ ],
+ "moves": [
+  {
+   "id": "reserve-back",
+   "label": "Use more VRAM: off",
+   "direction": "faster",
+   "set": {
+    "SmallVramMargin": false,
+    "Advanced.LARP_VRAM_MARGIN_MB": null
+   },
+   "from": {
+    "switch": "LARP_VRAM_MARGIN_MB",
+    "is": [
+     "small"
+    ]
+   },
+   "when": {
+    "limits": [
+     "memory",
+     "stutter"
+    ]
+   },
+   "needs": {
+    "minCardMiB": 1
+   },
+   "gain": {
+    "model": "stutter",
+    "low": 0,
+    "high": 0,
+    "basis": "measured",
+    "flights": 34
+   },
+   "sources": [
+    "flights",
+    "ledger",
+    "residency"
+   ],
+   "confidence": "high",
+   "pictureCost": 0,
+   "pictureText": "None. Slightly fewer textures stay loaded.",
+   "why": "The card's memory was almost full, and this setting leaves very little room. In our tests that gave long freezes.",
+   "group": "reserve-back",
+   "lastStep": 0,
+   "carry": "Measured under 14 GB. From 14 GB up the switch halves the usual reserve too, but was never flown there: offered unticked, and said so.",
+   "version": "2026-12-22.2"
+  },
+  {
+   "id": "defer-off",
+   "label": "Deferred lists: off",
+   "direction": "faster",
+   "set": {
+    "Advanced.LARP_DEFER_LISTS": null
+   },
+   "from": {
+    "switch": "LARP_DEFER_LISTS",
+    "isNot": [
+     "0",
+     ""
+    ]
+   },
+   "when": {
+    "limits": [
+     "any"
+    ]
+   },
+   "needs": {},
+   "gain": {
+    "model": "stutter",
+    "low": 0,
+    "high": 0,
+    "basis": "measured",
+    "flights": 0
+   },
+   "sources": [
+    "ledger",
+    "docs"
+   ],
+   "confidence": "high",
+   "pictureCost": 0,
+   "pictureText": "None.",
+   "why": "This test switch is known to cause stutter.",
+   "group": "defer-off",
+   "lastStep": 0,
+   "carry": "Any PC: the fault is in the method.",
+   "version": "2026-12-22.1"
+  },
+  {
+   "id": "diagnostics-off",
+   "label": "Diagnostic mode: off",
+   "direction": "faster",
+   "set": {
+    "DiagnosticMode": false
+   },
+   "from": {
+    "field": "DiagnosticMode",
+    "is": [
+     true
+    ]
+   },
+   "when": {
+    "limits": [
+     "any"
+    ]
+   },
+   "needs": {},
+   "gain": {
+    "model": "frameShare",
+    "low": 0.02,
+    "high": 0.05,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "docs",
+    "code"
+   ],
+   "confidence": "medium",
+   "pictureCost": 0,
+   "pictureText": "None.",
+   "why": "Diagnostic mode records extra data for crash reports and costs a little speed.",
+   "group": "diagnostics-off",
+   "lastStep": 0,
+   "carry": "Microsoft's figure for any card.",
+   "version": "2026-12-22.1"
+  },
+  {
+   "id": "pacing-off",
+   "label": "Even frame pacing: off",
+   "direction": "faster",
+   "set": {
+    "Advanced.LARP_FRAME_PACING": null
+   },
+   "from": {
+    "switch": "LARP_FRAME_PACING",
+    "is": [
+     "smooth"
+    ]
+   },
+   "when": {
+    "limits": [
+     "pacing"
+    ]
+   },
+   "needs": {},
+   "gain": {
+    "model": "none",
+    "low": 0,
+    "high": 0,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "code",
+    "ledger"
+   ],
+   "confidence": "medium",
+   "pictureCost": 0,
+   "pictureText": "None. The time between frames can vary more.",
+   "why": "This setting holds frames back on purpose, so that they come evenly.",
+   "group": "pacing-off",
+   "lastStep": 0,
+   "carry": "Never flown. Any card, without frame generation.",
+   "version": "2026-12-22.2",
+   "ticked": false
+  },
+  {
+   "id": "brake-on",
+   "label": "Texture pressure: on",
+   "direction": "faster",
+   "set": {
+    "TextureBrake": "On"
+   },
+   "from": {
+    "field": "TextureBrake",
+    "is": [
+     "Off",
+     "Automatic"
+    ],
+    "automaticIdle": true
+   },
+   "when": {
+    "limits": [
+     "memory"
+    ]
+   },
+   "needs": {},
+   "gain": {
+    "model": "stutter",
+    "low": 0,
+    "high": 0,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "code",
+    "residency"
+   ],
+   "confidence": "medium",
+   "pictureCost": 1,
+   "pictureText": "Distant textures get softer for a while when memory runs out.",
+   "why": "Without it nothing lowers textures when the card's memory runs out.",
+   "group": "brake-on",
+   "lastStep": 0,
+   "carry": "Any card; on against off was never flown.",
+   "version": "2026-12-22.1"
+  },
+  {
+   "id": "stream-auto",
+   "label": "Streaming budget: Automatic",
+   "direction": "faster",
+   "set": {
+    "StreamBudget": "Automatic"
+   },
+   "from": {
+    "field": "StreamBudget",
+    "aboveAutomatic": true
+   },
+   "when": {
+    "limits": [
+     "memory"
+    ]
+   },
+   "needs": {
+    "maxCardMiB": 14335
+   },
+   "gain": {
+    "model": "memory",
+    "low": 0,
+    "high": 0,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "code",
+    "docs"
+   ],
+   "confidence": "medium",
+   "pictureCost": 1,
+   "pictureText": "Fewer sharp textures stay loaded.",
+   "why": "Automatic goes by your card's size and leaves room for Ray Reconstruction and frame generation.",
+   "group": "stream-auto",
+   "lastStep": 0,
+   "carry": "Under 14 GB. From 14 GB up Automatic sets no target. What it frees is worked out from the runtime's rule.",
+   "version": "2026-12-22.2"
+  },
+  {
+   "id": "texture-detail-down",
+   "label": "Texture detail: 1 level down",
+   "direction": "faster",
+   "set": {
+    "Advanced.LARP_TEXTURE_DETAIL": "1 level down"
+   },
+   "from": {
+    "switch": "LARP_TEXTURE_DETAIL",
+    "is": [
+     "",
+     "full",
+     "0"
+    ]
+   },
+   "when": {
+    "limits": [
+     "memory"
+    ]
+   },
+   "needs": {
+    "maxCardMiB": 10240
+   },
+   "gain": {
+    "model": "memory",
+    "low": 0,
+    "high": 0,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "docs"
+   ],
+   "confidence": "low",
+   "pictureCost": 2,
+   "pictureText": "Textures up close are softer.",
+   "why": "Your card has little memory for this game. This frees some of it.",
+   "group": "texture-detail-down",
+   "lastStep": 1,
+   "carry": "Never flown. The guide advises it for 6 to 10 GB.",
+   "version": "2026-12-22.1"
+  },
+  {
+   "id": "preset-k",
+   "label": "DLSS preset: K",
+   "direction": "faster",
+   "set": {
+    "DlssPreset": "K"
+   },
+   "from": {
+    "resolvedPreset": [
+     "M",
+     "L"
+    ],
+    "quality": [
+     "native",
+     "ultra quality",
+     "quality",
+     "balanced"
+    ],
+    "orSeries": [
+     "RTX 20",
+     "RTX 30"
+    ]
+   },
+   "when": {
+    "limits": [
+     "card",
+     "mixed"
+    ]
+   },
+   "needs": {
+    "vendor": [
+     "NVIDIA"
+    ],
+    "rtx": true,
+    "upscaler": [
+     "dlss"
+    ],
+    "rayReconstruction": false
+   },
+   "gain": {
+    "model": "presetTable",
+    "low": 0.8,
+    "high": 1.2,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "dlss",
+    "dlss45"
+   ],
+   "confidence": "medium",
+   "pictureCost": 1,
+   "pictureText": "A little less sharp in motion than M or L.",
+   "why": "K takes less of the card's time than the model you use now.",
+   "group": "preset-k",
+   "lastStep": 0,
+   "carry": "Official figures by card. Largest on RTX 20 and 30.",
+   "version": "2026-12-22.1"
+  },
+  {
+   "id": "scale-down",
+   "label": "Upscaling quality: one step lower",
+   "direction": "faster",
+   "set": {
+    "Quality": {
+     "step": 1,
+     "order": [
+      "native",
+      "ultra quality",
+      "quality",
+      "balanced",
+      "performance"
+     ]
+    }
+   },
+   "from": {
+    "field": "Quality",
+    "is": [
+     "native",
+     "ultra quality",
+     "quality",
+     "balanced"
+    ]
+   },
+   "when": {
+    "limits": [
+     "card",
+     "mixed"
+    ]
+   },
+   "needs": {
+    "upscalerOn": true
+   },
+   "gain": {
+    "model": "pixelShare",
+    "low": 0.27,
+    "high": 0.32,
+    "basis": "measured",
+    "flights": 3
+   },
+   "sources": [
+    "flights",
+    "heavy"
+   ],
+   "confidence": "medium",
+   "pictureCost": 2,
+   "pictureText": "A softer picture, most seen in fine detail and motion.",
+   "why": "The card was the limit, and this gives it fewer pixels to draw.",
+   "group": "pixels",
+   "lastStep": 0,
+   "carry": "Flown for DLSS 0.58 to 0.50 (26 % fewer pixels) on one card: card time fell, the frame did not. So always called an estimate. Other cards: range widened by half each way.",
+   "version": "2026-12-22.2"
+  },
+  {
+   "id": "output-down",
+   "label": "Resolution: one step lower",
+   "direction": "faster",
+   "set": {
+    "Resolution": {
+     "step": -1,
+     "steps": {
+      "3840x2160": "2560x1440",
+      "3440x1440": "2560x1080",
+      "2560x1440": "1920x1080"
+     }
+    }
+   },
+   "from": {
+    "output": [
+     "3840x2160",
+     "3440x1440",
+     "2560x1440"
+    ]
+   },
+   "when": {
+    "limits": [
+     "card"
+    ]
+   },
+   "needs": {},
+   "gain": {
+    "model": "pixelShare",
+    "low": 0.2,
+    "high": 0.5,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "heavy",
+    "rr",
+    "dlss"
+   ],
+   "confidence": "low",
+   "pictureCost": 3,
+   "pictureText": "The whole picture is less sharp on your screen.",
+   "why": "Ray Reconstruction, upscaling and frame generation all cost less at a lower resolution.",
+   "group": "pixels",
+   "lastStep": 1,
+   "carry": "Never flown. By pixels. 5120x1440 has no smaller size of its shape in the launcher's list.",
+   "version": "2026-12-22.2"
+  },
+  {
+   "id": "rr-off",
+   "label": "Ray Reconstruction: off",
+   "direction": "faster",
+   "set": {
+    "RayReconstruction": false
+   },
+   "from": {
+    "field": "RayReconstruction",
+    "is": [
+     true
+    ]
+   },
+   "when": {
+    "limits": [
+     "card",
+     "mixed"
+    ]
+   },
+   "needs": {
+    "vendor": [
+     "NVIDIA"
+    ]
+   },
+   "gain": {
+    "model": "perOutputMpx",
+    "low": 0.5,
+    "high": 0.77,
+    "basis": "measured",
+    "flights": 3
+   },
+   "sources": [
+    "flights",
+    "heavy",
+    "rrplan",
+    "rr"
+   ],
+   "confidence": "medium",
+   "pictureCost": 2,
+   "pictureText": "Reflections and ray-traced light are noisier and less sharp. Ray tracing itself stays on.",
+   "why": "Ray Reconstruction is one of the heaviest single steps on your card.",
+   "group": "rr-off",
+   "lastStep": 1,
+   "carry": "By output pixels and by card. The high end is close to NVIDIA's own figure, so only the low end is widened for other cards. Also frees about 200 to 250 MB at 3440x1440.",
+   "version": "2026-12-22.2"
+  },
+  {
+   "id": "series-s",
+   "label": "Console: Series S",
+   "direction": "faster",
+   "set": {
+    "Console": "series-s"
+   },
+   "from": {
+    "field": "Console",
+    "is": [
+     "series-x"
+    ]
+   },
+   "when": {
+    "limits": [
+     "memory",
+     "card"
+    ]
+   },
+   "needs": {
+    "maxCardMiB": 10240
+   },
+   "gain": {
+    "model": "none",
+    "low": 0,
+    "high": 0,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "docs"
+   ],
+   "confidence": "low",
+   "pictureCost": 3,
+   "pictureText": "Lower output resolution and less detailed textures.",
+   "why": "The runtime's guide advises Series S for cards with this much memory.",
+   "group": "console",
+   "lastStep": 2,
+   "carry": "Never flown. Guide only.",
+   "version": "2026-12-22.1"
+  },
+  {
+   "id": "rt-off",
+   "label": "Ray tracing: off",
+   "direction": "faster",
+   "set": {
+    "RayTracing": false,
+    "RayReconstruction": false
+   },
+   "from": {
+    "field": "RayTracing",
+    "is": [
+     true
+    ]
+   },
+   "when": {
+    "limits": [
+     "card"
+    ],
+    "slowestFpsUnder": 20,
+    "onlyAfter": [
+     "scale-down",
+     "output-down",
+     "rr-off"
+    ]
+   },
+   "needs": {},
+   "gain": {
+    "model": "none",
+    "low": 0,
+    "high": 0,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "code",
+    "docs"
+   ],
+   "confidence": "low",
+   "pictureCost": 4,
+   "pictureText": "You lose real reflections and bounced light. A simpler estimate takes their place.",
+   "why": "The other steps are used up and your card is still far too slow for ray tracing.",
+   "group": "rt-off",
+   "lastStep": 3,
+   "carry": "Never flown on any PC.",
+   "version": "2026-12-22.1"
+  },
+  {
+   "id": "generation-lower",
+   "label": "Frame generation: one step lower",
+   "direction": "faster",
+   "set": {
+    "FrameGen": {
+     "step": -1,
+     "order": [
+      "off",
+      "2x",
+      "3x",
+      "4x",
+      "5x",
+      "6x"
+     ]
+    }
+   },
+   "from": {
+    "field": "FrameGen",
+    "is": [
+     "3x",
+     "4x",
+     "5x",
+     "6x"
+    ],
+    "shownOverRefresh": 1.05
+   },
+   "when": {
+    "limits": [
+     "any"
+    ]
+   },
+   "needs": {},
+   "gain": {
+    "model": "shown",
+    "low": 0.5,
+    "high": 0.75,
+    "basis": "measured",
+    "flights": 6
+   },
+   "sources": [
+    "flights",
+    "heavy"
+   ],
+   "confidence": "high",
+   "pictureCost": 0,
+   "pictureText": "None that your screen can show.",
+   "why": "More pictures were made than your screen can show.",
+   "group": "generation",
+   "lastStep": 0,
+   "carry": "Pictures shown follow the factor on any card. Screen refresh must be known.",
+   "version": "2026-12-22.1"
+  },
+  {
+   "id": "generation-on",
+   "label": "Frame generation: 2x",
+   "direction": "faster",
+   "set": {
+    "FrameGen": "2x"
+   },
+   "from": {
+    "field": "FrameGen",
+    "is": [
+     "off"
+    ]
+   },
+   "when": {
+    "limits": [
+     "processor",
+     "mixed",
+     "card"
+    ],
+    "slowestFpsFrom": 30,
+    "memory": [
+     "ok"
+    ],
+    "notStutter": true,
+    "roomToShow": true
+   },
+   "needs": {
+    "upscalerOn": true,
+    "generator": "supported"
+   },
+   "gain": {
+    "model": "shown",
+    "low": 1.6,
+    "high": 2.0,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "flights",
+    "fsrfg",
+    "nvcards"
+   ],
+   "confidence": "medium",
+   "pictureCost": 1,
+   "pictureText": "Fast movement can smear. Controls do not feel faster.",
+   "why": "It shows more pictures, also when the processor is the limit.",
+   "group": "generation",
+   "lastStep": 0,
+   "carry": "Off against 2x was never flown, so not ticked. Left out where twice the game's rate is over the limit on pictures shown or the screen's rate. DLSS: RTX 40 and 50 only. FSR: any card with Shader Model 6.2.",
+   "version": "2026-12-22.2",
+   "ticked": false
+  },
+  {
+   "id": "scale-up",
+   "label": "Upscaling quality: one step higher",
+   "direction": "better picture",
+   "set": {
+    "Quality": {
+     "step": 1,
+     "order": [
+      "performance",
+      "balanced",
+      "quality",
+      "ultra quality",
+      "native"
+     ]
+    }
+   },
+   "from": {
+    "field": "Quality",
+    "is": [
+     "performance",
+     "balanced"
+    ]
+   },
+   "when": {
+    "limits": [
+     "headroom"
+    ]
+   },
+   "needs": {
+    "upscalerOn": true
+   },
+   "gain": {
+    "model": "pixelShare",
+    "low": 0.27,
+    "high": 0.32,
+    "basis": "measured",
+    "flights": 3
+   },
+   "sources": [
+    "flights",
+    "heavy"
+   ],
+   "confidence": "medium",
+   "pictureCost": -2,
+   "pictureText": "A sharper picture.",
+   "why": "Your card had time to spare in every part of the run.",
+   "group": "pixels",
+   "lastStep": 0,
+   "carry": "Measured the other way round (0.50 against 0.58) in the fast drive only.",
+   "version": "2026-12-22.1"
+  },
+  {
+   "id": "texture-detail-up",
+   "label": "Texture detail: full",
+   "direction": "better picture",
+   "set": {
+    "Advanced.LARP_TEXTURE_DETAIL": null
+   },
+   "from": {
+    "switch": "LARP_TEXTURE_DETAIL",
+    "is": [
+     "1 level down",
+     "2 levels down",
+     "1",
+     "2"
+    ]
+   },
+   "when": {
+    "limits": [
+     "headroom"
+    ]
+   },
+   "needs": {
+    "minCardMiB": 11000
+   },
+   "gain": {
+    "model": "none",
+    "low": 0,
+    "high": 0,
+    "basis": "estimated",
+    "flights": 0
+   },
+   "sources": [
+    "docs"
+   ],
+   "confidence": "low",
+   "pictureCost": -2,
+   "pictureText": "Sharper textures.",
+   "why": "Your card had memory to spare.",
+   "group": "texture-detail-up",
+   "lastStep": 0,
+   "carry": "Never flown.",
+   "version": "2026-12-22.1"
+  }
+ ],
+ "never": [
+  {
+   "key": "SmallVramMargin=true",
+   "why": "Brings freezes with the small reserve; no speed with any.",
+   "sources": [
+    "flights"
+   ]
+  },
+  {
+   "key": "LARP_DEFER_LISTS",
+   "why": "Known stutter.",
+   "sources": [
+    "docs",
+    "ledger"
+   ]
+  },
+  {
+   "key": "LARP_XMA_PRIORITY=2",
+   "why": "Takes the sound threads out of Windows' protected class.",
+   "sources": [
+    "ledger"
+   ]
+  },
+  {
+   "key": "LARP_KEEP_USED",
+   "why": "No reader.",
+   "sources": [
+    "ledger"
+   ]
+  },
+  {
+   "key": "LARP_QUAD_NO_WAIT",
+   "why": "No reader.",
+   "sources": [
+    "ledger"
+   ]
+  },
+  {
+   "key": "LARP_FG_PACE_MADE",
+   "why": "No reader.",
+   "sources": [
+    "ledger"
+   ]
+  },
+  {
+   "key": "LARP_HOST_FRAME_RATE",
+   "why": "No reader.",
+   "sources": [
+    "ledger"
+   ]
+  },
+  {
+   "key": "LARP_RT_NARROW_BARRIERS",
+   "why": "Linked to an earlier card hang.",
+   "sources": [
+    "cardcost"
+   ]
+  },
+  {
+   "key": "LARP_RT_FAST_TRACE=0",
+   "why": "Net effect unknown.",
+   "sources": [
+    "cardcost"
+   ]
+  },
+  {
+   "key": "async_compute_enabled=on",
+   "why": "Unsafe with more than 5 recording threads.",
+   "sources": [
+    "ledger"
+   ]
+  },
+  {
+   "key": "LARP_FRAME_PACING=smooth",
+   "why": "No gain.",
+   "sources": [
+    "ledger"
+   ]
+  },
+  {
+   "key": "scale or resolution down when processor-limited",
+   "why": "No gain in 3 flights, softer picture.",
+   "sources": [
+    "flights"
+   ]
+  },
+  {
+   "key": "higher frame generation as more speed",
+   "why": "The game itself does not run faster.",
+   "sources": [
+    "flights"
+   ]
+  },
+  {
+   "key": "game.tsv rows marked untested",
+   "why": "Effect unknown.",
+   "sources": [
+    "ledger"
+   ]
+  },
+  {
+   "key": "CardBudget=Automatic for a number that is too high",
+   "why": "The runtime already uses the lower of the two.",
+   "sources": [
+    "code"
+   ]
+  }
+ ],
+ "notAssessed": {
+  "note": "Every other setting the launcher can write. No figure exists, so none may be suggested.",
+  "game": [
+   "alpha_transmission",
+   "async_compute_enabled",
+   "bvh_quality",
+   "damage_models_enabled",
+   "decal_quality",
+   "decoration_resolution_shift",
+   "decoration_texture_shift",
+   "deepsurface_quality",
+   "desired_fps",
+   "directional_screen_space_shadow_quality",
+   "directional_shadow_quality",
+   "fur_display_quality",
+   "gamma",
+   "global_illumination_quality",
+   "graphics_quality_preset",
+   "grass_lod",
+   "hair_gpu_memory_budget",
+   "hair_simulation_quality",
+   "hud_placement",
+   "hud_scale",
+   "imposter_quality",
+   "language",
+   "lens_flares_screen_res_div_exponent",
+   "lighting_quality",
+   "local_shadow_quality",
+   "lod_scale",
+   "manual_mip_bias",
+   "map_msaa",
+   "max_tex_upgrades_per_frame",
+   "mirror_quality",
+   "motion_blur",
+   "motion_blur_limit",
+   "motion_blur_scale",
+   "object_detail_distance",
+   "particle_quality",
+   "ped_max_texture_quality",
+   "ped_prop_max_texture_quality",
+   "people_props_texture_limit",
+   "people_texture_limit",
+   "pom_quality",
+   "reflection_quality",
+   "rt_directional_shadows",
+   "rt_dynamic_shadows",
+   "rt_local_shadows",
+   "rt_lod_light_shadows",
+   "scaling_mode",
+   "shadow_alpha_shadow_quality",
+   "shadow_alpha_tinted_shadows",
+   "shadow_grass_shadows",
+   "shadow_long_shadows",
+   "shadow_particle_shadows",
+   "shadow_soft_shadows",
+   "sharpen_intensity",
+   "small_cull_threshold",
+   "ssro_sample_count",
+   "subsurface_scatter_quality",
+   "sync_interval",
+   "taa",
+   "tessellation",
+   "tex_lod_scale_buildings",
+   "tex_lod_scale_global",
+   "tex_lod_scale_hd",
+   "tex_lod_scale_lod",
+   "tex_lod_scale_mat_high",
+   "tex_lod_scale_mat_low",
+   "tex_lod_scale_mat_med",
+   "tex_lod_scale_objects",
+   "tex_lod_scale_orphan_hd",
+   "tex_lod_scale_slod1",
+   "tex_lod_scale_slod2",
+   "tex_lod_scale_slod3",
+   "tex_lod_scale_slod4",
+   "texture_distance_all",
+   "texture_distance_buildings",
+   "texture_distance_distant",
+   "texture_distance_far_1",
+   "texture_distance_far_2",
+   "texture_distance_far_3",
+   "texture_distance_far_4",
+   "texture_distance_hd_models",
+   "texture_distance_high_mat",
+   "texture_distance_lone_hd",
+   "texture_distance_low_mat",
+   "texture_distance_medium_mat",
+   "texture_distance_objects",
+   "texture_level_bias",
+   "texture_quality",
+   "texture_streaming_quality",
+   "texture_upgrades_a_frame",
+   "timecycle_quality",
+   "transfer_queues_enabled",
+   "tree_quality",
+   "tree_tessellation_enabled",
+   "vehicle_hd_count",
+   "vehicle_lod_bias",
+   "vehicle_max_texture_quality",
+   "vehicle_texture_limit",
+   "volumetrics_lighting_quality",
+   "volumetrics_quality",
+   "volumetrics_raymarch_resolution_unclamped",
+   "vrs_enabled",
+   "water_lighting_quality",
+   "water_quality",
+   "water_reflection_res_x",
+   "water_reflection_res_y",
+   "water_reflection_ssr",
+   "water_simulation_quality",
+   "water_surface_wave_sim_quality",
+   "water_tessellation_quality",
+   "weapon_max_texture_quality",
+   "weapon_texture_limit",
+   "world_height_shadow_quality"
+  ],
+  "environment": [
+   "LARP_ADS_SENS",
+   "LARP_AFTERMATH",
+   "LARP_AFTERMATH_PATH",
+   "LARP_AGILITY",
+   "LARP_ALIAS_DIRECT",
+   "LARP_ALIAS_POOL_DUMP",
+   "LARP_ALIAS_RESIDENCY_HIGH",
+   "LARP_ALIAS_SHARE",
+   "LARP_ALIAS_SHARE_12GB",
+   "LARP_ALIAS_SHARE_BY_NEED",
+   "LARP_ALIAS_TILES",
+   "LARP_ALLOCATOR_LIFE",
+   "LARP_ALLOW_NO_RT",
+   "LARP_AMBIENT",
+   "LARP_AMBIENT_SHADE",
+   "LARP_AMD_GLASS_PREPASS",
+   "LARP_ARENA_KEEP",
+   "LARP_ASK_WHY",
+   "LARP_ASYNC_PIPELINES",
+   "LARP_AUDIO_ASYNC",
+   "LARP_AUDIO_LOCK",
+   "LARP_BACKGROUND_VRAM_RECLAIM",
+   "LARP_BCPACK_OLD_BC7",
+   "LARP_BCPACK_SCALAR",
+   "LARP_BG_CORES",
+   "LARP_BIND_FAST",
+   "LARP_BORDERLESS_COMPOSED",
+   "LARP_BORDERLESS_EXACT",
+   "LARP_BUILD",
+   "LARP_BYTE_VIEWS",
+   "LARP_CACHE_DIR",
+   "LARP_CAPTURE",
+   "LARP_CAPTURE_FRAMES",
+   "LARP_CAPTURE_WORLD",
+   "LARP_CAPTURE_WORLD_EVERY",
+   "LARP_CARD_HEAP_MB",
+   "LARP_CARD_TIMES",
+   "LARP_CATALOG_MMAP",
+   "LARP_CLASSIFIER_UINT",
+   "LARP_CLOSE_MESSAGE",
+   "LARP_COMMITTED_RT_PLACED_TEST",
+   "LARP_CONTROLS",
+   "LARP_CONTROLS_INI",
+   "LARP_COPIES_PLACED",
+   "LARP_COPY_MEMO",
+   "LARP_COPY_NATIVE_LIFETIME",
+   "LARP_CORES",
+   "LARP_CPU_LINE",
+   "LARP_CRASH_DUMP",
+   "LARP_CULL_FIRST",
+   "LARP_D3D12_DEBUG",
+   "LARP_D3D12_GBV",
+   "LARP_DARK_TITLE",
+   "LARP_DATA_DIR",
+   "LARP_DEFER_PIPELINE_FLUSH",
+   "LARP_DENORMALS",
+   "LARP_DEPTH_AHEAD_ARRAYS",
+   "LARP_DEPTH_AHEAD_BACKLOG",
+   "LARP_DEPTH_AHEAD_DIAGNOSTICS",
+   "LARP_DEPTH_AHEAD_EXACT_CHARGE",
+   "LARP_DEPTH_AHEAD_PRISTINE_POOL",
+   "LARP_DEPTH_AHEAD_SINGLE_FIRST",
+   "LARP_DEPTH_AHEAD_VIEW_RETRY",
+   "LARP_DEPTH_TEXTURE_AHEAD",
+   "LARP_DESCRIPTOR_STRIPES",
+   "LARP_DITTOSR_PATH",
+   "LARP_DLSS_INIT",
+   "LARP_DLSS_JITTER",
+   "LARP_DLSS_LOG",
+   "LARP_DLSS_PATH",
+   "LARP_DSP_REVERB",
+   "LARP_DSTORAGE_CACHE_CHECK",
+   "LARP_DSTORAGE_MERGE",
+   "LARP_DSTORAGE_ORDER",
+   "LARP_DSTORAGE_PRIORITY",
+   "LARP_DSTORAGE_STAGING_MB",
+   "LARP_DSTORAGE_WAKE",
+   "LARP_DSTORAGE_WORKERS",
+   "LARP_DS_HAPTICS",
+   "LARP_DS_LIGHTBAR",
+   "LARP_DS_TOUCHPAD",
+   "LARP_DS_TRIGGERS",
+   "LARP_DS_TRIGGER_RUMBLE",
+   "LARP_DS_TRIGGER_STRENGTH",
+   "LARP_DUALSENSE",
+   "LARP_DUMP_DRAW_BYTES",
+   "LARP_DUMP_TARGETS",
+   "LARP_DXC_JOBS",
+   "LARP_DXIL",
+   "LARP_EARLY_DEPTH_RECOVER",
+   "LARP_EARLY_GPU_LOCAL_RECLAIM",
+   "LARP_EARLY_MEMORY_RECLAIM",
+   "LARP_EMIT_DUMP",
+   "LARP_EVEN_PACING",
+   "LARP_EXEC_LOAD_SKIPS",
+   "LARP_EXPERIMENTAL_VIRTUAL_HUD",
+   "LARP_FAST_HEAP_TABLES",
+   "LARP_FAST_MED3",
+   "LARP_FAST_SAFECOPY",
+   "LARP_FENCE_WAIT_ASKED",
+   "LARP_FG_BACKEND",
+   "LARP_FG_GAP_RESET",
+   "LARP_FG_HUDLESS",
+   "LARP_FG_PACE_MADE",
+   "LARP_FG_PRESENT_QUEUE",
+   "LARP_FILES_BUFFERED",
+   "LARP_FILLED_LEVELS",
+   "LARP_FLIGHT_MOUSE",
+   "LARP_FSR_AUTO_EXPOSURE",
+   "LARP_FSR_PATH",
+   "LARP_FSR_PRE_EXPOSURE",
+   "LARP_GAMERTAG",
+   "LARP_GAME_DIR",
+   "LARP_GEOMETRY_MOVES",
+   "LARP_GPU_DETILE",
+   "LARP_GPU_DETILE_SCRATCH_CAP",
+   "LARP_GPU_TIMING",
+   "LARP_GUARD_HOT",
+   "LARP_HAPTICS_GAIN_DB",
+   "LARP_HAPTICS_LOG",
+   "LARP_HDR_MAX_NITS",
+   "LARP_HDR_PAPER_WHITE",
+   "LARP_HEAPFEED_SHARDS",
+   "LARP_HEAP_CHECK",
+   "LARP_HEAP_COALESCE",
+   "LARP_HOST_FLOAT",
+   "LARP_HOST_MAX_WAVE",
+   "LARP_HOST_NAME",
+   "LARP_HOST_NATIVE16",
+   "LARP_HOST_NVIDIA",
+   "LARP_HOST_RAM_FLOOR_MB",
+   "LARP_HUD_PLACEMENT",
+   "LARP_HUD_SCALE",
+   "LARP_HW_F16_RTZ",
+   "LARP_IDLE_COPY_RECLAIM",
+   "LARP_IME_DETACH",
+   "LARP_INFLATE",
+   "LARP_INPUT_SCRIPT",
+   "LARP_KEEP_DRAWN_PIPELINES",
+   "LARP_KEEP_GRAPHICS_PIPELINES",
+   "LARP_KEEP_LAST_COMPLETE",
+   "LARP_KEEP_RELEASED",
+   "LARP_KEEP_SHOWN",
+   "LARP_KEEP_SHOWN_MB",
+   "LARP_KEEP_WORLD_LOAD",
+   "LARP_KEPT_CEILING",
+   "LARP_KEPT_CHECK",
+   "LARP_KEPT_EMPTY_AT_RESET",
+   "LARP_KEPT_MIPS_MB",
+   "LARP_KEYBOARD_DRIVING",
+   "LARP_LAND_PRIORITY",
+   "LARP_LANGUAGE",
+   "LARP_LEAVE_OUT",
+   "LARP_LEGACY_MUL",
+   "LARP_LIST_ADDR",
+   "LARP_LIST_BENCH_DIR",
+   "LARP_LIST_BENCH_MODE",
+   "LARP_LIST_HOIST",
+   "LARP_LIST_LOOPS",
+   "LARP_LMB_MELEE",
+   "LARP_LOG",
+   "LARP_LOG_",
+   "LARP_LOG_FILE",
+   "LARP_LOOP_REPORT",
+   "LARP_LOW_VRAM",
+   "LARP_MAP_DRAG_INVERT",
+   "LARP_MAP_DRAG_SENS",
+   "LARP_MAP_MOUSE",
+   "LARP_MAP_WHEEL_INVERT",
+   "LARP_MAX_FRAME_LATENCY",
+   "LARP_MEMORY_ORPHANS",
+   "LARP_MEM_LOG",
+   "LARP_MEM_OVER_LOG",
+   "LARP_MENU_SHOT",
+   "LARP_MESH_EDGE_FLAGS",
+   "LARP_METER_TEST_ALONE",
+   "LARP_METER_TEST_UNCREATED_CHILD",
+   "LARP_MFG_UNLOCKER",
+   "LARP_MFG_UNLOCKER_DLL",
+   "LARP_MIP_BIAS",
+   "LARP_MIP_COPY_CAP",
+   "LARP_MIP_COPY_QUEUE",
+   "LARP_MIP_STREAM",
+   "LARP_MIP_STREAM_BACKSTOP_FRAMES",
+   "LARP_MIP_STREAM_GATHER_MS",
+   "LARP_MIP_STREAM_PER_FRAME",
+   "LARP_MIRRORED_SLABS",
+   "LARP_MODS_DIR",
+   "LARP_MOUSE_CAMERA",
+   "LARP_MOUSE_CAMERA_EVEN",
+   "LARP_MOUSE_CAMERA_SENS",
+   "LARP_MOUSE_INVERT_Y",
+   "LARP_MOUSE_SENS",
+   "LARP_MVFG_OFF",
+   "LARP_NAME_OBJECTS",
+   "LARP_NATIVE_OUTPUT",
+   "LARP_NATIVE_SIZE",
+   "LARP_NOTE_BUFFERS",
+   "LARP_NO_ADVISOR",
+   "LARP_NO_RT",
+   "LARP_NULL_ZERO",
+   "LARP_NVIDIA_SHADOW_REPLACE",
+   "LARP_ONE_QUEUE",
+   "LARP_OPT_COPY_BATCH",
+   "LARP_OPT_FENCE_WAIT",
+   "LARP_OPT_HEAP_SCATTER",
+   "LARP_OPT_LIST_REUSE",
+   "LARP_OPT_RECORD_PRIORITY",
+   "LARP_OPT_RELEASE_HELD",
+   "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+   "LARP_OPT_VIEW_MIRROR",
+   "LARP_OVERBUDGET_RECLAIM",
+   "LARP_OVERLAY_OFF_PRESENT",
+   "LARP_OWNERLESS_VIEWS",
+   "LARP_OWN_WINDOW_CLOSE",
+   "LARP_PAD_EFFECTS_LOG",
+   "LARP_PAD_SECONDS",
+   "LARP_PANEL_COLOR",
+   "LARP_PANEL_CORNER",
+   "LARP_PANEL_OPACITY",
+   "LARP_PANEL_PICTURES",
+   "LARP_PANEL_SCALE",
+   "LARP_PANEL_SMALL_DETAIL",
+   "LARP_PARALLEL_MIP_RECORD",
+   "LARP_PATCH_CLZERO",
+   "LARP_PATCH_CONSOLE_INSNS",
+   "LARP_PATCH_INSERTQ",
+   "LARP_PATCH_WAITS",
+   "LARP_PERF_OVERLAY",
+   "LARP_PERF_TRACE",
+   "LARP_PIPELINE_BLOBS",
+   "LARP_PIPELINE_BLOBS_MEMORY_MB",
+   "LARP_PIPELINE_CACHE_DIR",
+   "LARP_PIPELINE_HOLD_PRIORITY",
+   "LARP_PIPELINE_LIBRARY",
+   "LARP_PIPELINE_LIBRARY_COMPACT",
+   "LARP_PIPELINE_LIBRARY_REOPEN",
+   "LARP_PIPELINE_SOURCE_HASH",
+   "LARP_PIPELINE_STARTUP_WAIT",
+   "LARP_PIPELINE_WAIT_MS",
+   "LARP_PIX",
+   "LARP_PIX_MARKERS",
+   "LARP_PLANNED_MIP_RECORD",
+   "LARP_PRELOAD",
+   "LARP_PRELOADX",
+   "LARP_PRELOAD_",
+   "LARP_PRELOAD_CPU",
+   "LARP_PRELOAD_FLUSH_S",
+   "LARP_PRELOAD_THREADS",
+   "LARP_PRIORITY_BOOST",
+   "LARP_PROMPTS",
+   "LARP_PSO_LOOKAHEAD",
+   "LARP_QUAD_PREWARM",
+   "LARP_QUAD_VARIANT_WAIT",
+   "LARP_REBAR_FED_HEAP",
+   "LARP_RECORD",
+   "LARP_RECORD_BACKLOG_MB",
+   "LARP_RECORD_CHUNK_MB",
+   "LARP_RECORD_CONSTANTS",
+   "LARP_RECORD_COPIES",
+   "LARP_RECORD_CROP",
+   "LARP_RECORD_DEPTH",
+   "LARP_RECORD_FIRST",
+   "LARP_RECORD_FLASH",
+   "LARP_RECORD_POOL_MB",
+   "LARP_RECORD_RING_MB",
+   "LARP_RECORD_SIDE",
+   "LARP_RECORD_SIDE_BOOST",
+   "LARP_RECORD_SIDE_CYCLE",
+   "LARP_RECORD_SIDE_PARTS",
+   "LARP_RECORD_SIDE_POOLS",
+   "LARP_RECORD_SIDE_RESERVE",
+   "LARP_RECORD_TOGGLE_GB",
+   "LARP_REFLEX_SLEEP",
+   "LARP_RELAUNCHED_FROM",
+   "LARP_RELEASE_THREAD",
+   "LARP_RESIDENCY_PRIORITY",
+   "LARP_RT",
+   "LARP_RT_COMPACT_CLONE",
+   "LARP_RT_COUNTS",
+   "LARP_RT_FAST_TRACE",
+   "LARP_RT_NARROW_BARRIERS",
+   "LARP_RT_OWN_COMPACTION",
+   "LARP_RT_POSITIONS_MB",
+   "LARP_RT_READ_IN_PLACE",
+   "LARP_RT_REORDER_BUILDS",
+   "LARP_RT_SCRATCH_HEAPS",
+   "LARP_RT_SCRATCH_RELOCATE",
+   "LARP_RT_TLAS_FAST_TRACE",
+   "LARP_RT_WHOLE",
+   "LARP_SCREEN_PRIORITY",
+   "LARP_SDL_PATH",
+   "LARP_SETTLE_AT_PRESENT",
+   "LARP_SHADER_BYTES",
+   "LARP_SHADER_D2",
+   "LARP_SHADER_LOOP_LIMIT",
+   "LARP_SHADER_NAMES",
+   "LARP_SHADER_OPT",
+   "LARP_SHADER_PACK",
+   "LARP_SHADER_REPLACE",
+   "LARP_SHADER_SAVE",
+   "LARP_SKIP_BINK",
+   "LARP_SKIP_INTRO",
+   "LARP_SKIP_PIPELINES",
+   "LARP_SLFG_NO_CAMERA",
+   "LARP_SL_BUFFERS",
+   "LARP_SOUND_THREADS",
+   "LARP_STACKS",
+   "LARP_STACKS_AT_KILL",
+   "LARP_STALL_S",
+   "LARP_STANDIN_COLOR",
+   "LARP_STANDIN_MARK",
+   "LARP_STANDIN_MARK_COLOR",
+   "LARP_STICK_DRAG_RANGE",
+   "LARP_STREAMED_FINAL_CHECK",
+   "LARP_STREAMLINE_DIR",
+   "LARP_STREAMLINE_LOG",
+   "LARP_STREAMLINE_VERIFY",
+   "LARP_STREAM_BUDGET_TEST",
+   "LARP_SWAPCHAIN_BUFFERS",
+   "LARP_SWITCH_TEST_EXPECT",
+   "LARP_TEST",
+   "LARP_TEST_663_UPSCALER_SCALE",
+   "LARP_TEST_DEBUG_LAYER_CHILD",
+   "LARP_TEST_GBV",
+   "LARP_TEXTURE_ALLOC_INFO_CACHE",
+   "LARP_TEXTURE_AT_CACHE",
+   "LARP_TEX_BLOCK_MB",
+   "LARP_TEX_COMPACT",
+   "LARP_TEX_TRANSIENT",
+   "LARP_THREAD_PRIORITY",
+   "LARP_TIGHT_COPIES",
+   "LARP_TINY_CACHE",
+   "LARP_TINY_PER_FRAME",
+   "LARP_TINY_STANDIN",
+   "LARP_TITLE_MEMORY",
+   "LARP_TITLE_TEXTURES_PLACED",
+   "LARP_TITLE_WATCHDOG",
+   "LARP_TRACY_FINE",
+   "LARP_TRACY_WAIT",
+   "LARP_TRAINER",
+   "LARP_TRIM_CAP",
+   "LARP_TRIM_V2",
+   "LARP_TURN_LIMIT",
+   "LARP_UPLOAD_AHEAD",
+   "LARP_UPLOAD_SINGLEFLIGHT",
+   "LARP_UPLOAD_WRITEBACK",
+   "LARP_VEHICLE_AUTO_CENTER",
+   "LARP_VIEW_LIMIT",
+   "LARP_VOICE_LOG",
+   "LARP_WAIT_SPIN_US",
+   "LARP_WALK_KEY",
+   "LARP_WALK_SCALE",
+   "LARP_WARM_LATER",
+   "LARP_WARM_LATER_IN_PLAY",
+   "LARP_WARM_MANIFEST",
+   "LARP_WARM_START_S",
+   "LARP_WARP",
+   "LARP_WATCH_PICKS",
+   "LARP_WCHEAP_FINAL_CHECK",
+   "LARP_WHEEL_SCROLL_INVERT",
+   "LARP_WINE_NO_SPARSE",
+   "LARP_WORKER_STACK_MB",
+   "LARP_WRITERS",
+   "LARP_X",
+   "LARP_X1",
+   "LARP_XMA_DUMP",
+   "LARP_XMA_PRIORITY",
+   "LARP_XMA_REFERENCE",
+   "LARP_XMA_STREAMS"
+  ]
+ },
+ "stepNote": "A step counts along its order: 1 is the next entry, -1 the one before. A null for an Advanced entry removes it only if it holds what the run was given."
+}

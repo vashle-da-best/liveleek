@@ -5,6 +5,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock, ProviderData};
 use super::xgameruntime::{
@@ -56,7 +57,51 @@ pub const USER_NOT_FOUND: HRESULT = 0x8924_5104_u32 as i32;
 
 pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
+/// The name of a user who gave none.
 const GAMERTAG: &str = "Player";
+/// The switch that gives the user a name (the launcher's Player name).
+const GAMERTAG_SWITCH: &str = "LARP_GAMERTAG";
+/// The classic gamertag's most bytes with its NUL
+/// (`XUserGamertagComponentClassicMaxBytes`): titles ask with a buffer of it.
+const GAMERTAG_BYTES: usize = 16;
+
+/// `value` as a gamertag, spaces trimmed and runs of them made one: a letter,
+/// then letters, digits, spaces, `-` and `_`, no longer than the classic
+/// component holds. `Ok(None)` for an empty one, `Err` for one a title could
+/// not show or hold. The launcher keeps to the same limits.
+fn name_of(value: &str) -> Result<Option<String>, ()> {
+    let name = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let fits = name.len() < GAMERTAG_BYTES
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'));
+    if fits { Ok(Some(name)) } else { Err(()) }
+}
+
+/// The user's gamertag: `LARP_GAMERTAG`, else [`GAMERTAG`]. Read once. The log
+/// says that a name was given, never which: logs are passed around.
+fn gamertag() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let asked = std::env::var_os(GAMERTAG_SWITCH);
+        match asked.as_deref().map(|v| v.to_str().ok_or(()).and_then(name_of)) {
+            Some(Ok(Some(name))) => {
+                tracing::info!(letters = name.len(), "user: the title is told the player's name ({GAMERTAG_SWITCH})");
+                name
+            }
+            Some(Err(())) => {
+                tracing::warn!(
+                    "user: {GAMERTAG_SWITCH} is not a name the title can take (a letter, then letters, digits, spaces, - or _, \
+                     15 in all): the player is {GAMERTAG}"
+                );
+                GAMERTAG.to_owned()
+            }
+            Some(Ok(None)) | None => GAMERTAG.to_owned(),
+        }
+    })
+}
 
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
@@ -168,7 +213,7 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        _ => gamertag(),
     };
     put_string(text, size, buffer, used)
 }
@@ -322,3 +367,53 @@ static DEVICE_VTABLE: Methods<6> = Methods([
     register as *const (),        // 0x20 device association changed
     unregister as *const (),      // 0x28
 ]);
+
+#[cfg(test)]
+mod gamertag_tests {
+    use super::*;
+
+    #[test]
+    fn a_good_name_is_taken_as_the_launcher_writes_it() {
+        for name in ["A", "x_y-z", "Vice City 86", "Abcdefghijklmno"] {
+            assert_eq!(name_of(name), Ok(Some(name.to_owned())));
+        }
+        assert_eq!(name_of("  Vice   City 86 "), Ok(Some("Vice City 86".to_owned())));
+    }
+
+    #[test]
+    fn no_name_is_no_name() {
+        assert_eq!(name_of(""), Ok(None));
+        assert_eq!(name_of("   "), Ok(None));
+    }
+
+    #[test]
+    fn names_a_title_cannot_take_are_refused() {
+        for bad in ["Abcdefghijklmnop", "9lives", "-dash", "na;me", "na\"me", "Zo\u{eb}", "a%PATH%"] {
+            assert_eq!(name_of(bad), Err(()), "{bad:?}");
+        }
+    }
+
+    /// The longest name fits the buffer of the classic component with its NUL.
+    #[test]
+    fn the_longest_name_fits_the_classic_buffer() {
+        let name = name_of("Abcdefghijklmno").unwrap().unwrap();
+        let (mut buffer, mut used) = ([0xAAu8; GAMERTAG_BYTES], 0usize);
+        assert_eq!(put_string(&name, buffer.len(), buffer.as_mut_ptr(), &mut used), S_OK);
+        assert_eq!((used, &buffer[..]), (16, &b"Abcdefghijklmno\0"[..]));
+    }
+
+    /// Unnamed, the user is who they were, and the modern suffix is empty.
+    #[test]
+    fn the_title_reads_the_name_by_component() {
+        let read = |component| {
+            let (mut buffer, mut used) = ([0u8; GAMERTAG_BYTES], 0usize);
+            let got = get_gamertag(&GAMERTAG_OBJECT, user(), component, buffer.len(), buffer.as_mut_ptr(), &mut used);
+            assert_eq!(got, S_OK);
+            String::from_utf8(buffer[..used - 1].to_vec()).unwrap()
+        };
+        for component in [0, 1, 3] {
+            assert_eq!(read(component), gamertag());
+        }
+        assert_eq!(read(2), "");
+    }
+}

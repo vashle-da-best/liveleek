@@ -329,9 +329,36 @@ fn process_start() -> Instant {
     }
 }
 
+/// Whether button A is down, in a run that gets nothing else
+/// ([`super::only_a`]).
+pub(super) static ONLY_A: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// The input of such a run: one pad, in slot 0, on which only A moves.
+struct OnlyA {
+    a_down: fn() -> bool,
+    host: Box<dyn Source>,
+}
+
+impl Source for OnlyA {
+    fn pad(&mut self, slot: usize) -> Option<PadState> {
+        (slot == 0).then(|| PadState { buttons: if (self.a_down)() { A } else { 0 }, ..Default::default() })
+    }
+    fn keys(&mut self) -> Vec<super::KeyState> {
+        Vec::new()
+    }
+    fn rumbler(&self) -> super::Rumbler {
+        self.host.rumbler()
+    }
+}
+
 /// The host's input, with the script `LARP_INPUT_SCRIPT` names played on
 /// slot 0; the host's alone when it is unset, unreadable or has a bad line.
+/// With [`ONLY_A`] set, neither.
 pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
+    if let Some(&a_down) = ONLY_A.get() {
+        tracing::info!("input: a benchmark run, only button A on pad slot 0 is given to the title");
+        return Box::new(OnlyA { a_down, host });
+    }
     let Some(path) = std::env::var_os("LARP_INPUT_SCRIPT").filter(|p| !p.is_empty()) else {
         return host;
     };
@@ -397,6 +424,27 @@ mod tests {
             sticks: [None; 2],
             triggers: [None; 2],
         }
+    }
+
+    #[test]
+    fn a_benchmark_run_gets_button_a_alone() {
+        struct Busy;
+        impl Source for Busy {
+            fn pad(&mut self, _: usize) -> Option<PadState> {
+                Some(PadState { buttons: B, left_x: 1.0, ..Default::default() })
+            }
+            fn keys(&mut self) -> Vec<super::super::KeyState> {
+                panic!("the keys are not asked for")
+            }
+            fn rumbler(&self) -> super::super::Rumbler {
+                Box::new(|_, _, _| {})
+            }
+        }
+        let mut down = OnlyA { a_down: || true, host: Box::new(Busy) };
+        assert_eq!(down.pad(0).map(|p| (p.buttons, p.left_x)), Some((A, 0.0)));
+        assert!(down.pad(1).is_none() && down.keys().is_empty());
+        let mut up = OnlyA { a_down: || false, host: Box::new(Busy) };
+        assert_eq!(up.pad(0).map(|p| p.buttons), Some(0));
     }
 
     #[test]

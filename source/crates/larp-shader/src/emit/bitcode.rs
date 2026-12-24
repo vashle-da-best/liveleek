@@ -90,6 +90,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -123,6 +124,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -180,8 +182,15 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// Rounds as the host likes: emitted only where the host was seen to round to nearest even.
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
+
+/// The instructions [`Module::packed_half`] looks at before it gives up. A register written
+/// half by half takes about ten for each write.
+const PACKED_HALF_STEPS: u32 = 64;
 
 /// Compare predicates: floats 0-15, integers 32-41.
 pub(crate) mod pred {
@@ -307,6 +316,9 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// The `!{i32 1}` the writer hangs on each `FMad(a, b, +0.0)` as `dx.precise`
+    /// ([`Module::mark_precise_sums`]).
+    precise: Option<Md>,
 }
 
 impl Module {
@@ -325,7 +337,7 @@ impl Module {
         for index in 0..self.insts.len() {
             let Op::Call(func, args) = &self.insts[index].op else { continue };
             let name = self.funcs[*func as usize].name.as_str();
-            let relevant = if pixel { name.starts_with("dx.op.loadInput.") || name.starts_with("dx.op.attributeAtVertex.") || name.starts_with("dx.op.eval") } else { name.starts_with("dx.op.storeVertexOutput.") };
+            let relevant = if pixel { name.starts_with("dx.op.loadInput.") || name.starts_with("dx.op.attributeAtVertex.") || name.starts_with("dx.op.eval") } else { name.starts_with("dx.op.storeVertexOutput.") || name.starts_with("dx.op.storeOutput.") };
             if !relevant { continue; }
             let Some(id) = args.get(1).and_then(|&arg| self.int_value(arg)).and_then(|value| usize::try_from(value).ok()).and_then(|slot| ids.get(slot)) else { return false };
             if let Some(new_id) = id {
@@ -382,6 +394,9 @@ impl Module {
         }
         self.ty(TypeDef::Int(bits))
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
             return t;
@@ -429,6 +444,10 @@ impl Module {
         let t = self.int(32);
         self.int_const(t, i64::from(v as i32))
     }
+    pub fn i16(&mut self, v: u16) -> V {
+        let t = self.int(16);
+        self.int_const(t, i64::from(v as i16))
+    }
     pub fn i8(&mut self, v: u8) -> V {
         let t = self.int(8);
         self.int_const(t, i64::from(v as i8))
@@ -436,6 +455,10 @@ impl Module {
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -489,6 +512,29 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// Whether the 32-bit number `v` is made with a subtraction or a negative constant in it
+    /// (looked through sums, products, shifts left and masks, at most 8 deep): such a one can
+    /// lie just below 2^32 by the program's own design, as `(x - 1) * stride` does at 0.
+    pub fn takes_away(&self, v: V) -> bool {
+        fn look(m: &Module, v: V, depth: u32) -> bool {
+            if let Some(k) = m.int_value(v) {
+                return (k as i32) < 0;
+            }
+            let (V::Inst(i), true) = (v, depth > 0) else { return false };
+            match m.insts[i as usize].op {
+                Op::Bin(Bin::Sub, ..) => true,
+                Op::Bin(Bin::Add | Bin::Mul, a, b) => look(m, a, depth - 1) || look(m, b, depth - 1),
+                Op::Bin(Bin::Shl, a, _) => look(m, a, depth - 1),
+                // (The mask itself may be negative.)
+                Op::Bin(Bin::And, a, b) => {
+                    [a, b].into_iter().any(|x| m.int_value(x).is_none() && look(m, x, depth - 1))
+                }
+                _ => false,
+            }
+        }
+        look(self, v, 8)
     }
 
     /// Tests: every call placed in a block, in order, as the callee's name
@@ -552,6 +598,395 @@ impl Module {
                 },
                 _ => return None,
             }
+        }
+    }
+
+    /// Half-precision IEEE-754 bit pattern of `v` when known at translation time.
+    pub(crate) fn half_k(&self, v: V) -> Option<u16> {
+        self.half_k_rec(v, 8)
+    }
+
+    /// Whether `a` and `b` denote the same pure value (either the same SSA `V`
+    /// or structurally identical pure `Cast`/`Bin`/`Extract` trees).
+    pub(crate) fn same_pure_value(&self, a: V, b: V) -> bool {
+        self.same_pure_value_rec(a, b, 4)
+    }
+
+    fn same_pure_value_rec(&self, a: V, b: V, depth: u8) -> bool {
+        if a == b {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let (V::Inst(ia), V::Inst(ib)) = (a, b) else {
+            return false;
+        };
+        let (inst_a, inst_b) = (&self.insts[ia as usize], &self.insts[ib as usize]);
+        if inst_a.ty != inst_b.ty {
+            return false;
+        }
+        let next = depth - 1;
+        match (&inst_a.op, &inst_b.op) {
+            (Op::Cast(op1, x1), Op::Cast(op2, x2)) if op1 == op2 => {
+                self.same_pure_value_rec(*x1, *x2, next)
+            }
+            (Op::Bin(op1, x1, y1), Op::Bin(op2, x2, y2)) if op1 == op2 => {
+                self.same_pure_value_rec(*x1, *x2, next) && self.same_pure_value_rec(*y1, *y2, next)
+            }
+            (Op::Extract(x1, n1), Op::Extract(x2, n2)) if n1 == n2 => {
+                self.same_pure_value_rec(*x1, *x2, next)
+            }
+            _ => false,
+        }
+    }
+
+    fn half_k_rec(&self, v: V, depth: u8) -> Option<u16> {
+        match v {
+            V::Const(c) => match &self.consts[c as usize].1 {
+                Const::Half(bits) => Some(*bits),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let next = depth - 1;
+                match &self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => {
+                        if matches!(self.types[self.type_of(*inner).0 as usize], TypeDef::Int(16)) {
+                            self.i16_k(*inner, next)
+                        } else {
+                            self.half_k_rec(*inner, next)
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b) if self.half_k_rec(*a, next) == Some(0x8000) => {
+                        self.half_k_rec(*b, next).map(|x| x ^ 0x8000)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.unary.f16"
+                            && args.len() == 2
+                            && self.int_value(args[0]) == Some(6) =>
+                    {
+                        self.half_k_rec(args[1], next).map(|x| x & 0x7FFF)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn i16_k(&self, v: V, depth: u8) -> Option<u16> {
+        if let Some((16, k)) = self.int_k(v) {
+            return Some(k as u16);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else {
+            return None;
+        };
+        let next = depth - 1;
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, inner) => {
+                if matches!(self.types[self.type_of(*inner).0 as usize], TypeDef::Half) {
+                    self.half_k_rec(*inner, next)
+                } else {
+                    self.i16_k(*inner, next)
+                }
+            }
+            Op::Cast(Cast::Trunc, inner) => match *inner {
+                V::Inst(s) => match self.insts[s as usize].op {
+                    Op::Bin(Bin::LShr, a, b) => {
+                        let (bits, x) = self.int_k(a)?;
+                        let (_, sh) = self.int_k(b)?;
+                        (bits > 0 && bits <= 64 && sh < u64::from(bits))
+                            .then(|| (x >> sh) as u16)
+                    }
+                    _ => self.int_k(*inner).map(|(_, x)| x as u16),
+                },
+                _ => self.int_k(*inner).map(|(_, x)| x as u16),
+            },
+            Op::Bin(Bin::And, a, b) => Some(self.i16_k(*a, next)? & self.i16_k(*b, next)?),
+            Op::Bin(Bin::Or, a, b) => Some(self.i16_k(*a, next)? | self.i16_k(*b, next)?),
+            Op::Bin(Bin::Xor, a, b) => Some(self.i16_k(*a, next)? ^ self.i16_k(*b, next)?),
+            _ => None,
+        }
+    }
+
+    /// Exact IEEE-754 binary16 product bits when one factor is `±0.0h` (`zero_bits`)
+    /// and the other factor has known bits `other_bits`.
+    pub(crate) fn fold_half_mul_zero(zero_bits: u16, other_bits: u16) -> u16 {
+        let mag = other_bits & 0x7FFF;
+        if mag < 0x7C00 {
+            (zero_bits ^ other_bits) & 0x8000
+        } else if mag == 0x7C00 {
+            0x7E00
+        } else {
+            other_bits | 0x0200
+        }
+    }
+
+    /// Emits the signed-zero select guard around `raw = a + b` (or `a - b`) when
+    /// one operand is `±0.0h` (`zero_bits`) and `other` is the other operand.
+    pub(crate) fn emit_half_zero_sum_guard(
+        &mut self,
+        b: usize,
+        zero_bits: u16,
+        other: V,
+        expect_neg_other: u16,
+        raw: V,
+    ) -> V {
+        let i16t = self.int(16);
+        let other_i = self.cast(b, Cast::Bitcast, other, i16t);
+        let abs_mask = self.i16(0x7FFF);
+        let abs_other = self.bin(b, Bin::And, other_i, abs_mask);
+        let i16_zero = self.i16(0);
+        let other_is_zero = self.cmp(b, pred::EQ, abs_other, i16_zero);
+        let signed_zero = if zero_bits == 0x8000 {
+            let neg_other = self.i16(expect_neg_other);
+            let is_neg = self.cmp(b, pred::EQ, other_i, neg_other);
+            let pos_h = self.f16(0x0000);
+            let neg_h = self.f16(0x8000);
+            self.select(b, is_neg, neg_h, pos_h)
+        } else {
+            self.f16(0x0000)
+        };
+        self.select(b, other_is_zero, signed_zero, raw)
+    }
+
+    /// Emits IEEE-754 `0 * other` handling (`±0.0h` for finite, `qNaN` for `Inf`/`NaN`),
+    /// avoiding driver literal-zero folding.
+    pub(crate) fn emit_half_mul_guard(&mut self, b: usize, zero_bits: u16, other: V) -> V {
+        let i16t = self.int(16);
+        let f16t = self.half();
+        let other_i = self.cast(b, Cast::Bitcast, other, i16t);
+        let abs_mask = self.i16(0x7FFF);
+        let abs_other = self.bin(b, Bin::And, other_i, abs_mask);
+        let inf_bits = self.i16(0x7C00);
+        let finite = self.cmp(b, pred::IULT, abs_other, inf_bits);
+        let sign_mask = self.i16(0x8000);
+        let other_sign = self.bin(b, Bin::And, other_i, sign_mask);
+        let zero_sign = self.i16(zero_bits & 0x8000);
+        let out_zero = self.bin(b, Bin::Xor, other_sign, zero_sign);
+        let is_nan = self.cmp(b, pred::IULT, inf_bits, abs_other);
+        let quiet_bit = self.i16(0x0200);
+        let quiet_nan = self.bin(b, Bin::Or, other_i, quiet_bit);
+        let qnan = self.i16(0x7E00);
+        let nonfinite = self.select(b, is_nan, quiet_nan, qnan);
+        let res_i = self.select(b, finite, out_zero, nonfinite);
+        self.cast(b, Cast::Bitcast, res_i, f16t)
+    }
+
+    /// Whether `v` is an `i16` widened to a dword, its high half 0.
+    fn is_widened_i16(&self, v: V) -> bool {
+        matches!(v, V::Inst(i) if matches!(self.insts[i as usize].op, Op::Cast(Cast::ZExt, x)
+            if self.int_bits(self.type_of(x)) == Some(16)))
+    }
+
+    /// Whether the high half of the dword `x` is known to be 0.
+    pub(crate) fn is_low_half(&self, x: V) -> bool {
+        self.half_is_zero(x, true, &mut { PACKED_HALF_STEPS })
+    }
+
+    /// Whether the f32 `x` (or its bits) comes from float arithmetic or filtering, with only
+    /// sign changes, selects and joins since. Which NaN it then is was the host's choice, so
+    /// its payload is none of the console's.
+    pub(crate) fn is_computed(&self, x: V) -> bool {
+        self.is_computed_within(x, &mut { PACKED_HALF_STEPS })
+    }
+
+    fn is_computed_within(&self, x: V, steps: &mut u32) -> bool {
+        let Some(left) = steps.checked_sub(1) else { return false };
+        *steps = left;
+        let V::Inst(i) = x else {
+            return self.float_k(x).is_some_and(|k| !k.is_nan());
+        };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y) => self.is_computed_within(*y, steps),
+            Op::Cast(op, _) => matches!(op, Cast::FpExt | Cast::FpTrunc | Cast::SiToFp | Cast::UiToFp),
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => {
+                matches!(self.int_k(*b), Some((_, 0x7FFF_FFFF | 0x8000_0000))) && self.is_computed_within(*a, steps)
+            }
+            Op::Bin(Bin::Sub, a, b)
+                if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+                    && self.float_k(*a).is_some_and(|k| k.to_bits() == 0x8000_0000) =>
+            {
+                // `fsrc` emits `-0.0 - x` for a source `neg` modifier; flipping sign alone
+                // preserves a loaded NaN's payload on the console.
+                self.is_computed_within(*b, steps)
+            }
+            Op::Bin(..) => matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float),
+            Op::Select(_, a, b) => self.is_computed_within(*a, steps) && self.is_computed_within(*b, steps),
+            Op::Phi(incoming) => {
+                !incoming.is_empty() && incoming.iter().all(|&(y, _)| self.is_computed_within(y, steps))
+            }
+            Op::Extract(y, _) => self.is_computed_within(*y, steps),
+            Op::Call(f, args) => self.funcs[*f as usize].name.strip_prefix("dx.op.").is_some_and(|name| {
+                // `fsrc` emits `dx.op.unary.f32` op 6 (`FAbs`) for a source `abs` modifier;
+                // clearing sign alone preserves a loaded NaN's payload on the console.
+                if name.starts_with("unary.f32")
+                    && args.first().and_then(|&op| self.int_value(op)) == Some(6)
+                {
+                    return args.get(1).is_some_and(|&y| self.is_computed_within(y, steps));
+                }
+                ["unary.f32", "binary.f32", "tertiary.f32", "legacyF16ToF32", "sample"]
+                    .iter()
+                    .any(|op| name.starts_with(op))
+            }),
+            _ => false,
+        }
+    }
+
+    /// The `half` whose bits the dword `x` holds in its low or `high` half, found through the
+    /// masks, shifts, selects and joins that packed it there: `None` where it is not a `half`
+    /// put there as one. Code it needs goes at the end of `at`, a block `x` reaches. `phis`
+    /// keeps the `half` phis made beside phis of dwords. When `keep_nan_payload` is set, a
+    /// guarded narrowing (`narrowed_with_nan`) is not unwrapped so callers that preserve NaN
+    /// payloads (`v_cvt_f32_f16`) keep the exact bits.
+    pub(crate) fn packed_half(
+        &mut self,
+        at: usize,
+        x: V,
+        high: bool,
+        keep_nan_payload: bool,
+        phis: &mut FxHashMap<(V, bool, bool), V>,
+    ) -> Option<V> {
+        self.packed_half_within(at, x, high, keep_nan_payload, Some(phis), &mut { PACKED_HALF_STEPS })
+    }
+
+    fn packed_half_within(
+        &mut self,
+        at: usize,
+        x: V,
+        high: bool,
+        keep_nan_payload: bool,
+        mut phis: Option<&mut FxHashMap<(V, bool, bool), V>>,
+        steps: &mut u32,
+    ) -> Option<V> {
+        *steps = steps.checked_sub(1)?;
+        let shift = if high { 16 } else { 0 };
+        if let Some((_, k)) = self.int_k(x) {
+            let bits = (k >> shift) as u16;
+            // (a signaling NaN has no `half` constant every reader keeps as it is)
+            return (!Self::is_f16_snan(bits)).then(|| self.f16(bits));
+        }
+        let V::Inst(i) = x else { return None };
+        match self.insts[i as usize].op {
+            // A dword seen as an f32 and back.
+            Op::Cast(Cast::Bitcast, V::Inst(f)) => match self.insts[f as usize].op {
+                Op::Cast(Cast::Bitcast, y) if self.int_bits(self.type_of(y)) == Some(32) => {
+                    self.packed_half_within(at, y, high, keep_nan_payload, phis.as_deref_mut(), steps)
+                }
+                _ => None,
+            },
+            Op::Cast(Cast::ZExt, _) if high && self.is_widened_i16(x) => Some(self.f16(0)),
+            Op::Cast(Cast::ZExt, bits) if self.is_widened_i16(x) => {
+                let half = self.half();
+                if let V::Inst(b) = bits
+                    && let Op::Cast(Cast::Bitcast, h) = self.insts[b as usize].op
+                    && self.type_of(h) == half
+                {
+                    return Some(h);
+                }
+                Some(self.cast(at, Cast::Bitcast, bits, half))
+            }
+            Op::Bin(Bin::And, a, b) => {
+                let (y, mask) = match (self.int_k(a), self.int_k(b)) {
+                    (_, Some((_, k))) => (a, k),
+                    (Some((_, k)), _) => (b, k),
+                    _ => return None,
+                };
+                match (mask >> shift) as u16 {
+                    0xFFFF => self.packed_half_within(at, y, high, keep_nan_payload, phis.as_deref_mut(), steps),
+                    0 => Some(self.f16(0)),
+                    _ => None,
+                }
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                let y = if self.half_is_zero(a, high, steps) {
+                    b
+                } else if self.half_is_zero(b, high, steps) {
+                    a
+                } else {
+                    return None;
+                };
+                self.packed_half_within(at, y, high, keep_nan_payload, phis.as_deref_mut(), steps)
+            }
+            Op::Bin(op @ (Bin::Shl | Bin::LShr), y, by) if self.int_k(by) == Some((32, 16)) => {
+                if (op == Bin::Shl) == high {
+                    self.packed_half_within(at, y, !high, keep_nan_payload, phis.as_deref_mut(), steps)
+                } else {
+                    Some(self.f16(0))
+                }
+            }
+            Op::Select(c, a, b)
+                if !high && !keep_nan_payload && let Some(h) = self.narrowed_with_nan(c, a, b) =>
+            {
+                Some(h)
+            }
+            Op::Select(c, a, b) => {
+                let a = self.packed_half_within(at, a, high, keep_nan_payload, phis.as_deref_mut(), steps)?;
+                let b = self.packed_half_within(at, b, high, keep_nan_payload, phis.as_deref_mut(), steps)?;
+                Some(if a == b { a } else { self.select(at, c, a, b) })
+            }
+            Op::Phi(ref incoming) => {
+                if let Some(&h) = phis.as_deref()?.get(&(x, high, keep_nan_payload)) {
+                    return Some(h);
+                }
+                // (a loop's phi has no values yet while the loop is lowered)
+                if incoming.is_empty() {
+                    return None;
+                }
+                let mut halves = Vec::with_capacity(incoming.len());
+                for (y, from) in incoming.clone() {
+                    halves.push((
+                        self.packed_half_within(from, y, high, keep_nan_payload, phis.as_deref_mut(), steps)?,
+                        from,
+                    ));
+                }
+                let block = self.blocks.iter().position(|b| b.phis.contains(&i))?;
+                let half = self.half();
+                let h = self.phi(block, half);
+                self.set_phi(h, halves);
+                phis?.insert((x, high, keep_nan_payload), h);
+                Some(h)
+            }
+            _ => None,
+        }
+    }
+
+    /// The `fptrunc` of `f` in `select(f is NaN, nan, fptrunc(f))`, where `nan` is one too and
+    /// only its payload differs (`Lower::f16_bits_native`). A program's own choice of another
+    /// value for a NaN is not that.
+    fn narrowed_with_nan(&self, c: V, nan: V, narrowed: V) -> Option<V> {
+        let op = |v: V| match v {
+            V::Inst(i) => Some(&self.insts[i as usize].op),
+            _ => None,
+        };
+        let (Op::Cmp(pred::UNO, f, same), Op::Cast(Cast::ZExt, bits)) = (op(c)?, op(narrowed)?) else { return None };
+        let Op::Cast(Cast::Bitcast, h) = op(*bits)? else { return None };
+        let Op::Cast(Cast::FpTrunc, from) = op(*h)? else { return None };
+        let Op::Bin(Bin::Or, quiet, _) = op(nan)? else { return None };
+        let Op::Bin(Bin::Or, _, k) = op(*quiet)? else { return None };
+        (f == same && from == f && self.int_k(*k) == Some((32, 0x7E00))).then_some(*h)
+    }
+
+    /// Whether the low or `high` half of the dword `x` is known to be 0.
+    fn half_is_zero(&self, x: V, high: bool, steps: &mut u32) -> bool {
+        let Some(left) = steps.checked_sub(1) else { return false };
+        *steps = left;
+        if let Some((_, k)) = self.int_k(x) {
+            return (k >> if high { 16 } else { 0 }) as u16 == 0;
+        }
+        let V::Inst(i) = x else { return false };
+        match self.insts[i as usize].op {
+            Op::Cast(Cast::ZExt, _) => high && self.is_widened_i16(x),
+            Op::Bin(Bin::And, a, b) => self.half_is_zero(a, high, steps) || self.half_is_zero(b, high, steps),
+            Op::Bin(Bin::Or, a, b) => self.half_is_zero(a, high, steps) && self.half_is_zero(b, high, steps),
+            Op::Bin(op @ (Bin::Shl | Bin::LShr), y, by) if self.int_k(by) == Some((32, 16)) => {
+                (op == Bin::Shl) != high || self.half_is_zero(y, !high, steps)
+            }
+            Op::Select(_, a, b) => self.half_is_zero(a, high, steps) && self.half_is_zero(b, high, steps),
+            _ => false,
         }
     }
 
@@ -1869,6 +2304,25 @@ impl Module {
         self.mds.push(MdDef::Node(ops));
         Md(self.mds.len() as u32 - 1)
     }
+    /// From now on every `FMad(a, b, +0.0)` is written as `dx.precise`, so the host's
+    /// compiler keeps the addition: it turns a product of -0 into +0, and a compiler
+    /// free to ignore the sign of zero drops it. The mark follows from the operands, so
+    /// no pass has to carry it along.
+    fn mark_precise_sums(&mut self) {
+        if self.precise.is_none() {
+            let one = self.i32(1);
+            let one = self.md_value(one);
+            self.precise = Some(self.md_node(vec![Some(one)]));
+        }
+    }
+    /// Whether `op` is an f32 `FMad` whose addend is the constant +0.0.
+    fn adds_plus_zero(&self, op: &Op) -> bool {
+        let Op::Call(f, args) = op else { return false };
+        let Some(&V::Const(c)) = args.get(3) else { return false };
+        self.consts[c as usize].1 == Const::Float(0)
+            && self.funcs[*f as usize].name == "dx.op.tertiary.f32"
+            && args.first().and_then(|&code| self.int_value(code)) == Some(46)
+    }
     pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
     }
@@ -2131,6 +2585,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -2224,6 +2679,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();
@@ -2366,6 +2822,9 @@ impl Module {
         {
             w.record_bytes(6, &[id as u64], kind.as_bytes());
         }
+        if self.precise.is_some() {
+            w.record_bytes(6, &[PRECISE_KIND], b"dx.precise");
+        }
         w.exit();
 
         w.enter(VALUE_SYMTAB_BLOCK, 4);
@@ -2378,6 +2837,9 @@ impl Module {
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
+        // Attachments name an instruction by its place among all, void ones and
+        // terminators too.
+        let (mut place, mut marked) = (0u64, Vec::new());
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
@@ -2428,7 +2890,12 @@ impl Module {
                 if !self.is_void(inst.ty) {
                     inst_id += 1;
                 }
+                if self.precise.is_some() && self.adds_plus_zero(&inst.op) {
+                    marked.push(place);
+                }
+                place += 1;
             }
+            place += 1;
             match b.term.expect("unterminated block") {
                 Term::Ret => w.record(10, &[]),
                 Term::Br(t) => w.record(11, &[target(t)]),
@@ -2438,6 +2905,13 @@ impl Module {
                     w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
                 }
             }
+        }
+        if let (Some(node), false) = (self.precise, marked.is_empty()) {
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for place in marked {
+                w.record(11, &[place, PRECISE_KIND, u64::from(node.0)]);
+            }
+            w.exit();
         }
         w.exit();
         w.exit();
@@ -2452,6 +2926,9 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
+/// The id of the metadata kind `dx.precise`, after the ones LLVM 3.7 declares.
+const PRECISE_KIND: u64 = 14;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.
@@ -2741,4 +3218,102 @@ mod tests {
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
+
+    #[test]
+    fn half_k_evaluates_constants_bitcasts_shifts_and_negations() {
+        let mut module = Module::default();
+        let void = module.void();
+        let main_ty = module.func_ty(void, vec![]);
+        module.function("main", main_ty, None, true);
+        let entry = module.new_block();
+        let i16t = module.int(16);
+        let f16t = module.half();
+
+        let pos_zero = module.f16(0x0000);
+        let neg_zero = module.f16(0x8000);
+        assert_eq!(module.half_k(pos_zero), Some(0x0000));
+        assert_eq!(module.half_k(neg_zero), Some(0x8000));
+
+        let packed = module.i32(0xBC00_3C00);
+        let shift = module.i32(16);
+        let hi_i32 = module.bin(entry, Bin::LShr, packed, shift);
+        let hi_i16 = module.cast(entry, Cast::Trunc, hi_i32, i16t);
+        let hi_f16 = module.cast(entry, Cast::Bitcast, hi_i16, f16t);
+        assert_eq!(module.half_k(hi_f16), Some(0xBC00));
+
+        let neg_hi = module.bin(entry, Bin::Sub, neg_zero, hi_f16);
+        assert_eq!(module.half_k(neg_hi), Some(0x3C00));
+    }
+}
+
+#[cfg(test)]
+impl Module {
+    /// The instructions of the blocks reached from the entry, one per line,
+    /// with results numbered in order and constants and functions written
+    /// out: two modules that compute the same thing the same way list the
+    /// same, whatever constants or dead code each made on the way.
+    pub(crate) fn listing(&self) -> String {
+        use std::fmt::Write;
+        let reached = self.reached();
+        let mut num = FxHashMap::default();
+        let mut out = String::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            let _ = writeln!(out, "block {b}:");
+            for &i in block.phis.iter().chain(&block.body) {
+                let n = num.len();
+                num.insert(i, n);
+                let op = self.rename(&format!("{:?}", self.insts[i as usize].op), &num);
+                let _ = writeln!(out, "  %{n} = {op}");
+            }
+            let _ = writeln!(out, "  {}", self.rename(&format!("{:?}", block.term), &num));
+        }
+        out
+    }
+
+    /// Constant `id` written out, an aggregate's elements included.
+    fn const_text(&self, id: u32) -> String {
+        match &self.consts[id as usize].1 {
+            Const::Aggregate(all) => {
+                let all: Vec<String> = all.iter().map(|&e| self.const_text(e)).collect();
+                format!("{{{}}}", all.join(", "))
+            }
+            k => format!("{k:?}"),
+        }
+    }
+
+    /// `text` (an operation's `Debug`) with its values named as [`Self::listing`] names them.
+    fn rename(&self, text: &str, num: &FxHashMap<u32, usize>) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((at, key)) = ["Inst(", "Const(", "Func(", "Global("]
+            .iter()
+            .filter_map(|&k| rest.find(k).map(|at| (at, k)))
+            .min()
+        {
+            let end = at + key.len() + rest[at + key.len()..].find(')').expect("a closing parenthesis");
+            out.push_str(&rest[..at]);
+            let id: u32 = rest[at + key.len()..end].parse().expect("an index");
+            match key {
+                "Inst(" => match num.get(&id) {
+                    Some(n) => write_into(&mut out, format_args!("%{n}")),
+                    None => write_into(&mut out, format_args!("%later{id}")),
+                },
+                "Const(" => out.push_str(&self.const_text(id)),
+                "Func(" => out.push_str(&self.funcs[id as usize].name),
+                _ => out.push_str(&self.globals[id as usize].name),
+            }
+            rest = &rest[end + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+#[cfg(test)]
+fn write_into(out: &mut String, args: std::fmt::Arguments) {
+    use std::fmt::Write;
+    let _ = out.write_fmt(args);
 }

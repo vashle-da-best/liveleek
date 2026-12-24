@@ -487,10 +487,6 @@ mod gpu {
         }
     }
 
-    /// One GPU test at a time (several at once on WARP have hung or
-    /// crashed the test process in cool_fox's runs).
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Serializes tests that temporarily modify global `VIEW_LIMIT` / `TITLE_LIMIT`
     /// against concurrent shader-lowering tests in this module.
     static VIEW_LIMIT_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
@@ -2398,7 +2394,9 @@ mod gpu {
         let mut ran = Vec::new();
         let mut skipped = Vec::new();
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
-            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let _one = super::super::host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let host = match checked_device(warp) {
                 Ok(host) => host,
                 Err(e) => {
@@ -2677,6 +2675,54 @@ mod gpu {
                 case[0], case[1]
             );
         });
+    }
+
+    /// `v_mul_legacy_f32` of two loaded values: the exact form gives the guard's bits for
+    /// every pair, and the finite form (one `FMad` marked `dx.precise`) for every pair of
+    /// finite values, the sign of zero with them; `v_med3_f32`'s short form gives the long
+    /// form's bits but for the sign of a zero. The products on the host GPU only: WARP does
+    /// not honour `dx.precise`, and only NVIDIA's hosts are given these forms.
+    #[test]
+    fn short_float_forms_give_the_long_forms_bits() {
+        use super::super::bitcode::opt::LegacyMul;
+        use super::super::with_float_forms;
+        let words: [u32; 16] = [
+            0, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0001,
+            0x0080_0000, 0x8080_0000, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x4049_0FDB, 0x1E3C_E508, 0x9E3C_E508, 0x3F00_0000,
+        ];
+        let run = |body: &[u32], med3: bool, form: LegacyMul, cases: &[[u32; 4]]| {
+            let shader = with_float_forms(med3, form, || build_valu_cs(body));
+            let mut out = Vec::new();
+            run_cases(&shader, cases, |backend, case, got| out.push((backend.to_string(), case, got)));
+            out
+        };
+        let same = |a: u32, b: u32| a == b || f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan();
+
+        let mul = [(0x07u32 << 25) | (1 << 9) | u32::from(vgpr(2))];
+        let pairs: Vec<[u32; 4]> = words.iter().flat_map(|&a| words.iter().map(move |&b| [a, b, 0, 0])).collect();
+        let want = run(&mul, false, LegacyMul::Guarded, &pairs);
+        assert!(!want.is_empty());
+        for form in [LegacyMul::Exact, LegacyMul::Finite] {
+            for ((backend, case, got), (_, _, want)) in run(&mul, false, form, &pairs).iter().zip(&want) {
+                let finite = f32::from_bits(case[0]).is_finite() && f32::from_bits(case[1]).is_finite();
+                if backend != "warp" && (form == LegacyMul::Exact || finite) {
+                    assert!(same(*got, *want), "{form:?} {backend} {:#x} * {:#x}: {got:#x}, want {want:#x}", case[0], case[1]);
+                }
+            }
+        }
+
+        // v_med3_f32 v0, v1, v2, v3
+        let med3 = [
+            (0xD5u32 << 24) | (0x157 << 16),
+            u32::from(vgpr(1)) | (u32::from(vgpr(2)) << 9) | (u32::from(vgpr(3)) << 18),
+        ];
+        let few = [0, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x4049_0FDB];
+        let threes: Vec<[u32; 4]> = (0..512).map(|n: usize| [few[n & 7], few[n >> 3 & 7], few[n >> 6], 0]).collect();
+        let want = run(&med3, false, LegacyMul::Guarded, &threes);
+        for ((backend, case, got), (_, _, want)) in run(&med3, true, LegacyMul::Guarded, &threes).iter().zip(&want) {
+            let zeros = (got | want) & 0x7FFF_FFFF == 0;
+            assert!(zeros || same(*got, *want), "{backend} med3 {case:x?}: {got:#x}, want {want:#x}");
+        }
     }
 
     /// Shader-level differential equivalence tests for `opt::FINITE_MUL` on both
@@ -3729,14 +3775,17 @@ mod gpu {
 
     #[test]
     fn s3_shifted_and_umin_elision_small_vs_dynamic_offsets() {
-        let lower_with_soffset = |soffset: u8| -> (lower::Lowered, Vec<String>) {
+        // (`place`: the scalar register added to the byte of the table's entry, 125 for none)
+        let lower_with = |soffset: u8, place: u8| -> (lower::Lowered, Vec<String>) {
             // s_buffer_load_dword s16, s[8:11], soffset + 16 (SMEM op 0x08)
             let smem_load = [
                 (0x3Du32 << 26) | (0x08 << 18) | (16u32 << 6) | (8u32 >> 1),
                 (u32::from(soffset) << 25) | 16,
             ];
             let mut words: Vec<u32> = vec![s_mov_b32(1, 0x80), s_mov_b32(3, 0x80)];
-            words.extend_from_slice(&s_load_dwordx4(8, 0));
+            // s_lshl_b32 s6, s4, 5: the byte of entry s4
+            words.push(0x8000_0000 | 0x1E << 23 | 6 << 16 | (128 + 5) << 8 | 4);
+            words.extend_from_slice(&s_load_dwordx4_at(8, 0, place));
             words.extend_from_slice(&s_load_dwordx4(12, 2));
             words.extend_from_slice(&smem_load);
             words.push(vop1(0x001, 0, 16));
@@ -3818,6 +3867,7 @@ mod gpu {
             })
         };
 
+        let lower_with_soffset = |soffset| lower_with(soffset, 125);
         let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         // Constant small offset (16 <= 0xffc0, soffset = NULL = 125):
         // omits BOTH `shifted()` wrap check AND `UMin(0x7fff_ffc0)` on the SRV load!
@@ -3838,6 +3888,17 @@ mod gpu {
             small_umins + 1,
             "small constant offset must omit UMin(0x7fffffc0) while dynamic offset keeps it (small={small_umins}, dyn={dyn_umins})"
         );
+        // `LARP_ONE_BOUND`: the one bound stands before the sum. A word read at a place the
+        // program computes may be none of the list's: its shift is held first.
+        use crate::emit::{OneBound, Trims, with_trims};
+        for (place, more) in [(125, 0), (6, 1)] {
+            let bounds = |bound| {
+                let (_, ops) = with_trims(Trims { bound, ..Trims::default() }, || lower_with(4, place));
+                ops.iter().filter(|o| *o == "binary.i32").count()
+            };
+            let off = bounds(OneBound::Off);
+            assert_eq!([OneBound::Exact, OneBound::Shared].map(bounds), [off + more; 2], "table entry by s{place}");
+        }
     }
 
     /// `v_mul_legacy_f32` gives +0 whenever a factor is ±0, whatever the sign of the

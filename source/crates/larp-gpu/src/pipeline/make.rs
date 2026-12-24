@@ -65,6 +65,9 @@ pub(crate) struct Pending {
     warmed: AtomicBool,
     deferred: AtomicBool,
     later_phase: AtomicU8,
+    /// Handed to the makers from the deferred ones, and neither made nor
+    /// taken back ([`warm::out`]).
+    handed: AtomicBool,
     /// Created by the title during its world's load (after the menu's hold,
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
@@ -110,7 +113,7 @@ impl Pending {
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
         Pending {
-            persistent_initializer: matches!(shaders.as_slice(), [shader] if shader.stage == "compute" && initializes_mappings(&shader.container)),
+            persistent_initializer: matches!(shaders.as_slice(), [shader] if shader.stage == "compute" && shader.initializer),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -123,6 +126,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             later_phase: AtomicU8::new(u8::MAX),
+            handed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -151,6 +155,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             later_phase: AtomicU8::new(u8::MAX),
+            handed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -340,10 +345,16 @@ impl Pending {
                 refresh_drawn_commit_guard();
             }
             let sample = made.is_some() && !compute && prefetch::enabled();
+            let exists = compute && made.is_some();
             let now = crate::host::now_ms();
             let set = self.made_set(made);
             if set {
                 self.last_used_ms.store(now, Ordering::Relaxed);
+            }
+            // A compute pipeline is kept for the run once made: its program's host code
+            // was only needed to make it, and may be let go (`super::bytes::pipeline_made`).
+            if set && exists && let [shader] = self.shaders.as_slice() {
+                super::bytes::pipeline_made(shader);
             }
             self.done.store(true, Ordering::SeqCst);
             if set && sample {
@@ -381,6 +392,20 @@ impl Pending {
         true
     }
 
+    /// The same for one no maker has: not if it was asked for or queued
+    /// meanwhile, whose entry in the queue would then be passed over and never
+    /// counted off [`WAITING`].
+    fn release_unqueued(&self) -> bool {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.asked.load(Ordering::Relaxed) != u64::MAX
+            || self.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        {
+            return false;
+        }
+        self.warmed.store(true, Ordering::Relaxed);
+        true
+    }
+
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
     }
@@ -401,7 +426,8 @@ impl Pending {
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
-    /// the shared container (never freed), and the low bit for a quad mask
+    /// the shared container's entry in the shader table (never freed, even
+    /// when its bytes are let go), and the low bit for a quad mask
     /// variant's pixel stage, which is a program of its own.
     fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
         let quad = self.base.is_some();
@@ -427,7 +453,11 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| {
+                // (From memory: a diagnostics build lets no container go.)
+                let container = s.original();
+                format!("{} {} {}", s.stage, s.hash, container.as_deref().and_then(entry_name).unwrap_or("?"))
+            })
             .collect();
         named.join(", ")
     }
@@ -1051,8 +1081,15 @@ const WAIT_BUDGET: Duration = Duration::from_millis(500);
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
-/// Pipelines queued and not made yet (for the frame line).
+/// Pipelines queued and not made yet (for the frame line, the benchmark's
+/// "Making shaders", the watchdog): not those made for later ([`warm::out`]),
+/// which nothing waits for.
 pub(crate) fn waiting() -> u64 {
+    WAITING.load(Ordering::Relaxed).saturating_sub(warm::out())
+}
+
+/// The makers' whole queue, those made for later included.
+fn queued_in_all() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
@@ -1331,7 +1368,10 @@ enum BudgetedWait {
     DefaultPath,
 }
 
-fn initializes_mappings(container: &[u8]) -> bool {
+/// Whether `container` is the compute program that fills the title's blend
+/// shape mappings, by its entry's name. Asked once, when the program is first
+/// seen (`Shader::initializer`): its bytes may be let go afterwards.
+pub(super) fn initializes_mappings(container: &[u8]) -> bool {
     const ENTRY: &[u8] = b"CS_ComputeBlendshapeMappings";
     container.windows(ENTRY.len()).any(|window| window == ENTRY)
 }
@@ -1867,11 +1907,17 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
             let mut fed = false;
+            let mut last_frame = (crate::frame::current(), Instant::now());
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
+                let frame = crate::frame::current();
+                if frame != last_frame.0 {
+                    last_frame = (frame, Instant::now());
+                }
                 if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
+                    && (waiting() != 0
+                        || fed_for_later(warm::out(), last_frame.1.elapsed())
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
@@ -1899,6 +1945,14 @@ fn feeder() {
             tracing::warn!(error = %e, "title's watchdog: no thread to feed it");
         }
     });
+}
+
+/// Whether the watchdog is fed for pipelines made for later alone: the title
+/// does not wait for them, but what it does without a frame takes longer beside
+/// them (88 s at most seen, [`feeder`]). Not without end: a title that hangs in a
+/// menu is to be ended though `out` never reaches 0 there.
+fn fed_for_later(out: u64, without_a_frame: Duration) -> bool {
+    out != 0 && without_a_frame < Duration::from_secs(120)
 }
 
 /// Times the watchdog was fed ([`feeder`]).
@@ -1971,6 +2025,7 @@ fn claim(p: &Pending) -> bool {
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     super::blobs::in_play(|| p.make());
+    warm::left_makers(p);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1983,6 +2038,34 @@ static MADE_HERE: AtomicU64 = AtomicU64::new(0);
 static HERE_NOW: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
+/// Of those, how many stay once the render phases are built ([`worker_count`]):
+/// one past them leaves with the first pipeline it makes from then on.
+static IN_PLAY_WORKERS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The workers there are to feed now.
+fn live_workers() -> u64 {
+    let live = WORKERS.load(Ordering::Relaxed);
+    if PHASES_DONE.load(Ordering::Relaxed) { live.min(IN_PLAY_WORKERS.load(Ordering::Relaxed)) } else { live }
+}
+
+/// Whether the title has not built its render phases yet, without which no
+/// world is drawn; known only where their detour is placed.
+fn before_first_world() -> bool {
+    PHASES_HOOKED.load(Ordering::Relaxed) && !PHASES_DONE.load(Ordering::Relaxed)
+}
+
+/// Whether a world is loaded, or on its way in: the title is building its
+/// render phases or has built them (known only where their detour is placed).
+/// From then a write of the library holds its lock as short as it can.
+pub(super) fn world_near() -> bool {
+    PHASES_HOOKED.load(Ordering::Relaxed)
+        && (AT_PHASES.load(Ordering::Relaxed) || PHASES_DONE.load(Ordering::Relaxed))
+}
+
+/// Whether the library's file may be written now (`super::blobs::save_soon`).
+pub(super) fn library_flush_due() -> bool {
+    warm::library_flush_due()
+}
 
 /// Pipelines being made now, by workers and by title threads.
 pub(crate) fn making_now() -> u64 {
@@ -2168,7 +2251,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         )
         && world_load_admits(&p)
     {
-        p.world.store(true, Ordering::Relaxed);
+        p.world.store(true, Ordering::SeqCst);
+        warm::to_title(&p);
     }
     queue(&p);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
@@ -2193,6 +2277,20 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     }
     p
+}
+
+/// Whether a pipeline nothing has asked for need not be made at all: a
+/// graphics pipeline whose key is warm in `graphics.plib`
+/// ([`super::blobs::warm_graphics_on_disk`]) and that is not kept resident (as
+/// in [`Pending::make`]).
+fn stored_unasked(p: &Pending) -> bool {
+    p.asked.load(Ordering::Relaxed) == u64::MAX
+        && !p.computes()
+        && !p.world.load(Ordering::Relaxed)
+        && !keep_graphics_pipelines()
+        && !keep_drawn_pipeline(&p.key)
+        && !keeps_quad_variant(p.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+        && super::blobs::warm_graphics_on_disk(&p.key)
 }
 
 /// Puts a batch of [`listed`]'s pipelines (and the quad mask variants they
@@ -2241,12 +2339,7 @@ fn flush_listed_batch(
             !p.warmed.load(Ordering::Relaxed) && super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() && !warm::defers(p)
         })
         .map(|p| {
-            let warm = p.asked.load(Ordering::Relaxed) == u64::MAX
-                && !p.computes()
-                && !keep_graphics_pipelines()
-                && !keep_drawn_pipeline(&p.key)
-                && !keeps_quad_variant(p.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
-                && super::blobs::warm_graphics_on_disk(&p.key);
+            let warm = stored_unasked(&p);
             (p, warm)
         })
         .collect();
@@ -2595,7 +2688,10 @@ pub fn wait_until_all_made() {
     if !skipped {
         feeder();
         AT_PHASES.store(true, Ordering::Relaxed);
-        while WAITING.load(Ordering::Relaxed) > 0 {
+        // Those being made for later are not waited for, and none begins now.
+        warm::give_way();
+        warm::save_made(true);
+        while WAITING.load(Ordering::Relaxed) > warm::out() {
             std::thread::sleep(Duration::from_millis(50));
         }
         AT_PHASES.store(false, Ordering::Relaxed);
@@ -2645,10 +2741,13 @@ fn progress() {
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
+        let mut time_left = TimeLeft::default();
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
+        let mut batch_later_from = warm::made_later();
+        let mut warm_ended = false;
         let mut empty_since: Option<Instant> = None;
         let mut batch_started: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
@@ -2679,13 +2778,16 @@ fn progress() {
                     }
                 }
             }
-            let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let hold = HOLD.load(Ordering::Relaxed);
+            // Those made for later outside the hold are no batch of the title's:
+            // the bar would stand at the top of every menu.
+            let (waiting, made_later) =
+                if hold { (queued_in_all(), 0) } else { (waiting(), warm::made_later().saturating_sub(batch_later_from)) };
+            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from).saturating_sub(made_later);
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
-            let hold = HOLD.load(Ordering::Relaxed);
             if hold {
                 crate::overlay::warmup::begin_compiling();
             }
@@ -2703,6 +2805,7 @@ fn progress() {
                     // made" line: they run past the wall time with workers
                     // side by side.
                     let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+                    warm_ended = true;
                     warm::warm_over(made);
                     tracing::info!(
                         made,
@@ -2722,6 +2825,15 @@ fn progress() {
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    let [asked, trimmed, ns] = &super::host::TRIMMED;
+                    if asked.load(Ordering::Relaxed) != 0 {
+                        tracing::info!(
+                            asked = asked.load(Ordering::Relaxed),
+                            trimmed = trimmed.load(Ordering::Relaxed),
+                            thread_s = format_args!("{:.1}", secs(ns)),
+                            "pipelines (LARP_TRIM_OUTPUTS): made without the attributes their pixel program does not read"
+                        );
+                    }
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
@@ -2735,11 +2847,22 @@ fn progress() {
                     super::pack::flush_soon();
                     trim_post_warmup_working_set(made);
                 }
+                // `LARP_PIPELINE_STARTUP_WAIT=0` ended the hold with some still
+                // queued: the warm-up is over once they are made, and those left
+                // for later are begun only then.
+                if !hold && !warm_ended && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY {
+                    warm_ended = true;
+                    warm::warm_over(made);
+                    super::blobs::flush_soon();
+                    super::pack::flush_soon();
+                }
                 if !HOLD.load(Ordering::Relaxed) {
+                    batch_later_from = warm::made_later();
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
                     batch_started = None;
+                    time_left = TimeLeft::default();
                     if shown.take().is_some() && !crate::overlay::warmup::waiting_for_a() {
                         crate::overlay::hide_top();
                     }
@@ -2751,10 +2874,13 @@ fn progress() {
                     batch_started = Some(Instant::now());
                 }
             }
+            let compute_left = (hold && !LISTED_QUEUED.load(Ordering::Acquire))
+                || !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).compute_queued.is_empty();
+            let left_s = time_left.step(Instant::now(), compute_left, made, waiting);
             if (hold || of >= SHOWN_FROM) && !crate::overlay::warmup::waiting_for_a() && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 let elapsed_s = batch_started.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache, elapsed_s));
+                crate::overlay::show_at_top(progress_panel(made, of, loading_cache, elapsed_s, left_s));
             }
         }
     });
@@ -2813,9 +2939,57 @@ fn trim_post_warmup_working_set(made: u64) {
     }
 }
 
-/// The progress panel: the count, throughput/ETA, and a bar under it, widened
+/// The time left of a batch, told only once the compute pipelines are made.
+///
+/// They come first and are the slowest: a rate over the whole batch said 4.8 to
+/// 5.5 hours from the second minute to the eighth of a hold with 18 to 12 minutes left
+/// (23 December 2026: 90,064 queued, 2,126 made by 461 s, 1,177 s in all), and
+/// a third of the true time after them, with 55,000 passed over within seconds.
+/// Counted from [`TimeLeft::SETTLE`] after the last compute pipeline is taken
+/// it was within 0.5 and 1.6 times the true time in four such holds, until less
+/// than half of what was left then was still to be made. From there it stood
+/// still (185 s told with 26 s left): the last third, some 10,000, went by within
+/// seconds each time. So no time is told for the second half.
+#[derive(Default)]
+struct TimeLeft {
+    compute_ended: Option<Instant>,
+    /// When counting began, what was made by then, and what was left.
+    from: Option<(Instant, u64, u64)>,
+}
+
+impl TimeLeft {
+    /// In which those already on disk are passed over.
+    const SETTLE: Duration = Duration::from_secs(10);
+    const MEASURE: Duration = Duration::from_secs(20);
+
+    /// Seconds for the `left` ones, `None` while it cannot be told.
+    fn step(&mut self, now: Instant, compute_left: bool, made: u64, left: u64) -> Option<u64> {
+        if compute_left {
+            *self = Self::default();
+            return None;
+        }
+        let ended = *self.compute_ended.get_or_insert(now);
+        if now.saturating_duration_since(ended) < Self::SETTLE {
+            return None;
+        }
+        let (at, had, of) = *self.from.get_or_insert((now, made, left));
+        let took = now.saturating_duration_since(at);
+        let done = made.saturating_sub(had);
+        (took >= Self::MEASURE && done > 0 && left > of / 2)
+            .then(|| (left as f64 * took.as_secs_f64() / done as f64).ceil() as u64)
+    }
+}
+
+/// The progress panel: the count, throughput, the time left while it can be told
+/// ([`TimeLeft`]), and a bar under it, widened
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
-fn progress_panel(made: u64, of: u64, loading_cache: bool, elapsed_s: f64) -> crate::overlay::Panel {
+fn progress_panel(
+    made: u64,
+    of: u64,
+    loading_cache: bool,
+    elapsed_s: f64,
+    left_s: Option<u64>,
+) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 46;
     let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
@@ -2834,22 +3008,16 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool, elapsed_s: f64) -> cr
         Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
     ];
     if made > 0 && of > made && elapsed_s >= 1.0 {
-        let rate = made as f64 / elapsed_s;
-        let rem_s = ((of - made) as f64 / rate.max(0.1)).round() as u64;
-        let eta = if rem_s >= 60 {
-            format!("ETA {}m {:02}s", rem_s / 60, rem_s % 60)
-        } else {
-            format!("ETA {rem_s}s")
-        };
-        let speed = format!("{rate:.0}/s");
-        let eta_w = larp_core::i18n::display_width(&eta) as u16;
-        rows.push(Row {
-            band: Band::Plain,
-            spans: vec![
-                Span { column: 0, text: speed, tone: Tone::Dim },
-                Span { column: COLUMNS.saturating_sub(eta_w), text: eta, tone: Tone::Dim },
-            ],
-        });
+        // The rate the time left was told by, so that the two agree.
+        let rate = left_s.map_or(made as f64 / elapsed_s, |left| (of - made) as f64 / left.max(1) as f64);
+        let mut spans = vec![Span { column: 0, text: format!("{rate:.0}/s"), tone: Tone::Dim }];
+        if let Some(left) = left_s {
+            // No seconds past a minute and a half: it is not known that well.
+            let eta = if left >= 90 { format!("ETA {}m", left.div_ceil(60)) } else { format!("ETA {left}s") };
+            let eta_w = larp_core::i18n::display_width(&eta) as u16;
+            spans.push(Span { column: COLUMNS.saturating_sub(eta_w), text: eta, tone: Tone::Dim });
+        }
+        rows.push(Row { band: Band::Plain, spans });
     }
     Panel { columns: COLUMNS, rows }.fit(COLUMNS)
 }
@@ -2956,6 +3124,15 @@ const MAKING: u8 = 3;
 /// 22,882 pipelines left 441 such starts at 64, 4 at 256).
 const GRAPHICS_SCAN: usize = 256;
 
+/// What a worker may take besides what a draw asks for ([`BulkAdmission`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Background {
+    All,
+    /// Not those made for later ([`Pending::handed`]): what the title created.
+    Titles,
+    None,
+}
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -3009,15 +3186,15 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
-        self.pop_with_background(worker, true)
+        self.pop_with_background(worker, Background::All)
     }
 
-    fn pop_with_background(&mut self, worker: usize, allow_background: bool) -> Option<Arc<Pending>> {
+    fn pop_with_background(&mut self, worker: usize, background: Background) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        if requested.is_none() && !allow_background {
+        if requested.is_none() && background == Background::None {
             return None;
         }
         // A queued entry can have been asked for since, and claimed.
@@ -3026,7 +3203,7 @@ impl Queue {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| self.pop_graphics())?;
+            .or_else(|| self.pop_graphics(background == Background::All))?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -3035,6 +3212,21 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
+    }
+
+    /// Takes out the deferred ones no worker has begun and nothing asks for
+    /// ([`warm::give_way`]), in their order; the caller counts them off.
+    fn take_handed(&mut self) -> Vec<Arc<Pending>> {
+        let mut back = Vec::new();
+        self.queued.retain(|p| {
+            if p.queue_state.load(Ordering::Relaxed) != QUEUED || !p.handed.swap(false, Ordering::Relaxed) {
+                return true;
+            }
+            p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            back.push(p.clone());
+            false
+        });
+        back
     }
 
     /// The first queued graphics pipeline none of whose shaders another
@@ -3048,30 +3240,48 @@ impl Queue {
     /// of their shaders was being compiled elsewhere, and the driver compiled
     /// it again: 8,354 s of process time; 7 such starts and 7,164 s (-14 %)
     /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
-    /// Only the order changes, never what is made.
-    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+    /// Only the order changes, never what is made. Those made for later only if
+    /// `later`.
+    fn pop_graphics(&mut self, later: bool) -> Option<Arc<Pending>> {
         // A queued entry can have been asked for since, and claimed.
         while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
             self.queued.pop_front();
         }
         let compiling = &self.compiling;
+        let may = |p: &Arc<Pending>| {
+            p.queue_state.load(Ordering::Relaxed) == QUEUED && (later || !p.handed.load(Ordering::Relaxed))
+        };
+        let first = self.queued.iter().position(may)?;
         let at = if compiling.is_empty() {
-            0
+            first
         } else {
             self.queued
                 .iter()
+                .enumerate()
+                .skip(first)
                 .take(GRAPHICS_SCAN)
-                .position(|p| {
-                    p.queue_state.load(Ordering::Relaxed) == QUEUED
-                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
-                })
-                .unwrap_or(0)
+                .find(|&(_, p)| may(p) && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k)))
+                .map_or(first, |(at, _)| at)
         };
         self.queued.remove(at)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// Where the workers wait that the memory guard holds back ([`next`]): apart, so
+/// that none of them is the one woken for a pipeline it may not take.
+static HELD_BACK: Condvar = Condvar::new();
+
+/// The makers' queue and where they wait for it.
+struct Lanes<'a> {
+    queue: &'a Mutex<Queue>,
+    available: &'a Condvar,
+    held_back: &'a Condvar,
+}
+
+fn lanes() -> Lanes<'static> {
+    Lanes { queue: &QUEUE, available: &AVAILABLE, held_back: &HELD_BACK }
+}
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -3087,14 +3297,22 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    put_in(&lanes(), p, priority, holding_input());
+}
+
+/// Queues `p` and wakes who may take it.
+fn put_in(lanes: &Lanes<'_>, p: &Arc<Pending>, priority: u8, holding: bool) {
+    let mut queue = lanes.queue.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        lanes.available.notify_one();
+        if priority == REQUESTED || (!holding && !p.handed.load(Ordering::Relaxed)) {
+            lanes.held_back.notify_one();
+        }
     }
 }
 
@@ -3107,11 +3325,13 @@ struct BulkAdmission {
 }
 
 impl BulkAdmission {
-    fn allow_background(&mut self, worker: usize) -> bool {
-        // Preserve progress with a small worker pool. Outside the menu hold
-        // Liveleek already limits background worker concurrency.
-        if worker < 2 || !holding_input() {
-            return true;
+    fn allow_background(&mut self, worker: usize, guard: Guard) -> Background {
+        // Preserve progress with a small worker pool. Once the render phases
+        // are built Liveleek already limits background worker concurrency;
+        // until then every worker lives, and makes those left for later. What
+        // the title creates after the hold is made by all of them, as before.
+        if worker < 2 || guard == Guard::Off {
+            return Background::All;
         }
         if self.sample.is_none_or(|sample| sample.elapsed() >= BULK_MEMORY_POLL) {
             use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -3125,8 +3345,34 @@ impl BulkAdmission {
             };
             self.sample = Some(Instant::now());
         }
-        !self.paused
+        match guard {
+            _ if !self.paused => Background::All,
+            Guard::Hold => Background::None,
+            _ => Background::Titles,
+        }
     }
+}
+
+/// Whether the bulk of the workers looks at the memory before each pipeline
+/// nothing asks for ([`BulkAdmission`]): in the hold, and before the first world
+/// for those made for later; not while the title waits for its own.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Guard {
+    Off,
+    Hold,
+    Later,
+}
+
+fn guard_of(hold: bool, before_world: bool, at_phases: bool) -> Guard {
+    match (hold, before_world && !at_phases) {
+        (true, _) => Guard::Hold,
+        (false, true) => Guard::Later,
+        (false, false) => Guard::Off,
+    }
+}
+
+fn guard() -> Guard {
+    guard_of(holding_input(), before_first_world(), AT_PHASES.load(Ordering::Relaxed))
 }
 
 fn bulk_memory_paused(paused: bool, commit: u64, physical: u64) -> bool {
@@ -3135,14 +3381,19 @@ fn bulk_memory_paused(paused: bool, commit: u64, physical: u64) -> bool {
     commit.min(physical) < floor
 }
 
-fn next(worker: usize, admission: &mut BulkAdmission, needs_purge: &mut bool) -> Arc<Pending> {
+fn next(
+    lanes: &Lanes<'_>,
+    worker: usize,
+    admission: &mut BulkAdmission,
+    needs_purge: &mut bool,
+    guard: impl Fn() -> Guard,
+) -> Arc<Pending> {
     loop {
         // Sample outside the queue lock and defer admission before claiming
         // anything. A newly requested pipeline can still use any worker.
-        let allow_background = admission.allow_background(worker);
-        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = if allow_background { queue.pop(worker) } else { queue.pop_with_background(worker, false) };
-        if let Some(p) = pending {
+        let allow_background = admission.allow_background(worker, guard());
+        let mut queue = lanes.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = queue.pop_with_background(worker, allow_background) {
             return p;
         }
         // Before going idle on the condvar, release the queue lock and force
@@ -3154,14 +3405,18 @@ fn next(worker: usize, admission: &mut BulkAdmission, needs_purge: &mut bool) ->
             *needs_purge = false;
             continue;
         }
-        if !allow_background {
-            drop(AVAILABLE.wait_timeout(queue, BULK_MEMORY_POLL).unwrap_or_else(|e| e.into_inner()));
+        if allow_background != Background::All {
+            if !(queue.compute_queued.is_empty() && queue.queued.is_empty()) {
+                // It may have been woken for one it may not take now.
+                lanes.available.notify_one();
+            }
+            drop(lanes.held_back.wait_timeout(queue, BULK_MEMORY_POLL).unwrap_or_else(|e| e.into_inner()));
         } else {
-            if worker >= 2 && holding_input() {
+            if worker >= 2 && guard() != Guard::Off {
                 // The next wake may come long after the last memory sample.
                 admission.sample = None;
             }
-            drop(AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner()));
+            drop(lanes.available.wait(queue).unwrap_or_else(|e| e.into_inner()));
         }
     }
 }
@@ -3317,6 +3572,7 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held, in_play) = worker_count();
+        IN_PLAY_WORKERS.store(in_play as u64, Ordering::Relaxed);
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -3345,7 +3601,7 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i, &mut admission, &mut needs_purge);
+                        let p = next(&lanes(), i, &mut admission, &mut needs_purge, guard);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -4196,13 +4452,14 @@ mod tests {
             stage,
             hash: name.to_owned(),
             full_hash: [0; 32],
-            container: Default::default(),
+            original: super::super::bytes::Original::held(&[], None),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             ambient: None,
             ambient_light: crate::ambient::LIGHT,
             cull: false,
-            builder: OnceLock::new(),
+            builder: false,
+            initializer: false,
             lists: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
@@ -4239,10 +4496,10 @@ mod tests {
         let draw = pending("vertex", "draw");
         queue.push(&background, QUEUED);
         queue.push(&draw, QUEUED);
-        assert!(queue.pop_with_background(2, false).is_none());
+        assert!(queue.pop_with_background(2, Background::None).is_none());
         assert_eq!(background.maker.load(Ordering::Acquire), 0);
         queue.push(&draw, REQUESTED);
-        assert!(Arc::ptr_eq(&queue.pop_with_background(2, false).unwrap(), &draw));
+        assert!(Arc::ptr_eq(&queue.pop_with_background(2, Background::None).unwrap(), &draw));
         assert!(Arc::ptr_eq(&queue.pop(2).unwrap(), &background));
     }
 
@@ -4254,10 +4511,11 @@ mod tests {
             ambient: None,
             ambient_light: crate::ambient::LIGHT,
             cull: false,
-            container: Default::default(),
+            original: super::super::bytes::Original::held(&[], None),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
-            builder: OnceLock::new(),
+            builder: false,
+            initializer: false,
             lists: OnceLock::new(),
         })
     }
@@ -4310,6 +4568,51 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn what_no_worker_began_is_taken_back_and_nothing_else() {
+        let mut queue = Queue::new();
+        let [title, l1, asked, l2] = ["title", "l1", "asked", "l2"].map(|n| pending("vertex", n));
+        for p in [&title, &l1, &asked, &l2] {
+            queue.push(p, QUEUED);
+        }
+        for p in [&l1, &asked, &l2] {
+            p.handed.store(true, Ordering::Relaxed);
+        }
+        // A draw asks for one of them, and it is the draw's from then on.
+        queue.push(&asked, REQUESTED);
+        let back = queue.take_handed();
+        assert_eq!(back.iter().map(|p| p.shaders[0].hash.as_str()).collect::<Vec<_>>(), ["l1", "l2"]);
+        assert!(back.iter().all(|p| p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED));
+        assert!(asked.handed.load(Ordering::Relaxed), "counted off when it is made");
+        assert_eq!(drained(&mut queue), ["asked", "title"]);
+        // Handed again it goes in as new.
+        assert_eq!(queue.push(&l1, QUEUED), Some(true));
+        assert_eq!(drained(&mut queue), ["l1"]);
+    }
+
+    #[test]
+    fn no_time_left_is_told_while_compute_is_made() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut left = TimeLeft::default();
+        // The hold of 23 December 2026: 90,064 queued, 2,126 made after 461 s.
+        for s in [6, 60, 300, 461] {
+            assert_eq!(left.step(at(s), true, s * 5, 90_064 - s * 5), None);
+        }
+        // Compute over: 55,000 passed over within seconds, then as they are made.
+        assert_eq!(left.step(at(500), false, 2_200, 87_900), None);
+        assert_eq!(left.step(at(509), false, 57_000, 33_000), None);
+        assert_eq!(left.step(at(510), false, 57_000, 33_000), None);
+        assert_eq!(left.step(at(529), false, 57_900, 32_100), None);
+        assert_eq!(left.step(at(530), false, 58_000, 32_000), Some(640));
+        // Under half of the 33,000: the rate so far says nothing of the rest.
+        assert_eq!(left.step(at(700), false, 73_499, 16_501), Some(191));
+        assert_eq!(left.step(at(701), false, 73_501, 16_499), None);
+        // The title queues compute again: not told until that is over.
+        assert_eq!(left.step(at(531), true, 58_000, 32_100), None);
+        assert_eq!(left.step(at(532), false, 58_000, 32_000), None);
     }
 
     #[test]

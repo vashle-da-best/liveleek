@@ -161,6 +161,7 @@ fn install_console_ctrl_handler() {
             // Compiled host pipelines kept for the next run: the default
             // handler ends the process (a console's close gives 5 s).
             larp_gpu::pipeline::save_pipeline_cache();
+            larp_core::logging::flush();
         }
         0 // FALSE: continue to default handler after pads are released.
     }
@@ -208,9 +209,51 @@ const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
-/// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+/// Readings kept per device for next/previous lookups: a quarter of a
+/// second of them at the shortest time between polls ([`poll_every`]), as
+/// 32 were at the 8 ms of before 1.3.58.
+const HISTORY: usize = 128;
+/// The time between two settings of the pads' motors.
+const RUMBLE_EVERY: Duration = Duration::from_millis(8);
+/// The time between two readings of the host's input when
+/// `LARP_INPUT_POLL_MS` is unset, in ms.
+const POLL_MS: u64 = 2;
+
+/// The time between two readings of the host's input for a value of
+/// `LARP_INPUT_POLL_MS`: 1 to 8 ms, [`POLL_MS`] when unset or not a number.
+///
+/// The title takes the newest reading once an update. Until 1.3.58 a
+/// reading was made every 8 ms, so what the title got was up to 8 ms old
+/// and 4 ms on average, though the thread that owns the pads (`sdl`) has
+/// their state every 1 ms and a poll only copies it. Microsoft's GameInput,
+/// which this stands in for, hands out a reading as it comes from the
+/// device. At 2 ms a reading is 1 ms old on average.
+fn poll_every_for(value: Option<&str>) -> Duration {
+    Duration::from_millis(value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(POLL_MS, |ms| ms.clamp(1, 8)))
+}
+
+fn poll_every() -> Duration {
+    static EVERY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = poll_every_for(std::env::var("LARP_INPUT_POLL_MS").ok().as_deref());
+        tracing::info!(ms = every.as_millis() as u64, "input: the host's pads and keys are read this often (LARP_INPUT_POLL_MS, 1 to 8; 8 as before 1.3.58)");
+        every
+    })
+}
+
+#[cfg(test)]
+mod poll_every_tests {
+    use super::{Duration, poll_every_for};
+
+    #[test]
+    fn the_time_between_polls_is_2_ms_or_what_is_asked_within_1_to_8() {
+        assert_eq!(poll_every_for(None), Duration::from_millis(2));
+        assert_eq!(poll_every_for(Some("x")), Duration::from_millis(2));
+        assert_eq!(poll_every_for(Some(" 8 ")), Duration::from_millis(8));
+        assert_eq!(poll_every_for(Some("0")), Duration::from_millis(1));
+        assert_eq!(poll_every_for(Some("100")), Duration::from_millis(8));
+    }
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -336,7 +379,8 @@ impl PadActivity {
 static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+    // Nor does the mouse move anything in a run that gets button A alone.
+    script::ONLY_A.get().is_none() && ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
 /// Whether keyboard/mouse drives now (no pad press in the last 300 ms in
@@ -973,15 +1017,16 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            let every = poll_every();
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(every);
                 hub.poll();
             }
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(RUMBLE_EVERY);
                 hub.rumble();
             }
         });
@@ -1177,6 +1222,14 @@ fn host() -> Box<dyn Source> {
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+
+/// From now on the title gets no input but button A on pad slot 0, down
+/// while `a_down` says so at a poll: no pad, key or mouse button of the
+/// host's (a benchmark run). To be called before the title runs; the first
+/// caller wins.
+pub fn only_a(a_down: fn() -> bool) {
+    let _ = script::ONLY_A.set(a_down);
+}
 
 type This = *const Object;
 type Out = *mut *const c_void;

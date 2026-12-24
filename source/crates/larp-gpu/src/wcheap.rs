@@ -291,6 +291,8 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
 /// still registered over its memory whose release was not seen are let
 /// go. Whether it is of the class and at the buffer's memory.
 fn object_created(resource: &Resource) -> bool {
+    // (A buffer kept past its release for a list written down goes first.)
+    crate::list::made_anew(resource.memory as u64, || resource.len as u64);
     let Some(mut c) = CREATING.with(Cell::get) else { return false };
     let object = match OBJECT.with(|o| o.borrow_mut().take()) {
         Some(object) => {
@@ -411,6 +413,8 @@ pub fn created_borrowed(resource: Resource) {
         return;
     }
     let Some(c) = CREATING.with(Cell::get) else { return };
+    // (As in [`object_created`]; below it would pass for a live owner.)
+    crate::list::made_anew(start as u64, || len as u64);
     let decided = if c.registered.is_some() {
         Err(Out::Api)
     } else {
@@ -445,6 +449,31 @@ pub fn created_borrowed(resource: Resource) {
     }
 }
 
+/// The buffer object `object` is released: its entries go, with its copy.
+/// While a list written down is not translated (`crate::list`) they stay
+/// until it is: it may name the buffer by its address.
+fn object_goes(object: std::sync::Arc<crate::bufobj::Object>) {
+    if !crate::list::releases_wait() {
+        crate::shadow::let_go_object(&object);
+        return;
+    }
+    let (at, len) = (object.start as u64, object.len as u64);
+    crate::list::keep_back_till(crate::list::Kept::Buffers, at, len, move || crate::shadow::let_go_object(&object));
+}
+
+/// The same for the taken buffer or readback object at `start`, with the
+/// copies [`crate::shadow::before_release`] gave (none: nothing to keep).
+fn taken_goes(start: usize, copies: &[std::sync::Arc<crate::shadow::Shadow>]) {
+    let at = start as u64;
+    if copies.is_empty() {
+        crate::shadow::let_go_taken(at);
+        return;
+    }
+    let copies = copies.to_vec();
+    let len = copies.iter().map(|c| c.left(at)).max().unwrap_or(1);
+    crate::list::keep_back_till(crate::list::Kept::Buffers, at, len, move || crate::shadow::let_go_kept(at, &copies));
+}
+
 /// Whether the releases of buffers on borrowed memory are seen
 /// ([`buffer_releasing`]): without them none is registered.
 static BORROWED_RELEASES: AtomicBool = AtomicBool::new(false);
@@ -461,8 +490,11 @@ pub fn buffer_releasing(resource: Resource) {
     if resource.memory == 0 || resource.mem_flags & 4 != 0 {
         return;
     }
+    if crate::list::releases_wait() && crate::bufobj::at(resource.memory).is_some() {
+        crate::shadow::before_release(resource.memory as u64);
+    }
     if let Some(object) = crate::bufobj::released_borrowed(resource.memory) {
-        crate::shadow::let_go_object(&object);
+        object_goes(object);
     }
     #[cfg(feature = "diagnostics")]
     crate::bufobj::seen::gone(resource.memory, true);
@@ -932,15 +964,16 @@ pub fn released(memory: usize, cpu_kind: u8) {
     }
     // A buffer object of `crate::bufobj` (either heap, in the class or
     // not): its entry goes, however it was registered.
+    let copies = if crate::list::releases_wait() { crate::shadow::before_release(memory as u64) } else { Vec::new() };
     if let Some(object) = crate::bufobj::released(memory) {
-        crate::shadow::let_go_object(&object);
+        object_goes(object);
     }
     #[cfg(feature = "diagnostics")]
     crate::bufobj::seen::gone(memory, false);
     // A readback object (either heap): no longer the GPU's.
     if crate::copyback::readbacks::released(memory) {
         crate::regions::untake(memory);
-        crate::shadow::let_go_taken(memory as u64);
+        taken_goes(memory, &copies);
         if registry_on() {
             registry().remove(&memory);
         }
@@ -950,7 +983,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
         return;
     }
     if crate::regions::untake(memory) {
-        crate::shadow::let_go_taken(memory as u64);
+        taken_goes(memory, &copies);
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
     }

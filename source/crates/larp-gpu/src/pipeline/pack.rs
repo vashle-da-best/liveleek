@@ -72,7 +72,13 @@ pub(super) fn translator_stamp() -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         hash.update(b"LARP-TRANSLATION-PACK");
         hash.update(&ENCODING_VERSION.to_le_bytes());
+        // (Makes the host first, which knows whether the card has ray queries.)
         hash.update(crate::shader_cache::build());
+        // Without ray queries (`LARP_NO_RT=1`, `LARP_RT=0`, a card below tier 1.1) a
+        // traversal instruction is translated as a miss (`larp_shader::emit::set_host_queries`).
+        if !crate::rt::host_queries() {
+            hash.update(b"no host ray queries");
+        }
         hash.update(&[u8::from(cfg!(feature = "diagnostics"))]);
         for source in larp_shader::pack_rule_sources().chain([include_str!("../pipeline.rs")]) {
             hash_source(&mut hash, source);
@@ -299,6 +305,26 @@ impl MappedPack {
         }
         decode_translated(payload)
     }
+
+    /// The host code alone of the program's own translation, its payload
+    /// checked against its digest as [`MappedPack::get`] checks it.
+    fn code(&self, full_hash: &[u8; 32]) -> Option<&[u8]> {
+        let (payload, digest) = self.find(full_hash, false)?;
+        if blake3::hash(payload).as_bytes()[..16] != digest {
+            return None;
+        }
+        payload_code(payload)
+    }
+}
+
+/// The host code in an encoded translation: [`encode_translated`] writes it
+/// first, behind the encoding's version, the stage and its length.
+fn payload_code(payload: &[u8]) -> Option<&[u8]> {
+    let word = |at: usize| Some(u32::from_le_bytes(payload.get(at..at + 4)?.try_into().ok()?));
+    if word(0)? != ENCODING_VERSION {
+        return None;
+    }
+    payload.get(12..)?.get(..word(8)? as usize)
 }
 
 struct PackStore {
@@ -352,6 +378,50 @@ impl PackStore {
         self.ensure_loaded();
         let mapped = self.mapped.read().unwrap_or_else(|e| e.into_inner());
         mapped.as_ref()?.get(full_hash, quad_masked)
+    }
+
+    /// Whether the pack on disk, as mapped now, has the program's own
+    /// translation in its index. Not what only waits for the next write
+    /// (`pending`): that is no way back yet.
+    fn on_disk(&self, full_hash: &[u8; 32]) -> bool {
+        if self.active().is_none() {
+            return false;
+        }
+        self.ensure_loaded();
+        let mapped = self.mapped.read().unwrap_or_else(|e| e.into_inner());
+        mapped.as_ref().is_some_and(|pack| pack.find(full_hash, false).is_some())
+    }
+
+    /// Whether the pack on disk, as mapped now, gives back exactly `code`
+    /// for the program's own translation: the payload passes its digest and
+    /// holds these bytes. What only waits for the next write is no way back
+    /// yet, and neither is an entry that holds other code (a spoiled one,
+    /// its fresh translation still waiting for that write).
+    fn holds_code(&self, full_hash: &[u8; 32], code: &[u8]) -> bool {
+        if self.active().is_none() {
+            return false;
+        }
+        self.ensure_loaded();
+        let mapped = self.mapped.read().unwrap_or_else(|e| e.into_inner());
+        mapped.as_ref().and_then(|pack| pack.code(full_hash)) == Some(code)
+    }
+
+    /// The host code of the program's own translation, copied from the pack
+    /// on disk ([`MappedPack::code`]).
+    fn code(&self, full_hash: &[u8; 32]) -> Option<Vec<u8>> {
+        let (dir, stamp) = self.active()?;
+        self.ensure_loaded();
+        if let Some(pack) = self.mapped.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(pack.code(full_hash)?.to_vec());
+        }
+        // No view of the pack: a write that could not map the file again
+        // leaves none (`flush`). It is mapped again for this, since code
+        // that was let go is nowhere else.
+        let mut mapped = self.mapped.write().unwrap_or_else(|e| e.into_inner());
+        if mapped.is_none() {
+            *mapped = MappedPack::open(&dir.join(PACK_FILE), stamp);
+        }
+        Some(mapped.as_ref()?.code(full_hash)?.to_vec())
     }
 
     fn put(&self, full_hash: [u8; 32], quad_masked: bool, translated: &Translated) {
@@ -557,10 +627,40 @@ pub(crate) fn put(full_hash: [u8; 32], quad_masked: bool, translated: &Translate
     }
 }
 
+/// Whether the pack on disk holds the program's own translation, by its
+/// index alone: such a program is translated without its container being
+/// read, so the container's bytes need not wait in memory for it
+/// (`super::bytes::release`). (A payload that then fails its digest is
+/// translated from the container after all, read back from the store.)
+pub(crate) fn holds(full_hash: &[u8; 32]) -> bool {
+    global_store().is_some_and(|store| store.on_disk(full_hash))
+}
+
 pub(crate) fn flush() {
     if let Some(store) = global_store() {
         store.flush();
+        // What the write put on disk is a way back from here on: compute
+        // programs that waited for it let their host code go.
+        super::bytes::pack_written();
     }
+}
+
+/// Whether translations are kept in a pack this run (a cache folder, and
+/// `LARP_SHADER_PACK` not off): without one nothing gives host code back.
+pub(crate) fn active() -> bool {
+    global_store().is_some()
+}
+
+/// Whether the pack on disk gives back exactly `code` for the program's own
+/// translation (`PackStore::holds_code`).
+pub(crate) fn holds_code(full_hash: &[u8; 32], code: &[u8]) -> bool {
+    global_store().is_some_and(|store| store.holds_code(full_hash, code))
+}
+
+/// The host code of the program's own translation, from the pack
+/// (`PackStore::code`).
+pub(crate) fn code(full_hash: &[u8; 32]) -> Option<Vec<u8>> {
+    global_store()?.code(full_hash)
 }
 
 pub(crate) fn flush_soon() {
@@ -596,6 +696,108 @@ pub(crate) fn flush_soon() {
     if let Some(tx) = sender {
         let _ = tx.try_send(());
     }
+}
+
+/// What the shader table holds in memory, counted by one walk of it
+/// ([`census`]): the sums are exact, where the counters they replace
+/// (`super::kept`) left out the variants and never went down, and they
+/// follow what is let go (`super::bytes`).
+///
+/// A pair is a count and its bytes. A pair of pairs is the compute programs'
+/// and then the others' ("graphics": vertex, pixel and mesh).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Census {
+    /// The console containers seen, and their bytes.
+    pub(crate) containers: [u64; 2],
+    /// Those whose bytes are in memory now, and those bytes: the others'
+    /// were let go (`super::bytes`).
+    pub(crate) held: [u64; 2],
+    /// Those the store on disk is known to hold.
+    pub(crate) placed: u64,
+    /// The programs' own translations whose host code is in memory, and
+    /// that code.
+    pub(crate) main: [[u64; 2]; 2],
+    /// Compute programs' own translations whose host code was let go, and
+    /// its bytes (`super::bytes::Code`): the pack on disk gives it back.
+    pub(crate) let_go: [u64; 2],
+    /// Quad mask variants (`Shader::quad_translated`).
+    pub(crate) quad: [[u64; 2]; 2],
+    /// The translations that read through the lists (`Shader::lists_translated`).
+    pub(crate) lists: [[u64; 2]; 2],
+    /// The host code of the largest translation in memory, variants included.
+    pub(crate) largest: u64,
+    /// Translations encoded a second time for the pack's next write
+    /// (`PackStore::pending`), and those bytes.
+    pub(crate) pending: [u64; 2],
+}
+
+impl Census {
+    /// Counts `shaders`. It reads lengths only, and waits for no translation.
+    fn of<'a>(shaders: impl Iterator<Item = &'a super::Shader>) -> Census {
+        let mut census = Census::default();
+        for shader in shaders {
+            let len = shader.original.len() as u64;
+            census.containers[0] += 1;
+            census.containers[1] += len;
+            if shader.original.in_memory().is_some() {
+                census.held[0] += 1;
+                census.held[1] += len;
+            }
+            census.placed += u64::from(shader.original.place().is_some());
+            let kind = usize::from(shader.stage != "compute");
+            let cells = [
+                (&shader.translated, &mut census.main),
+                (&shader.quad, &mut census.quad),
+                (&shader.lists, &mut census.lists),
+            ];
+            for (cell, sums) in cells {
+                // A translation being made now is counted by the next walk.
+                let Some(Some(translated)) = cell.get() else { continue };
+                let (in_memory, code) = translated.code_sizes();
+                if !in_memory {
+                    census.let_go[0] += 1;
+                    census.let_go[1] += code;
+                    continue;
+                }
+                sums[kind][0] += 1;
+                sums[kind][1] += code;
+                census.largest = census.largest.max(code);
+            }
+        }
+        census
+    }
+}
+
+/// Whether a walk is due at `now_ms`, and if so not again for a minute. The
+/// caller's own clock reading, so that a caller on the same minute's beat
+/// (`crate::shadow::memory_line`) is never a moment early.
+fn census_due(next: &AtomicU64, now_ms: u64) -> bool {
+    const EVERY_MS: u64 = 60_000;
+    let at = next.load(Ordering::Relaxed);
+    now_ms >= at && next.compare_exchange(at, now_ms + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// The shader table counted, for the minute's memory line; `None` when a
+/// walk ran less than a minute before `now_ms` (the caller's clock).
+///
+/// The table's lock is held only to copy its references out: every creation
+/// call of the title takes it (`super::shader_hashed`), and the walk reads
+/// some 19,000 entries.
+pub(crate) fn census(now_ms: u64) -> Option<Census> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if !census_due(&NEXT, now_ms) {
+        return None;
+    }
+    let shaders: Vec<Arc<super::Shader>> = {
+        let table = super::SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        table.as_ref().map(|shaders| shaders.values().cloned().collect()).unwrap_or_default()
+    };
+    let mut census = Census::of(shaders.iter().map(|shader| &**shader));
+    if let Some(store) = global_store() {
+        let pending = store.pending.read().unwrap_or_else(|e| e.into_inner());
+        census.pending = [pending.len() as u64, pending.values().map(|bytes| bytes.len() as u64).sum()];
+    }
+    Some(census)
 }
 
 fn encode_root(r: RootType, out: &mut Vec<u8>) {
@@ -947,6 +1149,7 @@ fn decode_translated(bytes: &[u8]) -> Option<Translated> {
         resource_heap,
         omm_meta: OnceLock::new(),
         plan: OnceLock::new(),
+        code: Default::default(),
     })
 }
 
@@ -1051,6 +1254,7 @@ mod tests {
             resource_heap: true,
             omm_meta: OnceLock::new(),
             plan: OnceLock::new(),
+            code: Default::default(),
         }
     }
 
@@ -1240,5 +1444,273 @@ mod tests {
         assert!(disabled.get(&hash, false).is_none());
         disabled.flush();
         assert!(!scratch.0.join(PACK_FILE).exists());
+    }
+
+    /// A container of `len` bytes in the shader table, its content its own.
+    fn table_shader(stage: &'static str, tag: &str, len: usize) -> Arc<super::super::Shader> {
+        let mut bytes = format!("pack census test: {tag} ").into_bytes();
+        assert!(bytes.len() <= len);
+        bytes.resize(len, 0x5c);
+        super::super::shader(stage, &bytes)
+    }
+
+    #[test]
+    fn census_sums_are_exact_and_split_by_kind() {
+        let compute = table_shader("compute", "compute", 100);
+        let pixel = table_shader("pixel", "pixel", 200);
+        let vertex = table_shader("vertex", "vertex", 300);
+        let untranslated = table_shader("mesh", "never translated", 400);
+        let refused = table_shader("compute", "does not translate", 500);
+        assert!(compute.translated.set(Some(sample_translated(HwStage::Cs, &[1; 1000]))).is_ok());
+        assert!(compute.lists.set(Some(sample_translated(HwStage::Cs, &[2; 70]))).is_ok());
+        assert!(pixel.translated.set(Some(sample_translated(HwStage::Ps, &[3; 2000]))).is_ok());
+        assert!(pixel.quad.set(Some(sample_translated(HwStage::Ps, &[4; 2500]))).is_ok());
+        assert!(vertex.translated.set(Some(sample_translated(HwStage::Vs, &[5; 30]))).is_ok());
+        assert!(vertex.lists.set(Some(sample_translated(HwStage::Vs, &[6; 40]))).is_ok());
+        assert!(refused.translated.set(None).is_ok());
+
+        let all = [&compute, &pixel, &vertex, &untranslated, &refused];
+        let census = Census::of(all.iter().map(|shader| &***shader));
+        assert_eq!(
+            census,
+            Census {
+                containers: [5, 100 + 200 + 300 + 400 + 500],
+                held: [5, 100 + 200 + 300 + 400 + 500],
+                placed: 0,
+                main: [[1, 1000], [2, 2000 + 30]],
+                let_go: [0, 0],
+                quad: [[0, 0], [1, 2500]],
+                lists: [[1, 70], [1, 40]],
+                largest: 2500,
+                pending: [0, 0],
+            }
+        );
+        assert_eq!(Census::of(std::iter::empty()), Census::default());
+    }
+
+    #[test]
+    fn census_walks_at_most_once_a_minute_by_the_callers_clock() {
+        let next = AtomicU64::new(0);
+        assert!(census_due(&next, 5_000), "the first report walks");
+        assert!(!census_due(&next, 5_001));
+        assert!(!census_due(&next, 64_999));
+        // The caller's next beat is a minute after its last, by the same reading.
+        assert!(census_due(&next, 65_000));
+        assert!(!census_due(&next, 65_000));
+        assert!(census_due(&next, 500_000));
+    }
+
+    /// A compute program's host code goes only once the pack on disk gives
+    /// the same bytes back, and comes back from it unchanged.
+    #[test]
+    fn compute_code_is_let_go_only_after_the_packs_write_and_comes_back_identical() {
+        let scratch = Scratch::new();
+        let stamp = [0x3C; 32];
+        let hash = *blake3::hash(b"let go: compute").as_bytes();
+        let dxil: Vec<u8> = (0..70_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let store = PackStore::new(Some(scratch.0.clone()), Some(stamp), true);
+        let in_pack = |key: &[u8; 32], code: &[u8]| store.holds_code(key, code);
+
+        // As `Shader::translated` does: into the pack's next write, then managed.
+        let mut t = sample_translated(HwStage::Cs, &dxil);
+        store.put(hash, false, &t);
+        super::super::bytes::manage_in("compute", hash, &mut t, true);
+        assert!(t.host.dxil.is_empty(), "moved to where it can be let go");
+        assert_eq!(t.code_sizes(), (true, dxil.len() as u64));
+        assert!(*t.code.get_from(&t.host.dxil, |_| unreachable!("in memory")).unwrap() == *dxil);
+
+        // Before its pipeline exists nothing goes, whatever the pack holds.
+        assert!(t.code.release(|_, _| true));
+        assert_eq!(t.code_sizes(), (true, dxil.len() as u64));
+
+        // The pipeline is made while the pack has the translation only for
+        // its next write: that is no way back, the code stays and waits.
+        assert!(store.code(&hash).is_none() && !store.holds_code(&hash, &dxil));
+        assert!(!t.code.made(in_pack), "waits for the pack's write");
+        assert!(!t.code.release(in_pack));
+        assert_eq!(t.code_sizes(), (true, dxil.len() as u64));
+        // A reader meanwhile shares it, and keeps its share past the letting go.
+        let reader = t.code.get_from(&t.host.dxil, |_| unreachable!("in memory")).unwrap();
+
+        // Written: asked again, as after `flush`, it goes.
+        store.flush();
+        assert!(store.holds_code(&hash, &dxil));
+        assert!(t.code.release(in_pack));
+        assert_eq!(t.code_sizes(), (false, dxil.len() as u64));
+        assert!(*reader == *dxil, "a reader's share outlives the letting go");
+        drop(reader);
+
+        // A second pipeline: brought back from the pack, the same bytes, and
+        // not kept in memory again.
+        let back = t.code.get_from(&t.host.dxil, |key| store.code(key)).expect("the pack gives it back");
+        assert!(*back == *dxil, "other bytes than were let go");
+        assert_eq!(t.code_sizes(), (false, dxil.len() as u64));
+        drop(store);
+        // Also from the pack as another start maps it.
+        let reopened = PackStore::new(Some(scratch.0.clone()), Some(stamp), true);
+        assert!(reopened.code(&hash).as_deref() == Some(&dxil[..]));
+        assert!(*t.code.get_from(&t.host.dxil, |key| reopened.code(key)).unwrap() == *dxil);
+
+        // A pack that no longer has it, or has code of another length: the
+        // reader goes without, it is not handed other bytes.
+        assert!(t.code.get_from(&t.host.dxil, |_| None).is_none());
+        assert!(t.code.get_from(&t.host.dxil, |_| Some(dxil[1..].to_vec())).is_none());
+        let mut changed = dxil.clone();
+        changed[40_000] ^= 1;
+        assert!(t.code.get_from(&t.host.dxil, |_| Some(changed)).is_none(), "other code of the same length");
+
+        // A write that could not map the pack again leaves no view of it:
+        // it is mapped again for code that is nowhere else.
+        *reopened.mapped.write().unwrap() = None;
+        assert!(reopened.get(&hash, false).is_none());
+        assert!(reopened.code(&hash).as_deref() == Some(&dxil[..]));
+        let other = PackStore::new(Some(scratch.0.clone()), Some([0x3D; 32]), true);
+        assert!(other.code(&hash).is_none(), "a pack of another translator is not read");
+    }
+
+    /// What the pack cannot give back is never managed, so it cannot go:
+    /// `keep`, no pack, other stages, replaced programs. And code the pack
+    /// holds differently is never let go.
+    #[test]
+    fn code_the_pack_cannot_give_back_is_never_let_go() {
+        let scratch = Scratch::new();
+        let stamp = [0x4C; 32];
+        let hash = *blake3::hash(b"let go: never").as_bytes();
+        let dxil = b"let go: the translator's code".to_vec();
+        let store = PackStore::new(Some(scratch.0.clone()), Some(stamp), true);
+        let stays = |t: &Translated| {
+            // Nothing was moved, the pipeline's making changes nothing, and a
+            // reader gets the translation's own bytes without asking the pack.
+            assert!(t.host.dxil == dxil);
+            assert!(t.code.made(|_, _| true) && t.code.release(|_, _| true));
+            assert_eq!(t.code_sizes(), (true, dxil.len() as u64));
+            assert!(matches!(
+                t.code.get_from(&t.host.dxil, |_| unreachable!("never asked")),
+                Some(super::super::bytes::Held::Own(code)) if code == &dxil[..]
+            ));
+        };
+
+        // `LARP_SHADER_BYTES=keep`, the pack off, no cache folder.
+        let mut kept = sample_translated(HwStage::Cs, &dxil);
+        super::super::bytes::manage_in("compute", hash, &mut kept, false);
+        stays(&kept);
+        // Graphics stages: their pipelines are made again, linked and rewritten from this.
+        for (name, stage) in [("vertex", HwStage::Vs), ("pixel", HwStage::Ps), ("mesh", HwStage::Ms)] {
+            let mut graphics = sample_translated(stage, &dxil);
+            super::super::bytes::manage_in(name, hash, &mut graphics, true);
+            stays(&graphics);
+        }
+        // A replaced program: the pack holds the translator's code, not the replacement's.
+        let mut replaced = sample_translated(HwStage::Cs, &dxil);
+        replaced.replaced = true;
+        super::super::bytes::manage_in("compute", hash, &mut replaced, true);
+        stays(&replaced);
+
+        // The pack on disk holds other code under this hash, or only the
+        // quad mask variant's: managed, but it stays in memory for the run.
+        let stale = sample_translated(HwStage::Cs, b"let go: what an earlier run stored");
+        let other = *blake3::hash(b"let go: variant only").as_bytes();
+        store.put(hash, false, &stale);
+        store.put(other, true, &sample_translated(HwStage::Cs, &dxil));
+        store.flush();
+        for key in [hash, other] {
+            let mut t = sample_translated(HwStage::Cs, &dxil);
+            super::super::bytes::manage_in("compute", key, &mut t, true);
+            assert!(!t.code.made(|key, code| store.holds_code(key, code)));
+            assert!(!t.code.release(|key, code| store.holds_code(key, code)));
+            assert_eq!(t.code_sizes(), (true, dxil.len() as u64));
+        }
+        // With the pack switched off nothing on disk counts.
+        let off = PackStore::new(Some(scratch.0.clone()), Some(stamp), false);
+        assert!(!off.holds_code(&hash, b"let go: what an earlier run stored") && off.code(&hash).is_none());
+        assert!(store.holds_code(&hash, b"let go: what an earlier run stored"));
+    }
+
+    /// The census follows what is let go.
+    #[test]
+    fn census_counts_let_go_code_and_containers_apart() {
+        let compute = table_shader("compute", "let go, counted", 600);
+        let mut t = sample_translated(HwStage::Cs, &[9; 4000]);
+        super::super::bytes::manage_in("compute", compute.full_hash, &mut t, true);
+        assert!(compute.translated.set(Some(t)).is_ok());
+        let pixel = table_shader("pixel", "kept, counted", 50);
+        assert!(pixel.translated.set(Some(sample_translated(HwStage::Ps, &[8; 70]))).is_ok());
+        let all = [&compute, &pixel];
+        let count = || Census::of(all.iter().map(|shader| &***shader));
+        let before = Census {
+            containers: [2, 650],
+            held: [2, 650],
+            main: [[1, 4000], [1, 70]],
+            largest: 4000,
+            ..Census::default()
+        };
+        assert_eq!(count(), before);
+
+        // The store has the compute program's container and its translation
+        // is decided; its pipeline is made and the pack holds its code.
+        compute.original.stored_at(8);
+        assert!(super::super::bytes::release_in(&compute, true, || false));
+        assert!(compute.translated.get().unwrap().as_ref().unwrap().code.made(|_, _| true));
+        assert_eq!(
+            count(),
+            Census {
+                held: [1, 50],
+                placed: 1,
+                main: [[0, 0], [1, 70]],
+                let_go: [1, 4000],
+                largest: 70,
+                ..before
+            }
+        );
+    }
+    /// A program whose pipeline is made before the pack's write waits for
+    /// that write, and is asked again after it.
+    #[test]
+    fn a_pipeline_made_before_the_packs_write_waits_for_it() {
+        let scratch = Scratch::new();
+        let store = PackStore::new(Some(scratch.0.clone()), Some([0x5C; 32]), true);
+        let in_pack = |key: &[u8; 32], code: &[u8]| store.holds_code(key, code);
+        let waiting = Mutex::new(Vec::new());
+        let waits = || waiting.lock().unwrap().len();
+        let dxil = [7u8; 3000];
+
+        let shader = table_shader("compute", "wait: for the write", 64);
+        let mut t = sample_translated(HwStage::Cs, &dxil);
+        store.put(shader.full_hash, false, &t);
+        super::super::bytes::manage_in("compute", shader.full_hash, &mut t, true);
+        assert!(shader.translated.set(Some(t)).is_ok());
+        let in_memory = || shader.translated.get().unwrap().as_ref().unwrap().code_sizes().0;
+
+        // Made while the pack has it only for its next write: it waits, once.
+        super::super::bytes::pipeline_made_in(&shader, &waiting, in_pack);
+        super::super::bytes::pipeline_made_in(&shader, &waiting, in_pack);
+        assert!(in_memory() && waits() == 1);
+        // Asked with the pack unchanged (a write that failed): it still waits.
+        super::super::bytes::pack_written_in(&waiting, in_pack);
+        assert!(in_memory() && waits() == 1);
+        // Written: it goes, and no longer waits.
+        store.flush();
+        super::super::bytes::pack_written_in(&waiting, in_pack);
+        assert!(!in_memory() && waits() == 0);
+
+        // One the pack on disk has already goes when its pipeline is made.
+        let later = table_shader("compute", "wait: already written", 64);
+        let mut t = sample_translated(HwStage::Cs, &dxil);
+        let reader = PackStore::new(Some(scratch.0.clone()), Some([0x5C; 32]), true);
+        reader.put(later.full_hash, false, &t);
+        reader.flush();
+        super::super::bytes::manage_in("compute", later.full_hash, &mut t, true);
+        assert!(later.translated.set(Some(t)).is_ok());
+        super::super::bytes::pipeline_made_in(&later, &waiting, |key, code| reader.holds_code(key, code));
+        assert!(!later.translated.get().unwrap().as_ref().unwrap().code_sizes().0 && waits() == 0);
+
+        // Nothing waits for a program with no translation, or with code that is not managed.
+        let none = table_shader("compute", "wait: does not translate", 64);
+        assert!(none.translated.set(None).is_ok());
+        super::super::bytes::pipeline_made_in(&none, &waiting, |_, _| false);
+        let kept = table_shader("compute", "wait: kept", 64);
+        assert!(kept.translated.set(Some(sample_translated(HwStage::Cs, &dxil))).is_ok());
+        super::super::bytes::pipeline_made_in(&kept, &waiting, |_, _| false);
+        assert!(waits() == 0 && kept.translated.get().unwrap().as_ref().unwrap().code_sizes() == (true, 3000));
     }
 }

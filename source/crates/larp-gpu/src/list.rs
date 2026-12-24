@@ -206,6 +206,20 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     with_state_raw(this, true, f);
 }
 
+/// [`with_state`] for work of the layer's that a hooked call of the title's
+/// puts into its list (an upscaler): counted as from outside the stream.
+pub(crate) fn with_state_outside(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    crate::listcount::add(crate::listcount::N::Outside, 1);
+    with_state(this, f);
+}
+
+/// Whether a title list that is only written down (`LARP_DEFER_LISTS`, or the
+/// lighting's with `LARP_SUBRENDER_SPLIT`) is not translated to its end: what
+/// it says may be read long after.
+pub(crate) fn deferred() -> bool {
+    thin::unfinished()
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -273,6 +287,7 @@ pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
+    crate::listcount::add(crate::listcount::N::Outside, 1);
     // A title list written down (its table is not one of the two below): the list of ours.
     let this = if this.is_null() { this } else { thin::for_external(this) };
     if this.is_null() {
@@ -1042,7 +1057,11 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
-    if thin::on() {
+    if thin::split::writes() {
+        // (Open from its making: recorded at once until its first reset.)
+        thin::split::count(thin::split::N::Made, 1);
+    }
+    if thin::all() {
         let mut list = boxed(kind, pipeline, Made::Front);
         list.thin.begin(kind, pipeline);
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
@@ -1067,14 +1086,20 @@ fn back_list_boxed(kind: u32) -> Box<List> {
     boxed(kind, std::ptr::null(), Made::Back)
 }
 
+/// A title list's function table; `written`: of one whose calls are written
+/// down.
+fn functions(written: bool) -> &'static Table<160> {
+    match (crate::device::newer(), written) {
+        (true, false) => &NEWER_LIST_FUNCTIONS,
+        (false, false) => &LIST_FUNCTIONS,
+        (true, true) => &NEWER_THIN_FUNCTIONS,
+        (false, true) => &THIN_FUNCTIONS,
+    }
+}
+
 fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
     Box::new(List {
-        object: match (crate::device::newer(), made == Made::Front) {
-            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
-            (false, false) => Object::new(&LIST_FUNCTIONS),
-            (true, true) => Object::new(&NEWER_THIN_FUNCTIONS),
-            (false, true) => Object::new(&THIN_FUNCTIONS),
-        },
+        object: Object::new(functions(made == Made::Front)),
         kind,
         put: [0; 5],
         reserved: [0; 64],
@@ -1141,13 +1166,89 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
+/// The title's reset, by either table: whether the recording it begins is
+/// written down ([`thin`]) or made at once is chosen here, for this one.
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+    let was = thin::is_front(this);
+    // (With `LARP_DEFER_LISTS` a title's list is written down for good.)
+    let all = was && thin::all();
+    if !allocator.is_null() && (all || thin::split::writes()) {
+        crate::listcount::add(crate::listcount::N::Opened, 1);
+        if !all {
+            cleared(this);
+        }
+        // SAFETY: the title passes one of our lists, which the thread that
+        // resets it has alone; it reads the table again for its next call.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if !was {
+            list.object.set_table(functions(true));
+        }
+        list.thin.begin(list.kind, pipeline);
+        return S_OK;
+    }
+    if was && !allocator.is_null() {
+        // SAFETY: as above.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.thin.end();
+        list.object.set_table(functions(false));
+    }
+    open(this, allocator, pipeline)
+}
+
+/// Begins a recording on `this`: one of the title's made at once, or one of
+/// ours ([`thin`]).
+fn open(this: This, allocator: This, pipeline: This) -> HRESULT {
+    #[cfg(test)]
+    if let Some(opened) = thin::split::OPENED.get() {
+        opened(this);
+        return S_OK;
+    }
+    crate::listcount::add(crate::listcount::N::Opened, 1);
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    let _zone = larp_tracy::zone!("list: reset");
+    cleared(this);
+    {
+        // SAFETY: one of our lists, which nobody else uses in its reset.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if list.host.is_none() {
+            list.host = spare_list();
+        }
+    }
+    with_state_raw(this, false, |host, state| {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+        host.reset();
+        crate::cardzones::own(host, crate::cardzones::START);
+        state.reset(pipeline);
+    });
+    S_OK
+}
+
+/// The title's list that `this`, one of ours, was made from ends without a
+/// close, and its next one, begun with `pipeline`, goes on in the same host
+/// list ([`thin::split::join`]): the title's calls find what [`open`] would
+/// have given them. What a submission asks of the whole (waits, parts, pipeline
+/// syncs, upload memory) adds up, as within one list.
+fn seam(this: This, pipeline: This) {
+    // SAFETY: one of ours, which this thread alone records into.
+    let list = unsafe { &*this.cast::<List>() };
+    let Some(host) = list.host.as_ref() else { return };
+    {
+        let mut events = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in events.names.drain(..) {
+            host.pix_end_event();
+        }
+        events.overflow = 0;
+    }
+    host.seam();
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).seam(host, pipeline);
+}
+
+/// What the recording before left on list `this` goes, at its reset.
+fn cleared(this: This) {
     larp_tracy::title_thread_name("title: records lists");
     recording_priority();
-    let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
@@ -1161,9 +1262,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
-        if list.host.is_none() {
-            list.host = spare_list();
-        }
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1172,13 +1270,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    with_state_raw(this, false, |host, state| {
-        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.reset();
-        crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
-    });
-    S_OK
 }
 
 /// The title's recording threads (`LARP_OPT_RECORD_PRIORITY`, opt-in): a
@@ -1429,12 +1520,14 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    crate::listcount::add(crate::listcount::N::BarrierCalls, 1);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        crate::listcount::add(crate::listcount::N::Barriers, barriers.len() as u64);
         thread_local! {
             static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
                 Default::default();
@@ -1536,6 +1629,19 @@ fn pooled_copy_buffer(
 }
 
 fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
+    copy_owned_from(list, dst, src, len, None)
+}
+
+/// [`copy_owned`]; with `source`, a buffer object's copy taken when the title
+/// made the call ([`thin`]): the bytes are read there, whatever lies at `src`
+/// by now.
+fn copy_owned_from(
+    list: &crate::host::HostList,
+    dst: u64,
+    src: u64,
+    len: u64,
+    source: Option<&std::sync::Arc<crate::shadow::Shadow>>,
+) -> bool {
     let n = len as usize;
     // A buffer object of the class as the destination leaves it first: the
     // copy then finds its mirrored copy.
@@ -1551,7 +1657,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         || crate::heapfeed::holds(src, len)
         || crate::pieces::holds(dst, len)
         || crate::pieces::holds(src, len);
-    if len == 0 || !(owned_side || crate::bufobj::in_one(src as usize, n)) {
+    if len == 0 || !(owned_side || source.is_some() || crate::bufobj::in_one(src as usize, n)) {
         // Partly over a taken buffer (`crate::wcheap`): made in title
         // memory, whose bytes there are not the GPU's (counted).
         if len > 0 && (crate::regions::touches_taken(dst as usize, n) || crate::regions::touches_taken(src as usize, n)) {
@@ -1560,7 +1666,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         return false;
     }
     let (Some(from), Some(to), Some(host)) =
-        (crate::shadow::find(src, len), crate::shadow::find(dst, len), crate::host::host())
+        (source.cloned().or_else(|| crate::shadow::find(src, len)), crate::shadow::find(dst, len), crate::host::host())
     else {
         // Only a buffer object's source: done in title memory, which holds
         // its bytes.
@@ -1652,6 +1758,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    crate::listcount::add(crate::listcount::N::Copies, 1);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1660,6 +1767,51 @@ extern "system" fn copy_buffer_region(
         && !copy_owned(list, to as u64, from as u64, len)
     {
         list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+    }
+}
+
+/// Which call made a copy whose source was taken then ([`copy_taken`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub(crate) enum Copied {
+    Region = 0,
+    Resource = 1,
+    Memory = 2,
+}
+
+impl Copied {
+    fn from_word(word: u64) -> Self {
+        match word {
+            0 => Copied::Region,
+            1 => Copied::Resource,
+            _ => Copied::Memory,
+        }
+    }
+}
+
+/// A copy of the title's between buffers that was written down with the host
+/// copy its source had at the call ([`thin`]), made on `this`, one of ours:
+/// what the call named by `how` does.
+pub(crate) fn copy_taken(
+    this: This,
+    how: Copied,
+    dst: u64,
+    src: u64,
+    len: u64,
+    source: &std::sync::Arc<crate::shadow::Shadow>,
+) {
+    crate::draw::count::event(crate::listcount::N::Copies, 1);
+    let Some(list) = host_list(this) else { return };
+    if how == Copied::Region && crate::rt::size_copied(list, dst as usize, src as usize, len)
+        || copy_owned_from(list, dst, src, len, Some(source))
+    {
+        return;
+    }
+    let (to, from, n) = (dst as *mut u8, src as *const u8, len as usize);
+    match how {
+        Copied::Region => list.defer_copy(to, from, n, crate::host::StepFrom::CopyRegion),
+        Copied::Resource => list.defer_copy(to, from, n, crate::host::StepFrom::CopyResource),
+        Copied::Memory => copy_in_title_memory(list, dst, src, len),
     }
 }
 
@@ -1678,6 +1830,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    crate::listcount::add(crate::listcount::N::Copies, 1);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1737,6 +1890,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    crate::listcount::add(crate::listcount::N::Copies, 1);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -2051,6 +2205,7 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
+    crate::listcount::add(crate::listcount::N::Outside, 1);
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
@@ -2102,6 +2257,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    crate::listcount::add(crate::listcount::N::Copies, 1);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -2168,6 +2324,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    crate::listcount::add(crate::listcount::N::Copies, 1);
     let _zone = larp_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
@@ -2218,6 +2375,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    crate::listcount::add(crate::listcount::N::Copies, 1);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -2263,22 +2421,28 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    crate::listcount::add(crate::listcount::N::Copies, 1);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
         && !copy_owned(list, dst, src, len)
     {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        copy_in_title_memory(list, dst, src, len);
     }
+}
+
+/// The copy of [`copy_memory`], in title memory at `list`'s submission.
+fn copy_in_title_memory(list: &crate::host::HostList, dst: u64, src: u64, len: u64) {
+    let len = len as usize;
+    list.defer(move || {
+        if crate::texture::committed(src as *const u8, len)
+            && crate::texture::committed(dst as *const u8, len)
+        {
+            // SAFETY: both ranges are committed title memory.
+            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+        }
+    });
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.
@@ -2342,6 +2506,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2349,6 +2514,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2375,6 +2541,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2440,9 +2607,13 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    crate::listcount::add(crate::listcount::N::Pipelines, 1);
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state(this, |list, state| {
+        crate::draw::count::pipeline_set(state, list, pipeline);
+        state.set_pipeline(pipeline);
+    });
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2453,6 +2624,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -2463,6 +2635,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2492,6 +2665,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its range, and a root view bound inside it takes the block's bytes
 /// (`crate::draw::State::upload_block`).
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
@@ -2518,6 +2692,23 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
+/// The title's root signatures: ignored as [`ignored_state`] says, and with
+/// `LARP_DRAW_COUNT` counted.
+extern "system" fn compute_signature(this: This, signature: This) {
+    if crate::draw::count::on()
+        && let Some(list) = host_list(this)
+    {
+        crate::draw::count::signature_set(list, 1, signature as usize);
+    }
+}
+extern "system" fn graphics_signature(this: This, signature: This) {
+    if crate::draw::count::on()
+        && let Some(list) = host_list(this)
+    {
+        crate::draw::count::signature_set(list, 0, signature as usize);
+    }
+}
+
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
@@ -2536,6 +2727,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -2543,40 +2735,50 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        crate::listcount::add(crate::listcount::N::Tables, 1);
         let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        crate::listcount::add(crate::listcount::N::Tables, 1);
         let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2585,6 +2787,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2594,6 +2797,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         let _zone = larp_tracy::zone_fine!("list: constants");
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
@@ -2606,6 +2810,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         let _zone = larp_tracy::zone_fine!("list: constants");
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
@@ -2613,12 +2818,14 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
@@ -2643,26 +2850,31 @@ mod state {
     /// their own: bound as the views above, with the size the engine has
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+        crate::listcount::add(crate::listcount::N::Roots, 1);
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
@@ -2673,6 +2885,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
         with_state(this, |_, s| {
             if views.is_null() {
@@ -2691,6 +2904,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        crate::listcount::add(crate::listcount::N::State, 1);
         let _zone = larp_tracy::zone_fine!("list: targets");
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
@@ -2735,6 +2949,7 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        crate::listcount::add(crate::listcount::N::Draws, 1);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2742,18 +2957,21 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        crate::listcount::add(crate::listcount::N::Dispatches, 1);
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+        crate::listcount::add(crate::listcount::N::Dispatches, 1);
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        crate::listcount::add(crate::listcount::N::Draws, 1);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -2772,6 +2990,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        crate::listcount::add(crate::listcount::N::Draws, 1);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -2789,6 +3008,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        crate::listcount::add(crate::listcount::N::Draws, 1);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2823,10 +3043,12 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    count_indirect(signature);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    crate::draw::count::signed(|| host_list(this), args);
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
@@ -2866,6 +3088,15 @@ extern "system" fn execute_indirect(
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );
+    }
+}
+
+/// Counts an indirect call by what its signature makes (`crate::listcount`).
+fn count_indirect(signature: This) {
+    use crate::listcount::{N, add, on};
+    if on() {
+        let dispatch = crate::signature::layout(signature).is_some_and(|(_, args)| matches!(args, [[2 | 105, ..]]));
+        add(if dispatch { N::IndirectDispatches } else { N::IndirectDraws }, 1);
     }
 }
 
@@ -3011,6 +3242,7 @@ extern "system" fn wait_value(
     mask: u32,
     _flags: u32,
 ) {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
 extern "system" fn wait_value64(
@@ -3020,6 +3252,7 @@ extern "system" fn wait_value64(
     reference: u64,
     _flags: u32,
 ) {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     wait_for(this, address, comparison, reference, None);
 }
 
@@ -3029,6 +3262,10 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    crate::listcount::add(crate::listcount::N::BarrierCalls, 1);
+    if crate::listcount::on() || crate::draw::count::on() {
+        crate::listcount::add(crate::listcount::N::Barriers, thin::barriers_in(count, groups));
+    }
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -3053,6 +3290,10 @@ pub(super) fn barrier_groups_batched(
     pending: &mut crate::barriers::Batch,
 ) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
+    if crate::draw::count::on() {
+        crate::draw::count::event(crate::listcount::N::BarrierCalls, 1);
+        crate::draw::count::event(crate::listcount::N::Barriers, thin::barriers_in(count, groups));
+    }
     #[cfg(feature = "diagnostics")]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
@@ -3091,11 +3332,13 @@ pub(super) fn flush_barriers(this: This, pending: &mut crate::barriers::Batch) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    crate::listcount::add(crate::listcount::N::Others, 1);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -3307,8 +3550,8 @@ const METHODS: [(usize, *const ()); 55] = [
     (25, set_pipeline as *const ()),              // 0xc8
     (26, barrier as *const ()),                   // 0xd0
     (32, state::heaps as *const ()),              // 0x100
-    (33, ignored_state as *const ()),             // 0x108 compute root signature
-    (34, ignored_state as *const ()),             // 0x110 graphics root signature
+    (33, compute_signature as *const ()),         // 0x108 compute root signature
+    (34, graphics_signature as *const ()),        // 0x110 graphics root signature
     (35, state::compute_table as *const ()),      // 0x118
     (36, state::graphics_table as *const ()),     // 0x120
     (37, state::compute_constant as *const ()),   // 0x128
@@ -3419,11 +3662,184 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+pub(crate) use thin::translating;
 
-/// Whether list calls are written down and translated by threads of ours
-/// (`LARP_DEFER_LISTS=1`).
+/// Whether some of the title's lists may be written down (`LARP_DEFER_LISTS`,
+/// or the lighting's with `LARP_SUBRENDER_SPLIT`).
 pub(crate) fn thin_on() -> bool {
-    thin::on()
+    thin::any()
+}
+
+/// Whether `LARP_SUBRENDER_SPLIT` asks for the lighting's lists to be written
+/// down: the front end then tells of each recording task ([`split_task`]).
+pub fn split_asked() -> bool {
+    thin::split::asked()
+}
+
+/// A recording thread of the title's begins a task (`lighting`: that one), or
+/// has ended one; `into`: ns since its wave began, 0 if nobody knows.
+pub fn split_task(lighting: bool, into: u64) {
+    thin::split::task(lighting, into);
+}
+
+/// Whether the title's giving back of memory is to be told ([`hold_memory`]:
+/// `LARP_SUBRENDER_HOLD`).
+pub fn hold_asked() -> bool {
+    thin::split::hold_asked()
+}
+
+/// The title gives the memory at `at` back by `free`: held while a list written
+/// down may name what was there, and `free` run later on a thread of the
+/// title's. If it is not to wait, `free` comes back, to be run now.
+pub fn hold_memory<F: FnOnce() + Send + 'static>(at: u64, free: F) -> Result<(), F> {
+    thin::split::hold_memory(at, free)
+}
+
+/// Whether the call being made is of a list of the lighting's that is
+/// translated while one opened before it has not ended (`LARP_SUBRENDER_HELPERS`).
+#[inline]
+pub(crate) fn ahead() -> bool {
+    thin::split::ahead()
+}
+
+/// Stands until it is not ([`ahead`]), for what goes by the lists' order. No
+/// lock of a table or a heap may be held.
+pub(crate) fn in_order(why: Why) {
+    thin::split::in_order(why);
+}
+pub(crate) use thin::split::Why;
+
+/// Whether where a mesh's opacity comes from, as the draw being made finds it,
+/// is told in the lists' order ([`source_taken`]): of the lighting's, two at a time.
+#[inline]
+pub(crate) fn sources_in_line() -> bool {
+    thin::split::in_line()
+}
+
+/// Of such a draw: whether one with its signature was made a short while
+/// before `frame`, in a list before or in its own. If not, it is one from now on.
+/// `again`: its pipeline begins to look again, so only its own list's count.
+pub(crate) fn source_seen(sig: u64, frame: u32, again: bool) -> bool {
+    thin::split::source_seen(sig, frame, again)
+}
+
+/// Such a draw found this.
+pub(crate) fn source_taken(taken: crate::draw::sources::Taken) {
+    thin::split::source(taken);
+}
+
+/// `work`, which records nothing but goes by the lists' order: done here and
+/// now (`false`), or, in a list of the lighting's translated ahead of another,
+/// when those before it have ended (`true`), by whichever thread. The title's
+/// object `reads`, which it reads, stays until then. No lock of a table or a
+/// heap may be held.
+pub(crate) fn later(reads: This, work: impl FnOnce(bool) + Send + 'static) {
+    thin::split::later(reads, work);
+}
+
+/// Whether [`later`] would put work by now. Once it would not, it does not
+/// again in this list.
+pub(crate) fn puts_by() -> bool {
+    thin::split::puts_by()
+}
+
+/// The call being made records what goes by the lists' order, and did not stand
+/// for it ([`in_order`]): counted if a list before has not ended.
+pub(crate) fn order_missed() {
+    thin::split::order_missed();
+}
+
+/// Whether the list being translated has put by a look of `key` ([`later`]);
+/// if it is to be put by now, it has from here on.
+pub(crate) fn looks_again(key: [u64; 4]) -> bool {
+    thin::split::looks_again(key)
+}
+
+/// Whether `LARP_SUBRENDER_SPLIT` is `check`.
+pub(crate) fn split_checked() -> bool {
+    thin::split::on() && thin::split::checked()
+}
+
+/// With `check`: of `n` ray materials a look put by was made of, `changed` read
+/// otherwise when it was made.
+pub(crate) fn records_read_again(n: u64, changed: u64) {
+    thin::split::records_read_again(n, changed);
+}
+
+/// Notes in the lists' order the `len` bytes at `base` that a compute shader of
+/// the call being made writes; false: the caller is to note them itself.
+#[inline]
+pub(crate) fn note_written(base: u64, len: u64, frame: u64) -> bool {
+    thin::split::note(base, len, frame)
+}
+
+/// Whether the lighting's lists alone are written down ([`split_task`]).
+pub(crate) fn split_on() -> bool {
+    thin::split::on()
+}
+
+/// Whether the last release of a resource has to wait ([`keep_back`]).
+#[inline]
+pub(crate) fn releases_wait() -> bool {
+    thin::releases_wait()
+}
+
+/// Keeps the title's last reference to resource `object`, its memory the
+/// `len` bytes at `at`, for the lists written down: a table one of them reads
+/// may name it. `free` gives it back; `leave` takes it out of the tables of
+/// addresses if the memory is used anew before.
+pub(crate) fn keep_back(object: This, at: u64, len: u64, leave: fn(This), free: fn(This) -> u32) {
+    thin::split::keep_back(object, at, len, leave, free);
+}
+
+pub(crate) use thin::split::N as Kept;
+
+/// While [`releases_wait`]: `go`, which takes out the entries of something of
+/// `kind` that the title lets go of by a function of its own, waits for the
+/// lists written down (its memory the `len` bytes at `at`; no length: nothing
+/// finds it by its address).
+pub(crate) fn keep_back_till(kind: Kept, at: u64, len: u64, go: impl FnOnce() + Send + 'static) {
+    thin::split::keep_back_till(kind, at, len, go);
+}
+
+/// While it lives a list written down is unfinished, for this test's thread.
+#[cfg(test)]
+pub(crate) fn unfinished_for_test() -> impl Sized {
+    thin::split::Unfinished::new()
+}
+
+/// Gives back what is kept, as at the title's next list.
+#[cfg(test)]
+pub(crate) fn give_back_for_test() {
+    thin::split::give_back();
+}
+
+/// One of `kind` that was not kept back, or that is counted with its time.
+pub(crate) fn not_kept_back(kind: Kept) {
+    thin::split::event(kind);
+}
+
+/// The title's frame the call being made on this thread belongs to: of a list
+/// written down, the frame it was opened in.
+pub(crate) fn frame_of_call() -> u64 {
+    thin::frame_of_call()
+}
+
+/// Persistent table `i` was written (`crate::tablefill`), in no rewrite if
+/// `outside`.
+pub(crate) fn table_written(i: u32, outside: bool) {
+    thin::split::table_written(i, outside);
+}
+
+/// The title is about to make something of `len` bytes at `at`.
+pub(crate) fn made_anew(at: u64, len: impl FnOnce() -> u64) {
+    thin::split::made_anew(at, len);
+}
+
+/// A recording thread of the title's is about to wait for its task's turn to
+/// be sent (counted if it holds a global table's locks).
+pub fn waits_for_its_turn() {
+    thin::split::waits_for_its_turn();
 }
 
 /// A frame the title presented (`LARP_DEFER_LISTS=auto` chooses who
@@ -3438,11 +3854,19 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+/// The last reference to an object of ours goes on this thread
+/// (`crate::object`): counted.
+pub(crate) fn object_let_go() {
+    crate::listcount::add(crate::listcount::N::LetGo, 1);
+    thin::object_let_go();
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless
 /// lists are written down).
 pub fn thin_drain() -> Option<impl Sized> {
+    crate::listcount::add(crate::listcount::N::Rewrites, 1);
     thin::drain()
 }
 
@@ -3466,7 +3890,7 @@ pub(crate) fn table_writing(i: u32) {
 /// written down, the list of ours they are translated into; for what is
 /// keyed by the list until its submission, `crate::dlssfg`).
 pub(crate) fn submitted_as(this: This) -> This {
-    if thin::on() { thin::submitted_as(this) } else { this }
+    if thin::any() { thin::submitted_as(this) } else { this }
 }
 
 #[cfg(test)]

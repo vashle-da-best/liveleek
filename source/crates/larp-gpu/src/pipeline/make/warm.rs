@@ -16,10 +16,15 @@
 //!     is empty (the title still gets no input);
 //!   - outside the world ([`Phase::Menu`]: the title's draws under
 //!     [`WORLD_DRAWS`] a frame for [`OUT_OF_WORLD_S`] seconds running, a
-//!     menu, pause or loading screen), `LARP_WARM_LATER`
-//!     (default half the makers) handed at a time while the makers' queue
-//!     is empty, no title thread waits and the title is not building its
-//!     render phases;
+//!     menu, pause or loading screen; and all the time from the hold's end to
+//!     the first world, "Press A" and the main menu, where every maker still
+//!     lives), the makers' queue kept at `LARP_WARM_LATER` (default twice the
+//!     live makers) while no title thread waits and the title is not building
+//!     its render phases. When a world comes back, those no maker has taken
+//!     go back to the deferred ([`give_way`]): what still runs then is at most
+//!     one pipeline a live maker (two or four in play), below normal priority;
+//!   - never by a maker at all when it is on disk already under this start's
+//!     warm keys ([`super::stored_unasked`]): passed over, not counted as work;
 //!   - in the world only by `LARP_WARM_LATER_IN_PLAY=<n per second>`
 //!     (default 0: never).
 //!   Flight Z8 (6 Dec) handed them over in play two at a time: worst 1% of
@@ -38,7 +43,7 @@
 //! (`Pending::make`: blob on disk).
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -129,11 +134,12 @@ fn start_s() -> u64 {
     *N.get_or_init(|| env_u64("LARP_WARM_START_S").map_or(0, |n| n.min(1800)))
 }
 
-/// `LARP_WARM_LATER`: handed at once outside the world (default half the makers).
+/// `LARP_WARM_LATER`: how many the makers' queue is kept at outside the world
+/// (default twice the live makers, as [`start_extra`]; 0 makes none later).
 fn later() -> u64 {
     static N: OnceLock<Option<u64>> = OnceLock::new();
-    N.get_or_init(|| env_u64("LARP_WARM_LATER").map(|n| n.min(32)))
-        .unwrap_or_else(|| (super::WORKERS.load(Relaxed) / 2).max(2))
+    N.get_or_init(|| env_u64("LARP_WARM_LATER").map(|n| n.min(64)))
+        .unwrap_or_else(|| (super::live_workers() * 2).max(2))
 }
 
 /// `LARP_WARM_LATER_IN_PLAY`: handed per second in the world (default 0).
@@ -158,9 +164,12 @@ enum Phase {
 
 const PHASES: [&str; 3] = ["start", "menu_loading", "play"];
 
-/// Draws a frame from which the world is taken to be shown, as
-/// `LARP_FIRST_DRAW`'s `arm_by_draws` and the drive bench's mark.
-const WORLD_DRAWS: u64 = 500;
+/// Draws a frame from which the world is taken to be shown. 500, the drive
+/// bench's mark, took a quiet view for a menu: in 25 logs of play the five-second
+/// lines after the first world have up to 150 draws in menus, pauses and loading
+/// (4,748 lines), hardly one between 150 and 250 (3), and views of the world from
+/// 250 up (62 under 500).
+const WORLD_DRAWS: u64 = 200;
 /// Seconds running under [`WORLD_DRAWS`] before the title is taken to be out
 /// of the world (stalled frames never count toward this window).
 const OUT_OF_WORLD_S: u32 = 3;
@@ -169,24 +178,40 @@ const OUT_OF_WORLD_S: u32 = 3;
 static IN_WORLD: AtomicBool = AtomicBool::new(true);
 
 fn phase() -> Phase {
-    if super::HOLD.load(Relaxed) {
+    phase_of(
+        super::HOLD.load(Relaxed),
+        super::before_first_world(),
+        super::AT_PHASES.load(Relaxed),
+        IN_WORLD.load(Relaxed),
+    )
+}
+
+/// `before_world`: the render phases no world is drawn without are not built
+/// yet, so none is on screen however many draws the menu has.
+fn phase_of(hold: bool, before_world: bool, at_phases: bool, in_world: bool) -> Phase {
+    if hold {
         Phase::Start
-    } else if super::AT_PHASES.load(Relaxed) || !IN_WORLD.load(Relaxed) {
+    } else if before_world || at_phases || !in_world {
         Phase::Menu
     } else {
         Phase::Play
     }
 }
 
-/// Samples the title's draws a frame once a second (from the later
-/// makes' thread): in the world at once at a second of [`WORLD_DRAWS`] or
-/// more a frame; out of it after [`OUT_OF_WORLD_S`] seconds running under.
+/// Samples the title's draws a frame (from the later makes' thread): in the
+/// world as soon as [`QUICK_FRAMES`] frames have [`WORLD_DRAWS`] or more on
+/// average, so that the makers are stopped within a few frames; out of it
+/// after [`OUT_OF_WORLD_S`] seconds running under.
 struct WorldSampler {
     at: Instant,
     frame: u64,
     drawn: u64,
     under: u32,
+    /// The frame and the draws at the last quick look.
+    quick: (u64, u64),
 }
+
+const QUICK_FRAMES: u64 = 3;
 
 impl WorldSampler {
     fn new() -> Self {
@@ -195,10 +220,20 @@ impl WorldSampler {
             frame: crate::frame::current(),
             drawn: crate::draw::drawn(),
             under: 0,
+            quick: (crate::frame::current(), crate::draw::drawn()),
         }
     }
 
     fn tick(&mut self) {
+        let now = (crate::frame::current(), crate::draw::drawn());
+        if let Some(world) = quick_look(&mut self.quick, now)
+            && world
+        {
+            self.under = 0;
+            if !IN_WORLD.swap(true, Relaxed) {
+                PHASE_CHANGES.fetch_add(1, Relaxed);
+            }
+        }
         if self.at.elapsed() < Duration::from_secs(1) {
             return;
         }
@@ -224,6 +259,18 @@ impl WorldSampler {
     }
 }
 
+/// Whether the frames since `from` (frame, draws) had a world's draws: `None`
+/// until there are [`QUICK_FRAMES`] of them.
+fn quick_look(from: &mut (u64, u64), now: (u64, u64)) -> Option<bool> {
+    let frames = now.0.saturating_sub(from.0);
+    if frames < QUICK_FRAMES {
+        return None;
+    }
+    let draws = now.1.saturating_sub(from.1);
+    *from = now;
+    Some(draws / frames >= WORLD_DRAWS)
+}
+
 // --- counts ------------------------------------------------------------------
 
 /// Counts: graphics and compute pipelines the warm queued first; deferred
@@ -242,6 +289,18 @@ static ASKED_EARLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static ASKED_EARLY_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static ASKED_EARLY_MOST_US: AtomicU64 = AtomicU64::new(0);
 static PHASE_CHANGES: AtomicU64 = AtomicU64::new(0);
+/// Deferred ones passed over for the library's file ([`super::stored_unasked`]),
+/// and those taken back from the makers' queue ([`give_way`]).
+static ON_DISK: AtomicU64 = AtomicU64::new(0);
+static TAKEN_BACK: AtomicU64 = AtomicU64::new(0);
+/// Handed to the makers and neither made nor taken back.
+static OUT: AtomicU64 = AtomicU64::new(0);
+
+/// See [`OUT`]: of the makers' queue, what the title did not ask for and does
+/// not wait for.
+pub(in crate::pipeline) fn out() -> u64 {
+    OUT.load(Relaxed)
+}
 
 fn sum(a: &[AtomicU64; 3]) -> u64 {
     a.iter().map(|n| n.load(Relaxed)).sum()
@@ -349,7 +408,8 @@ static LATER: Mutex<Later> = Mutex::new(Later {
 });
 
 impl Later {
-    /// Classes the new ones (after the warm, when the drawn set is whole).
+    /// Passes over the new ones that are on disk already, and classes the
+    /// rest (after the warm, when the drawn set is whole).
     fn class_new(&mut self) {
         if self.new.is_empty() {
             return;
@@ -358,6 +418,11 @@ impl Later {
         let empty = Drawn::default();
         let d = d.as_ref().unwrap_or(&empty);
         for p in self.new.drain(..) {
+            if super::stored_unasked(&p) && p.release_unqueued() {
+                super::super::blobs::PASSED_OVER.fetch_add(1, Relaxed);
+                ON_DISK.fetch_add(1, Relaxed);
+                continue;
+            }
             let c = class_of(&p, d);
             CLASSED[c].fetch_add(1, Relaxed);
             self.classed[c].push_back(p);
@@ -398,10 +463,12 @@ pub(in crate::pipeline) fn listed(n: usize) {
 }
 
 /// Whether `p`, about to be queued (`super::queue`), is deferred: never
-/// a compute pipeline, nor one the drawn list names.
+/// a compute pipeline, nor one the drawn list names, nor one marked to be
+/// kept for the world's load (`LARP_KEEP_WORLD_LOAD`), which the world draws
+/// within seconds.
 pub(in crate::pipeline) fn defers(p: &Arc<Pending>) -> bool {
     let mode = mode();
-    if mode == Mode::Off {
+    if mode == Mode::Off || p.world.load(Relaxed) {
         return false;
     }
     let compute = p.computes();
@@ -424,12 +491,15 @@ pub(in crate::pipeline) fn defers(p: &Arc<Pending>) -> bool {
     }
     if !p.deferred.swap(true, Relaxed) {
         DEFERRED.fetch_add(1, Relaxed);
-        if mode == Mode::Used {
-            LATER
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .new
-                .push(p.clone());
+        match mode {
+            Mode::Used => {
+                let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+                later.new.push(p.clone());
+                super::super::library::deferred(later.left() as u64 + out());
+            }
+            // Left to their draws for the whole run: never over.
+            Mode::UsedOnly => super::super::library::deferred(DEFERRED.load(Relaxed)),
+            _ => {}
         }
     }
     matches!(mode, Mode::Used | Mode::UsedOnly)
@@ -456,9 +526,36 @@ pub(in crate::pipeline) fn ask_ended(began: Option<Instant>) {
     ASKED_EARLY_MOST_US.fetch_max(us, Relaxed);
 }
 
+/// `p` left the makers' hands, made by one of them or by the title's thread.
+pub(in crate::pipeline) fn left_makers(p: &Pending) {
+    if p.handed.swap(false, Relaxed) {
+        OUT.fetch_sub(1, Relaxed);
+    }
+}
+
+/// `p`, just marked for the world's load, is the title's own from here, also if
+/// it is with the makers as one for later: waited for, and not taken back
+/// ([`give_way`], which looks under the same lock).
+pub(in crate::pipeline) fn to_title(p: &Pending) {
+    if !p.deferred.load(Relaxed) {
+        return;
+    }
+    let _queue = super::QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.handed.load(Relaxed) {
+        handed_phase(p).store(u8::MAX, Relaxed);
+        left_makers(p);
+    }
+}
+
+/// Those the makers made for later.
+pub(in crate::pipeline) fn made_later() -> u64 {
+    sum(&MADE)
+}
+
 /// A maker made `p` in `took` (`super::workers`): a deferred one handed
 /// later is counted by the phase it is made in.
 pub(in crate::pipeline) fn made_by_worker(p: &Pending, took: Duration) {
+    left_makers(p);
     if !p.deferred.load(Relaxed) || handed_phase(p).load(Relaxed) == u8::MAX {
         return;
     }
@@ -472,6 +569,10 @@ fn hand(n: u64, ph: Phase) -> u64 {
     let mut handed = 0;
     let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
     later.class_new();
+    // Looked at under this lock: [`give_way`] takes it after it is set.
+    if ph != Phase::Start && super::AT_PHASES.load(Relaxed) {
+        return 0;
+    }
     while handed < n {
         let Some(p) = later.pop() else { break };
         if p.made_is_some()
@@ -483,12 +584,82 @@ fn hand(n: u64, ph: Phase) -> u64 {
             continue;
         }
         handed_phase(&p).store(ph as u8, Relaxed);
+        p.handed.store(true, SeqCst);
+        OUT.fetch_add(1, Relaxed);
         super::start(&p, super::QUEUED);
+        if p.world.load(SeqCst) {
+            // The title marked it meanwhile, and found it not handed yet.
+            to_title(&p);
+        }
+        if p.made_is_some() || !super::workers() {
+            // Made here, or by a draw meanwhile, with no maker to say so.
+            left_makers(&p);
+        }
         HANDED[ph as usize].fetch_add(1, Relaxed);
         handed += 1;
     }
     handed
 }
+
+/// A world comes back, or the title is about to wait for its own pipelines:
+/// takes the deferred ones no maker has begun out of the queue again, first in
+/// line for the next time. The makers end what they have.
+pub(in crate::pipeline) fn give_way() {
+    let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+    let back = super::QUEUE.lock().unwrap_or_else(|e| e.into_inner()).take_handed();
+    let n = back.len() as u64;
+    if n == 0 {
+        return;
+    }
+    OUT.fetch_sub(n, Relaxed);
+    super::WAITING.fetch_sub(n, Relaxed);
+    TAKEN_BACK.fetch_add(n, Relaxed);
+    for p in back.into_iter().rev() {
+        handed_phase(&p).store(u8::MAX, Relaxed);
+        later.classed[0].push_front(p);
+    }
+}
+
+/// Least time between two writes of the library's file while deferred ones are
+/// being made: each write is of the whole file (2 GB and 1.2 s with its lock
+/// held on 23 December 2026), and up to 88 pipelines a second keep it changed.
+const FLUSH_EVERY_MS: u64 = 300_000;
+/// Pipelines made since the last write that are worth one by themselves.
+const FLUSH_FROM: u64 = 1024;
+
+/// When a write was last let through while some are left (0: none yet).
+static FLUSHED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the library's file may be written now ([`FLUSH_EVERY_MS`]); always
+/// when none is being made later.
+pub(in crate::pipeline) fn library_flush_due() -> bool {
+    if !OVER.load(Relaxed) || mode() != Mode::Used || !MAKING_LATER.load(Relaxed) {
+        return true;
+    }
+    let now = crate::host::now_ms();
+    let last = FLUSHED_MS.load(Relaxed);
+    if last != 0 && now < last + FLUSH_EVERY_MS {
+        return false;
+    }
+    FLUSHED_MS.compare_exchange(last, now.max(1), Relaxed, Relaxed).is_ok() && last != 0
+}
+
+/// Writes the library's file if [`FLUSH_FROM`] were made later since the last
+/// time and it is due; `now`: due whenever (the title's loading screen, before
+/// a world the run may not leave well).
+pub(in crate::pipeline) fn save_made(now: bool) {
+    static SAVED: AtomicU64 = AtomicU64::new(0);
+    let made = sum(&MADE);
+    if made >= SAVED.load(Relaxed) + FLUSH_FROM && (now || library_flush_due()) {
+        SAVED.store(made, Relaxed);
+        // None in the world's first minutes either.
+        FLUSHED_MS.store(crate::host::now_ms().max(1), Relaxed);
+        super::super::library::flush_soon();
+    }
+}
+
+/// Deferred ones are left, or with the makers.
+static MAKING_LATER: AtomicBool = AtomicBool::new(false);
 
 /// The start's extra time (`LARP_WARM_START_S`), from `super::progress`
 /// while the title is held: `ready` once the warm's own queue has been
@@ -547,37 +718,59 @@ pub(in crate::pipeline) fn warm_over(made: u64) {
 fn later_makes() {
     let mut world = WorldSampler::new();
     let mut said = Instant::now();
-    let mut drained_said = false;
+    // Whether some were left at the last look: true at first, so that a start
+    // that deferred none, or only what is on disk, says so once.
+    let mut open = true;
+    let mut last_phase = Phase::Menu;
     // Hand-outs earned in play (`LARP_WARM_LATER_IN_PLAY`), in quarters.
     let mut tokens = 0u64;
     let rate = in_play_rate();
     loop {
-        std::thread::sleep(Duration::from_millis(250));
+        // Quick while the makers are fed: at 250 ms a queue of twice the makers
+        // would be 88 a second at most, and a world that comes back is seen late.
+        let feeding = open && last_phase == Phase::Menu;
+        std::thread::sleep(Duration::from_millis(if feeding { 25 } else { 250 }));
         world.tick();
         let ph = phase();
         if ph == Phase::Play {
+            if last_phase != Phase::Play {
+                give_way();
+            }
             tokens = (tokens + rate).min(4 * rate.max(1));
         }
-        let quiet = super::WAITING.load(Relaxed) == 0
-            && super::IN_WAIT.load(Relaxed) == 0
+        last_phase = ph;
+        let waiting = super::WAITING.load(Relaxed);
+        let quiet = super::IN_WAIT.load(Relaxed) == 0
             && !super::AT_PHASES.load(Relaxed)
-            && ph != Phase::Start;
+            && (ph == Phase::Menu || (ph == Phase::Play && waiting == 0));
         if quiet {
             let n = match ph {
                 Phase::Play => tokens / 4,
-                _ => later(),
+                _ => later().saturating_sub(waiting),
             };
-            let handed = if n > 0 { hand(n, ph) } else { 0 };
+            // (With none to hand it still passes over what is on disk.)
+            let handed = hand(n, ph);
             if ph == Phase::Play {
                 tokens -= handed * 4;
             }
-            let left = LATER.lock().unwrap_or_else(|e| e.into_inner()).left();
-            if left == 0 && !drained_said {
-                drained_said = true;
-                line("every deferred pipeline handed to the makers", None);
-            } else if left > 0 {
-                drained_said = false;
-            }
+        }
+        let over = {
+            let later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+            let over = later.left() == 0 && out() == 0;
+            MAKING_LATER.store(!over, Relaxed);
+            // Under the lock a new one is deferred under ([`defers`]).
+            super::super::library::deferred(later.left() as u64 + out());
+            over
+        };
+        if over && open {
+            line("every deferred pipeline is made or on disk", None);
+            super::super::library::deferred_over();
+        }
+        open = !over;
+        // Kept also if the run does not end well. Not begun in play: the write
+        // stops every load and store for a second or two (`library::reopens`).
+        if open && ph == Phase::Menu {
+            save_made(false);
         }
         if said.elapsed() >= Duration::from_secs(60) {
             said = Instant::now();
@@ -612,6 +805,9 @@ fn line(at: &str, warm: Option<(f64, u64)>) {
         deferred = DEFERRED.load(Relaxed),
         deferred_by_likelihood = %classed.join(", "),
         deferred_left = left,
+        with_the_makers = out(),
+        already_on_disk = ON_DISK.load(Relaxed),
+        taken_back = TAKEN_BACK.load(Relaxed),
         handed_by_phase = %by_phase(&HANDED, false),
         made_by_phase = %by_phase(&MADE, false),
         maker_ms_by_phase = %by_phase(&MADE_US, true),
@@ -624,9 +820,14 @@ fn line(at: &str, warm: Option<(f64, u64)>) {
         made_in_warm = warm.map_or(0, |w| w.1),
         "warm (LARP_WARM): queued first, deferred (by likelihood), handed and made later by phase (start, menu or \
          loading, play; maker ms), deferred asked for by a draw before made by phase (and what it cost the asking \
-         threads); handed play must stay 0 with LARP_WARM_LATER_IN_PLAY unset (made play only the few handed just before the world came back)"
+         threads); already on disk: passed over without a maker; taken back: out of the queue when a world came back; \
+         handed play must stay 0 with LARP_WARM_LATER_IN_PLAY unset (made play only what a maker had begun before)"
     );
 }
+
+#[cfg(test)]
+#[path = "warm/play.rs"]
+mod play;
 
 #[cfg(test)]
 mod tests {
@@ -638,6 +839,28 @@ mod tests {
         assert_eq!(effective_mode(Mode::UsedOnly, 0), Mode::Report);
         assert_eq!(effective_mode(Mode::Off, 0), Mode::Off);
         assert_eq!(effective_mode(Mode::Used, 1), Mode::Used);
+    }
+
+    #[test]
+    fn no_world_is_on_screen_before_its_render_phases_are_built() {
+        // "Press A" and the main menu, however many draws they have.
+        assert_eq!(phase_of(false, true, false, true), Phase::Menu);
+        assert_eq!(phase_of(true, true, false, true), Phase::Start);
+        assert_eq!(phase_of(false, false, false, true), Phase::Play);
+        assert_eq!(phase_of(false, false, false, false), Phase::Menu);
+        assert_eq!(phase_of(false, false, true, true), Phase::Menu);
+    }
+
+    #[test]
+    fn a_world_is_seen_within_three_frames() {
+        let mut from = (100, 10_000);
+        assert_eq!(quick_look(&mut from, (102, 20_000)), None);
+        assert_eq!(quick_look(&mut from, (103, 10_033)), Some(false));
+        assert_eq!(from, (103, 10_033));
+        assert_eq!(quick_look(&mut from, (106, 10_033 + 3 * WORLD_DRAWS)), Some(true));
+        // A quiet view of the world (`failed-pic-norm1`), and a menu.
+        assert_eq!(quick_look(&mut (0, 0), (3, 3 * 437)), Some(true));
+        assert_eq!(quick_look(&mut (0, 0), (3, 3 * 150)), Some(false));
     }
 
     #[test]

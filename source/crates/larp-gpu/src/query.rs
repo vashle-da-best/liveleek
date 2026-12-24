@@ -348,6 +348,21 @@ impl Queries {
         }
     }
 
+    /// The title's list ends: the open segment does, and queries still open
+    /// get the old answer.
+    fn left_open(&mut self, list: &crate::host::HostList) {
+        self.end_segment(list);
+        list.queries().open.store(false, Ordering::Relaxed);
+        drain_open(&mut self.open, |o| {
+            count(C_OPEN_AT_CLOSE, 1);
+            list.defer_write(
+                o.answers.answer(o.index) as *mut u8,
+                crate::queue::Written::Own(OLD),
+                8,
+            );
+        });
+    }
+
     /// Begins a segment for the open queries, if there are any.
     fn begin_segment(&mut self, list: &crate::host::HostList) {
         if self.open.is_empty() {
@@ -612,6 +627,14 @@ fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
     }
 }
 
+/// The title's list ends here, and `list` goes on with its next one
+/// (`crate::list` `seam`): no query goes on with it.
+pub(crate) fn seam(list: &crate::host::HostList) {
+    if list.queries().open() {
+        list.queries().state().left_open(list);
+    }
+}
+
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
@@ -620,16 +643,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
     if q.used == 0 && q.open.is_empty() {
         return;
     }
-    q.end_segment(list);
-    list.queries().open.store(false, Ordering::Relaxed);
-    drain_open(&mut q.open, |o| {
-        count(C_OPEN_AT_CLOSE, 1);
-        list.defer_write(
-            o.answers.answer(o.index) as *mut u8,
-            crate::queue::Written::Own(OLD),
-            8,
-        );
-    });
+    q.left_open(list);
     let used = q.used;
     for (i, chunk) in q.chunks.iter().enumerate() {
         let from = i as u32 * CHUNK;

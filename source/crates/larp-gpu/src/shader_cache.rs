@@ -85,6 +85,8 @@ pub(crate) fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::host_min_wave().to_le_bytes());
         // And whether RTZ f32-to-f16 conversions use hardware `legacyF32ToF16`.
         hash.update(&[u8::from(larp_shader::emit::host_uses_hw_f16_rtz())]);
+        // Only a device that passed the check at start runs `half` code.
+        hash.update(&[u8::from(larp_shader::emit::native_f16())]);
         // (Lane pairing has waves of 64 made on waves of 32: the host's own
         // width decides more, `host_waves_of_64`.)
         hash.update(&[u8::from(larp_shader::emit::host_waves_of_64())]);
@@ -144,6 +146,34 @@ pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, Str
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// The translation of a stage without the attributes its pipeline's pixel program does not read
+/// (`larp_shader::emit::PixelReads`), from the cache when there is one: an entry for each set
+/// read, beside the program's translation. `lists`: as [`host_shader_with_lists`].
+pub(crate) fn host_shader_linked(
+    container: &[u8],
+    lists: bool,
+    reads: &larp_shader::emit::PixelReads,
+) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| reads.translate(c, lists).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else {
+        return translate(container);
+    };
+    let mut rules = blake3::Hasher::new();
+    rules.update(&larp_shader::emit::rules_for(container));
+    rules.update(&reads.key());
+    rules.update(&[u8::from(lists)]);
+    cached(
+        cache,
+        "shader-linked.dxil",
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        rules.finalize().as_bytes(),
+        container,
+        translate,
+    )
 }
 
 fn translation(

@@ -74,6 +74,37 @@ pub struct Load {
     pub new: &'static [u8],
 }
 
+/// The title's rule that cancels reflection rays by the angle a surface is
+/// seen at (`CS` `03e3e26783a5799b`): with `x` from 0 to 1 by that angle and
+/// two numbers `a` and `b`, a ray's level is three times `(x - a) / (b - a)`
+/// held to 0..1, and a 2x2 pattern keeps four, three, two or one ray of four
+/// by the level. `a` and `b` are the first two floats at `at` in a row for
+/// each quality tier; the title copies the live tier's row to its settings
+/// when it applies them, and from there into the reflection chain's constants
+/// (0xD0, 0xD4) each frame. Nothing else reads them.
+#[derive(Debug, Clone, Copy)]
+pub struct RayCancelling {
+    /// The first tier's pair and the step to the next tier's.
+    pub at: usize,
+    pub stride: usize,
+    /// Each tier's `a`, `b`: low, medium, high, ultra.
+    pub stock: [[f32; 2]; 4],
+    /// The code that makes them mean what is said above: the copy of the
+    /// row, and the two loads that make the constants. Compared, not changed.
+    pub code: &'static [(usize, &'static [u8])],
+}
+
+impl RayCancelling {
+    /// The pair by which every ray is kept, whatever the angle.
+    pub const KEEP: [f32; 2] = [-2.0, -1.0];
+
+    /// A pair's bytes.
+    pub fn bytes([a, b]: [f32; 2]) -> [u8; 8] {
+        let ([a, b, c, d], [e, f, g, h]) = (a.to_le_bytes(), b.to_le_bytes());
+        [a, b, c, d, e, f, g, h]
+    }
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -194,6 +225,13 @@ pub struct WcHeapWrites {
     /// `gbuf_release_parts(parts)`: gives a buffer's memory back (+0x18,
     /// the memory if the buffer owns it, else 0; +0x10 cpu_kind, a byte).
     pub release: Function,
+    /// `xmem_free_gpu_memory(cpu_kind, memory)`: gives memory back, by the
+    /// thread's own context if it lies in the transient pool
+    /// ([`TransientPages`]: a count without a lock, so never on another
+    /// thread or later), else to the write-combined heap (cpu_kind 0 or 1) or
+    /// the plain one, both of which take their own lock. The plain functions
+    /// call it last, for a buffer in `gbuf_release_parts`.
+    pub memory_free: Function,
     /// `gbuf_ring_fill(ring, flags, factory) -> bool` (a byte): makes the
     /// ring's two or three members through `factory->make`, synchronously
     /// on the calling thread; every buffer ring makes its members here,
@@ -405,6 +443,12 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// Offset in the image of the byte the title sets to 1 once it has made
+    /// its render targets for the first time (written only there, at
+    /// `+0x5C060B2`; the reset's rebuild at `+0x25F35A0` returns at once
+    /// while it is 0). A frame reset before that leaves the upscaler's
+    /// object null, and a later callback of the same reset reads through it.
+    pub targets_made: usize,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1382,6 +1426,9 @@ pub struct Hooks {
     /// frame generation draw things twice and break up what the camera
     /// follows. Made nops of its length: the way of a slow turn.
     pub turn_limit: Option<Load>,
+    /// Changed only with `LARP_REFL_KEEP_RAYS=1` (`apps/larp` `hooks.rs`
+    /// `reflection_rays`).
+    pub ray_cancelling: Option<RayCancelling>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1680,6 +1727,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
             rip_relative: &[],
         },
+        memory_free: Function {
+            rva: 0x010_86B0,
+            // Two pushes, the frame's allocation, cpu_kind kept in ebx.
+            entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x89, 0xCB],
+            rip_relative: &[],
+        },
         ring_fill: Function {
             rva: 0x249_59D0,
             // Three pushes.
@@ -1817,6 +1870,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        targets_made: 0x7B9_77B0,
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2130,6 +2184,22 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    ray_cancelling: Some(RayCancelling {
+        at: 0x6B4_D7E0,
+        stride: 0x100,
+        // (Ultra's are equal: the title divides by zero there.)
+        stock: [[0.5, 1.0], [0.75, 1.0], [0.0, 0.25], [1.0, 1.0]],
+        code: &[
+            // vmovaps xmm0, [rcx+80h]; vmovaps [title+0x876E160], xmm0.
+            (
+                0x1EE_D6D3,
+                &[0xC5, 0xF8, 0x28, 0x81, 0x80, 0, 0, 0, 0xC5, 0xF8, 0x29, 0x05, 0x7D, 0x0A, 0x88, 0x06],
+            ),
+            // vmovss xmm1, [title+0x876E160]; vmovss xmm2, [title+0x876E164].
+            (0x358_EB9D, &[0xC5, 0xFA, 0x10, 0x0D, 0xBB, 0xF5, 0x1D, 0x05]),
+            (0x358_EBB7, &[0xC5, 0xFA, 0x10, 0x15, 0xA5, 0xF5, 0x1D, 0x05]),
+        ],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2224,6 +2294,32 @@ mod tests {
 
     /// The turn limit is one `ja rel32` made nops of the same length: the way
     /// of a slow turn, with nothing else in the function moved.
+    #[test]
+    fn the_pair_that_keeps_rays_keeps_them_at_every_angle_and_the_titles_do_not() {
+        let r = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.ray_cancelling)
+            .expect("the build's entry");
+        // As the title makes the constants (0x358_EBD9) and its shader the
+        // level: 3 keeps every ray, 0 one in four.
+        let level = |[a, b]: [f32; 2], x: f32| {
+            let scale = 1.0 / (b - a);
+            ((x * scale - a * scale).clamp(0.0, 1.0) * 3.0) as u32
+        };
+        for x in 0..=100 {
+            assert_eq!(level(RayCancelling::KEEP, x as f32 / 100.0), 3, "{x}");
+        }
+        for tier in &r.stock[..3] {
+            assert_eq!(level(*tier, 0.0), 0, "{tier:?}");
+        }
+        // The loads address the settings the copy fills: (at, length, value).
+        let to = |i: usize, disp: usize| {
+            let (at, code) = r.code[i];
+            let disp4: [u8; 4] = code[disp..disp + 4].try_into().unwrap();
+            at + disp + 4 + i32::from_le_bytes(disp4) as usize
+        };
+        assert_eq!([to(0, 12), to(1, 4), to(2, 4)], [0x876_E160, 0x876_E160, 0x876_E164]);
+    }
+
     #[test]
     fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
         for h in HOOKS {

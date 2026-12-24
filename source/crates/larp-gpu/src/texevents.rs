@@ -3208,7 +3208,7 @@ pub(crate) fn flips_took(_us: u64) {
 /// The title gave the placed chunk `[start, start + len)` (window-B
 /// address) back to the pager (`crate::streamed::released`).
 pub(crate) fn released(start: usize, len: usize) {
-    let _ = release(start as u64, len as u64, RELEASES);
+    by_address(release(start as u64, len as u64, RELEASES));
 }
 
 /// GPU memory `[at, at + len)` of the streaming allocator's arena went
@@ -3217,7 +3217,7 @@ pub(crate) fn released(start: usize, len: usize) {
 /// staged views' entries, then two locks of its own, and calls nothing
 /// else.
 pub fn unmapped(at: usize, len: usize) {
-    let _ = release(at as u64, len as u64, UNMAPS);
+    by_address(release(at as u64, len as u64, UNMAPS));
 }
 
 /// The title is giving the view slot at `handle` back to its pool of
@@ -3392,11 +3392,44 @@ pub(crate) fn freed_held(handle: u64, view: Option<&View>, for_draw: bool) -> bo
     true
 }
 
+/// `gone` textures left by their address, at once: counted if a list written
+/// down may still name them (`crate::list`; not kept, since the title places
+/// others there without telling, and they are few beside the handles').
+fn by_address(gone: u64) {
+    if gone != 0 && crate::list::releases_wait() {
+        crate::list::not_kept_back(crate::list::Kept::ByAddress);
+    }
+}
+
 /// The mip handle `handle` was released (`crate::mips::release`): its
 /// entry leaves, and the slots showing its texture show a released texture
 /// from here on ([`linger`]).
+///
+/// While a list written down is not translated (`crate::list`) the entry
+/// stays until it is, since a table the list reads may name the handle (no
+/// other texture comes by its number). Reads of the texture's memory not
+/// begun are thrown away now all the same: the memory goes.
 pub(crate) fn handle_released(handle: u64) {
-    let _ = release(handle, 1, HANDLE_RELEASES);
+    if !crate::list::releases_wait() {
+        let _ = release(handle, 1, HANDLE_RELEASES);
+        return;
+    }
+    with_queue(|q| drop_uploads(q, handle, handle + 1));
+    crate::list::keep_back_till(crate::list::Kept::Handles, 0, 0, move || {
+        let _ = release(handle, 1, HANDLE_RELEASES);
+    });
+}
+
+/// Before the memory of the textures at `[start, end)` goes: a read of it
+/// that has not ended is thrown away (`read_late`), and none starts.
+fn drop_uploads(q: &mut Queue, start: u64, end: u64) {
+    let mut freed = 0;
+    for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
+        let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
+        freed += bytes;
+        add(DROPPED, 1);
+    }
+    q.bytes = q.bytes.saturating_sub(freed);
 }
 
 /// A live streamed mip handle whose first texture is still being filled.
@@ -3621,15 +3654,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             }
         }
         with_queue(|q| {
-            // Before the memory goes: a read of it that has not ended is
-            // thrown away (`read_late`), and none starts.
-            let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
-                freed += bytes;
-                add(DROPPED, 1);
-            }
-            q.bytes = q.bytes.saturating_sub(freed);
+            drop_uploads(q, start, end);
             q.unbind.extend(unbind);
         });
         gone.len() as u64

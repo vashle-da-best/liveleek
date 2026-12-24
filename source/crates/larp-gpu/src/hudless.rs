@@ -16,6 +16,16 @@
 //! ([`submitted`], from `crate::host`), and the present of its target
 //! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
 //! for it since the target's last present.
+//!
+//! At every output size but 3840x2160 the title is given its switch for an
+//! interface of its own size (`larp-hle`'s `Target::OutputSize`) and is
+//! expected to hand the display two layers: the scene, and the interface over
+//! it (read in the source; no log has shown the count yet). Frame
+//! generation is then given the scene alone and the interface is laid over
+//! each picture shown, so there is nothing to copy. The log says the layers
+//! whenever they change ([`Layers`]), counts such frames apart from the ones
+//! whose interface was not told from the scene, and warns when many of those
+//! come in a row.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -60,6 +70,126 @@ pub(crate) fn wanted() -> bool {
     !OFF.load(Ordering::Relaxed)
         && (crate::dlssfg::generated_each() != 0 || (crate::slfg::live() && crate::dlssfg::asked_count() != 0))
 }
+
+/// How a frame's interface is kept out of the generated pictures, if it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kept {
+    /// A layer of its own, over the scene.
+    OwnLayer,
+    /// A layer of its own, but Streamline is not given the scene without it.
+    NotTagged,
+    /// In the picture; the scene was copied before it was drawn.
+    Copied,
+    /// One layer and no copy: the interface, if one shows, is in the picture.
+    Unknown,
+}
+
+/// Presents in a row with no word of the interface before it is said.
+const UNKNOWN_IN_A_ROW: u32 = 300;
+/// Lines about the layers at most in a run, if they go back and forth.
+const LAYER_LINES: u32 = 12;
+
+/// The layers of the presents with frame generation on, for the log.
+struct Layers {
+    /// The scene's and the interface's size and format, as last said, and
+    /// whether it was [`Kept::NotTagged`].
+    said: Option<(Vec<(u32, u32, i32)>, bool)>,
+    lines: u32,
+    unknown: u32,
+    warned: bool,
+}
+
+/// What there is to say of a present.
+#[derive(PartialEq, Eq, Debug)]
+enum Say {
+    Nothing,
+    Changed,
+    Unknown,
+}
+
+impl Layers {
+    const fn new() -> Self {
+        Layers { said: None, lines: 0, unknown: 0, warned: false }
+    }
+
+    /// A present of `layers` (the scene, then what lies over it).
+    fn seen(&mut self, layers: &[(u32, u32, i32)], interface: Kept) -> Say {
+        self.unknown = if interface == Kept::Unknown { self.unknown + 1 } else { 0 };
+        let not_tagged = interface == Kept::NotTagged;
+        if !self.said.as_ref().is_some_and(|(said, was)| said == layers && *was == not_tagged) && self.lines < LAYER_LINES {
+            self.said = Some((layers.to_vec(), not_tagged));
+            self.lines += 1;
+            return Say::Changed;
+        }
+        if self.unknown == UNKNOWN_IN_A_ROW && !self.warned {
+            self.warned = true;
+            return Say::Unknown;
+        }
+        Say::Nothing
+    }
+}
+
+static LAYERS: Mutex<Layers> = Mutex::new(Layers::new());
+
+/// A present with frame generation on of `layers`: the scene's size and
+/// format, then those of what the title lays over it. `copied`: a copy of
+/// the scene without the interface was found for it. `scene_given`: the
+/// generator gets the scene alone where the interface is a layer of its own
+/// (always the layer's own generators; Streamline's not at every size).
+pub(crate) fn layers(layers: &[(u32, u32, i32)], copied: bool, scene_given: bool) {
+    let interface = kept(layers.len(), copied, scene_given);
+    let mut held = lock(&LAYERS);
+    match held.seen(layers, interface) {
+        Say::Nothing => {}
+        Say::Changed => tracing::info!("frame generation: {}", layers_said(layers, interface)),
+        Say::Unknown => {
+            let drawn = lock(&SEEN);
+            tracing::warn!(
+                pipelines = ?drawn.iter().map(|(_, hashes)| hashes.join(" ")).collect::<Vec<_>>(),
+                "frame generation: {UNKNOWN_IN_A_ROW} frames in a row had one layer and none of the title's known interface \
+                 draws: an interface on the screen is in the pictures frames are generated from, and may smear (said \
+                 once; the pipelines are those that drew into the presented picture)"
+            );
+        }
+    }
+}
+
+/// How the interface of a present of `count` layers is kept out ([`layers`]).
+fn kept(count: usize, copied: bool, scene_given: bool) -> Kept {
+    match (count > 1, copied) {
+        (true, _) if copied || scene_given => Kept::OwnLayer,
+        (true, _) => Kept::NotTagged,
+        (false, true) => Kept::Copied,
+        (false, false) => Kept::Unknown,
+    }
+}
+
+/// The layers in words.
+fn layers_said(layers: &[(u32, u32, i32)], interface: Kept) -> String {
+    let one = |l: &(u32, u32, i32)| format!("{}x{} format {}", l.0, l.1, l.2);
+    match layers {
+        [scene] => format!(
+            "the title gives one layer, {}: its interface is told from the scene only by the draw that puts it there",
+            one(scene)
+        ),
+        [scene, over @ ..] => format!(
+            "the title gives {} layers: the scene, {}, and over it {}: {}",
+            layers.len(),
+            one(scene),
+            over.iter().map(one).collect::<Vec<_>>().join(", "),
+            if interface == Kept::NotTagged {
+                "Streamline is given the finished picture only, so the interface is in what frames are generated from"
+            } else {
+                "frames are generated from the scene alone and the interface is laid over each picture unmoved"
+            }
+        ),
+        [] => "the title gives no layer".into(),
+    }
+}
+
+/// The pipelines other than the interface composite that drew into a
+/// presented texture (their address and shader hashes).
+static SEEN: Mutex<Vec<(usize, Vec<String>)>> = Mutex::new(Vec::new());
 
 /// The host textures of the last presents (their addresses): the textures
 /// the title presents (it has two, in turn).
@@ -133,12 +263,11 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
-        static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let key = std::ptr::from_ref(pipeline) as usize;
         let mut seen = lock(&SEEN);
-        if !seen.contains(&key) && seen.len() < 24 {
-            seen.push(key);
-            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+        if !seen.iter().any(|s| s.0 == key) && seen.len() < 24 {
+            let hashes: Vec<String> = pipeline.stages.iter().map(|s| s.shader.hash.to_string()).collect();
+            seen.push((key, hashes.clone()));
             tracing::info!(
                 pipeline = %pipeline.name,
                 state = %pipeline.state,
@@ -266,13 +395,15 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     None
 }
 
-/// The copies found and missing at presents since the last call, for the
-/// release builds' frame generation line (`crate::dlssfg::release_line`).
+/// The copies found and missing at presents since the last call, and the
+/// presents with the interface in a layer of its own, for the release builds' frame generation line (`crate::dlssfg::release_line`).
 /// The ten-second debug line counts its own: they only meet with debug on.
 #[cfg(not(feature = "diagnostics"))]
-pub(crate) fn take_line_counts() -> (u64, u64) {
-    (LINE_TAGGED.swap(0, Ordering::Relaxed), LINE_MISSING.swap(0, Ordering::Relaxed))
+pub(crate) fn take_line_counts() -> (u64, u64, u64) {
+    (LINE_TAGGED.swap(0, Ordering::Relaxed), LINE_MISSING.swap(0, Ordering::Relaxed), LINE_OWN.swap(0, Ordering::Relaxed))
 }
+#[cfg(not(feature = "diagnostics"))]
+static LINE_OWN: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(feature = "diagnostics"))]
 static LINE_TAGGED: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(feature = "diagnostics"))]
@@ -302,8 +433,9 @@ pub(crate) fn submitted(id: u64) {
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
-/// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+/// frame's present to take. `own_layer`: the title gives the interface as a
+/// layer of its own over `shown`, so that no copy is needed and none is missed.
+pub(crate) fn presented(shown: &ID3D12Resource, own_layer: bool) -> Option<ID3D12Resource> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
@@ -315,6 +447,11 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
         #[cfg(not(feature = "diagnostics"))]
         LINE_TAGGED.fetch_add(1, Ordering::Relaxed);
+    } else if own_layer {
+        #[cfg(not(feature = "diagnostics"))]
+        if wanted() {
+            LINE_OWN.fetch_add(1, Ordering::Relaxed);
+        }
     } else if wanted() {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
         #[cfg(not(feature = "diagnostics"))]
@@ -340,4 +477,73 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCENE: (u32, u32, i32) = (3440, 1440, 24);
+    const INTERFACE: (u32, u32, i32) = (3840, 2160, 28);
+
+    #[test]
+    fn the_layers_are_said_at_first_and_when_they_change() {
+        let mut layers = Layers::new();
+        assert_eq!(layers.seen(&[SCENE, INTERFACE], Kept::OwnLayer), Say::Changed);
+        for _ in 0..2 * UNKNOWN_IN_A_ROW {
+            assert_eq!(layers.seen(&[SCENE, INTERFACE], Kept::OwnLayer), Say::Nothing);
+        }
+        assert_eq!(layers.seen(&[SCENE], Kept::Copied), Say::Changed);
+        // A picture that goes back and forth is not said without end.
+        let said = (0..100)
+            .filter(|i| {
+                let both = [SCENE, INTERFACE];
+                layers.seen(if i % 2 == 0 { &both } else { &both[..1] }, Kept::OwnLayer) == Say::Changed
+            })
+            .count();
+        assert_eq!(said as u32, LAYER_LINES - 2);
+    }
+
+    #[test]
+    fn an_interface_nobody_told_from_the_scene_is_said_once_and_only_after_many_frames() {
+        let mut layers = Layers::new();
+        layers.seen(&[SCENE], Kept::Unknown);
+        for _ in 2..UNKNOWN_IN_A_ROW {
+            assert_eq!(layers.seen(&[SCENE], Kept::Unknown), Say::Nothing);
+        }
+        // One frame that is told starts the count again.
+        assert_eq!(layers.seen(&[SCENE], Kept::Copied), Say::Nothing);
+        for _ in 1..UNKNOWN_IN_A_ROW {
+            assert_eq!(layers.seen(&[SCENE], Kept::Unknown), Say::Nothing);
+        }
+        assert_eq!(layers.seen(&[SCENE], Kept::Unknown), Say::Unknown);
+        for _ in 0..2 * UNKNOWN_IN_A_ROW {
+            assert_eq!(layers.seen(&[SCENE], Kept::Unknown), Say::Nothing);
+        }
+    }
+
+    #[test]
+    fn streamlines_layers_are_told_apart_by_what_it_is_given() {
+        assert_eq!(kept(2, false, true), Kept::OwnLayer);
+        assert_eq!(kept(2, true, false), Kept::OwnLayer);
+        assert_eq!(kept(2, false, false), Kept::NotTagged);
+        assert_eq!(kept(1, true, false), Kept::Copied);
+        assert_eq!(kept(1, false, true), Kept::Unknown);
+        // The same layers, given otherwise, are said again.
+        let mut layers = Layers::new();
+        assert_eq!(layers.seen(&[SCENE, INTERFACE], Kept::OwnLayer), Say::Changed);
+        assert_eq!(layers.seen(&[SCENE, INTERFACE], Kept::NotTagged), Say::Changed);
+        assert_eq!(layers.seen(&[SCENE, INTERFACE], Kept::NotTagged), Say::Nothing);
+    }
+
+    #[test]
+    fn the_line_says_whether_the_interface_is_in_the_picture() {
+        assert_eq!(
+            layers_said(&[SCENE, INTERFACE], Kept::OwnLayer),
+            "the title gives 2 layers: the scene, 3440x1440 format 24, and over it 3840x2160 format 28: frames are generated \
+             from the scene alone and the interface is laid over each picture unmoved"
+        );
+        assert!(layers_said(&[SCENE, INTERFACE], Kept::NotTagged).ends_with("the interface is in what frames are generated from"));
+        assert!(layers_said(&[SCENE], Kept::Unknown).starts_with("the title gives one layer, 3440x1440 format 24: "));
+    }
 }

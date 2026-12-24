@@ -95,6 +95,52 @@ pub(crate) fn rt_omm_stream_hdr() -> bool {
     env_bool(&ON, "LARP_RT_OMM_STREAM_HDR", "OMM mesh stream-header capture")
 }
 
+/// `LARP_DIRECT_TABLE` (on unless `0`/`off`): a table keeps where its direct
+/// constants read (`crate::draw`'s `DirectAnswers`).
+#[inline]
+pub(crate) fn direct_table() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DIRECT_TABLE_TEST.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_DIRECT_TABLE", "a table's answers for its direct constants")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`direct_table`]'s answer on this thread, if set.
+    pub(crate) static DIRECT_TABLE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The shorter walk of a table's entries (`crate::draw`'s `State::stand` and
+/// `list_entry`), by its parts: [`AHEAD`] with `LARP_LIST_AHEAD`, [`KEYED`]
+/// with `LARP_LIST_WALK` (each on unless `0`/`off`).
+#[inline]
+pub(crate) fn list_walk() -> u8 {
+    #[cfg(test)]
+    if let Some(parts) = LIST_WALK_TEST.get() {
+        return parts;
+    }
+    static KEY: OnceLock<bool> = OnceLock::new();
+    static NEAR: OnceLock<bool> = OnceLock::new();
+    let key = env_bool(&KEY, "LARP_LIST_WALK", "the shorter walk of a table's entries");
+    let near = env_bool(&NEAR, "LARP_LIST_AHEAD", "a table's changed views fetched before its walk");
+    u8::from(near) * AHEAD | u8::from(key) * KEYED
+}
+
+/// Of [`list_walk`]: a build fetches the kept views its changed records name
+/// before it walks them.
+pub(crate) const AHEAD: u8 = 1;
+/// An entry the stage does not read takes its slot from the kept view's key.
+pub(crate) const KEYED: u8 = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`list_walk`]'s answer on this thread, if set.
+    pub(crate) static LIST_WALK_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

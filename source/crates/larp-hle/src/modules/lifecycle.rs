@@ -430,6 +430,18 @@ extern "system" fn window_proc(
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
+    // A plain `WM_CLOSE` that no system command came before: what `taskkill`
+    // without /F, Task Manager's first step, .NET's `CloseMainWindow` and
+    // other programs' "close" send. The title's procedure leaves it to
+    // `DefWindowProc`, which only destroys the window: the title then ran
+    // on in the layer's own window, which nothing closed (22 December
+    // 2026). The message is the signal that the application should end
+    // (Microsoft's page for it), so the title is ended as for a user close,
+    // and the window stays until the process goes.
+    if message == wm::WM_CLOSE && close_message_ends() && shown_top_level(hwnd) {
+        end_title("its window was asked to close", Box::new(|| {}));
+        return 0;
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and
@@ -483,7 +495,71 @@ extern "system" fn window_proc(
     }
 }
 
+/// Whether a value of `LARP_CLOSE_MESSAGE` leaves a plain `WM_CLOSE` to the
+/// title's procedure, as before 1.3.58: `0`, `off` or `false`.
+fn close_message_left(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+/// Whether a plain `WM_CLOSE` to the title's window ends the title
+/// (`LARP_CLOSE_MESSAGE`, read once).
+fn close_message_ends() -> bool {
+    static ENDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENDS.get_or_init(|| !close_message_left(std::env::var("LARP_CLOSE_MESSAGE").ok().as_deref()))
+}
+
+/// Whether `hwnd` is a top-level window that is shown: the title's main
+/// window, not a hidden helper of its own, which it may close as it likes.
+fn shown_top_level(hwnd: HWND) -> bool {
+    // SAFETY: any window handle; a gone window reads as not shown.
+    is_top_level(hwnd) && unsafe { wm::IsWindowVisible(hwnd) } != 0
+}
+
+/// A close of the layer's own window (`larp_gpu::on_close`): the title ends
+/// as for a close of its own.
+pub(crate) fn own_window_closed() {
+    end_title("the layer's own window was closed", Box::new(|| {}));
+}
+
 static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// What is done once the title is suspended and before the process ends.
+static ON_ENDING: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Has `f` run once however the title is ended here (a close, a relaunch,
+/// [`end_run`]), before the process ends. It must be quick. The first caller
+/// wins.
+pub fn on_ending(f: fn()) {
+    let _ = ON_ENDING.set(f);
+}
+
+/// Told why the process is about to end without the title being suspended.
+static ON_LOST: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Has `f` told in plain words when a run ends at once ([`lost`]). The first
+/// caller wins.
+pub fn on_lost(f: fn(&str)) {
+    let _ = ON_LOST.set(f);
+}
+
+/// The process ends right after this. What was asked for with [`on_lost`]
+/// gets a thread of its own and two seconds: the caller may hold any lock.
+pub(crate) fn lost(why: &'static str) {
+    let Some(&f) = ON_LOST.get() else { return };
+    let (done, wait) = std::sync::mpsc::channel();
+    let told = std::thread::Builder::new().spawn(move || {
+        f(why);
+        let _ = done.send(());
+    });
+    if told.is_ok() {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+    }
+}
+
+/// Ends the title as the close of its window does.
+pub fn end_run(why: &'static str) {
+    end_title(why, Box::new(|| {}));
+}
 
 /// Whether final shutdown has started, including the title's suspend callbacks.
 pub fn title_ending() -> bool {
@@ -504,6 +580,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
+            if let Some(f) = ON_ENDING.get() {
+                f();
+            }
             then();
         }
         end();
@@ -584,7 +663,9 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
-    // Drain any queued async log lines before hard process termination.
+    // How often and how long the world stood.
+    crate::stands::finish();
+    // The log's last lines out before the hard end (a second at most).
     larp_core::logging::flush();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
@@ -627,6 +708,30 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod lost_tests {
+    use super::*;
+
+    /// A lost card ends the process at once: what is told of it is heard
+    /// first, and a listener that hangs on a lock does not keep it alive.
+    #[test]
+    fn a_lost_run_is_told_and_never_waited_for_long() {
+        static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn hear(why: &str) {
+            HEARD.lock().unwrap().push(why.to_owned());
+        }
+        lost("nobody listens");
+        on_lost(hear);
+        lost("The graphics card stopped answering");
+        assert_eq!(*HEARD.lock().unwrap(), ["The graphics card stopped answering"]);
+        let stuck = HEARD.lock().unwrap();
+        let began = std::time::Instant::now();
+        lost("x");
+        assert!((1.9..10.0).contains(&began.elapsed().as_secs_f64()));
+        drop(stuck);
     }
 }
 
@@ -747,6 +852,58 @@ mod wndproc_tests {
         unsafe {
             wm::DestroyWindow(hwnd);
             wm::UnregisterClassA(class_name.as_ptr().cast(), instance);
+        }
+    }
+
+    /// A plain `WM_CLOSE` ends the title only for a window that is shown: a
+    /// hidden top-level window of the title's is not its main window.
+    #[test]
+    fn a_hidden_top_level_window_is_not_the_one_a_close_message_ends_the_title_for() {
+        let class_name = CString::new(format!("larp_lifecycle_close_test_{}", std::process::id())).unwrap();
+        // SAFETY: registering a temporary ANSI window class for this test process.
+        let instance = unsafe { GetModuleHandleA(std::ptr::null()) };
+        let wc = wm::WNDCLASSA {
+            lpfnWndProc: Some(ansi_title_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr().cast(),
+            ..Default::default()
+        };
+        assert_ne!(unsafe { wm::RegisterClassA(&wc) }, 0);
+        // SAFETY: a hidden window of the class just registered, destroyed below.
+        let hwnd = unsafe {
+            wm::CreateWindowExA(
+                0,
+                class_name.as_ptr().cast(),
+                c"hidden".as_ptr().cast(),
+                wm::WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        assert!(is_top_level(hwnd));
+        assert!(!shown_top_level(hwnd));
+        // SAFETY: the live window and class made above.
+        unsafe {
+            wm::DestroyWindow(hwnd);
+            wm::UnregisterClassA(class_name.as_ptr().cast(), instance);
+        }
+        // A gone window is neither.
+        assert!(!shown_top_level(hwnd));
+    }
+
+    #[test]
+    fn only_a_plain_no_leaves_a_close_message_to_the_title() {
+        assert!(!close_message_left(None));
+        assert!(!close_message_left(Some("1")));
+        for no in ["0", "off", " False "] {
+            assert!(close_message_left(Some(no)), "{no:?}");
         }
     }
 

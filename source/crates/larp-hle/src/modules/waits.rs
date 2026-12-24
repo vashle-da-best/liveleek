@@ -36,10 +36,162 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     if ms <= 2 {
         pacer();
     }
-    // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    larp_gpu::framewaits::title_sleep(place, ms, || {
+        if !(precise_for(ms, precise_on()) && precise_sleep(ms)) {
+            // SAFETY: plain wait.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(ms) }
+        }
     });
+}
+
+/// Whether a sleep of `ms` is served by the thread's high-resolution timer:
+/// 1 and 2 ms, with the switch `on`. `Sleep(0)` gives up the rest of a time
+/// slice and is no wait; longer sleeps lose little to the clock's tick.
+fn precise_for(ms: u32, on: bool) -> bool {
+    on && (1..=2).contains(&ms)
+}
+
+/// Whether a value of `LARP_PRECISE_SLEEP` turns it on: `1`, `on` or
+/// `true`. Off unless asked: see [`precise_sleep`] for why.
+fn precise_on_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+fn precise_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| precise_on_for(std::env::var("LARP_PRECISE_SLEEP").ok().as_deref()))
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateWaitableTimerExW(
+        attributes: *const core::ffi::c_void,
+        name: *const u16,
+        flags: u32,
+        access: u32,
+    ) -> HANDLE;
+    fn SetWaitableTimerEx(
+        timer: HANDLE,
+        due: *const i64,
+        period: i32,
+        routine: *const core::ffi::c_void,
+        argument: *const core::ffi::c_void,
+        context: *const core::ffi::c_void,
+        tolerable_delay: u32,
+    ) -> i32;
+}
+
+/// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`.
+const HIGH_RESOLUTION: u32 = 2;
+/// `SYNCHRONIZE | TIMER_MODIFY_STATE`.
+const TIMER_ACCESS: u32 = 0x0010_0000 | 0x0002;
+
+/// A thread's own timer for its short sleeps; null where Windows makes none
+/// (before Windows 10 1803, and under Wine), and `Sleep` serves then.
+struct ShortTimer(HANDLE);
+
+impl Drop for ShortTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the handle this thread made, closed once, as the thread ends.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+thread_local! {
+    static SHORT_TIMER: ShortTimer = ShortTimer(
+        // SAFETY: a plain call; a refusal is a null handle.
+        unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), HIGH_RESOLUTION, TIMER_ACCESS) },
+    );
+}
+
+/// The title waits for work by sleeping 1 or 2 ms and looking again, some
+/// fifty times a frame over its threads. `Sleep` ends on a tick of the
+/// system clock (Microsoft, `Sleep`: with a 1 ms clock a 1 ms sleep lasts
+/// between one and two ticks), and in the run of 21 December 2026 a 1 ms
+/// sleep took 1.4 to 2.3 ms. Microsoft's `CreateWaitableTimerExW` has
+/// high-resolution timers "for time-critical situations when short
+/// expiration delays on the order of a few milliseconds are unacceptable"
+/// (Windows 10 1803 and later).
+///
+/// Measured on the build PC, 22 December 2026 (Windows 11 build 28020, the
+/// system clock at 0.5 ms, means of 300 in a loop, as the title sleeps):
+///
+/// | asked of                 | took     |
+/// |--------------------------|----------|
+/// | `Sleep(1)`               | 1.525 ms |
+/// | high-resolution, 1000 us | 1.443 ms |
+/// | high-resolution, 750 us  | 1.031 ms |
+/// | high-resolution, 500 us  | 1.021 ms |
+/// | high-resolution, 250 us  | 0.500 ms |
+///
+/// So such a timer ends on a 0.5 ms tick too, the first one after what was
+/// asked, and a thread that asks as it wakes from the last tick gets a tick
+/// more than it asked for: 1 ms asked plainly gains nothing over `Sleep`.
+/// Asked [`PRECISE_LEAD`] less, the sleep ends on the tick that is `ms`
+/// after the last: 1.03 ms. A thread that asks between two ticks then
+/// sleeps between `ms` less the lead and `ms` plus it, `ms` on average.
+///
+/// Off unless `LARP_PRECISE_SLEEP=1`: what it does to the frame is not
+/// measured, and three of the title's sleeping threads are its sound's
+/// clocks ([`pacer`]), which would tick every 1 ms instead of 1.5.
+///
+/// Sleeps `ms` by the thread's timer; `false`: not slept, the thread has
+/// none.
+fn precise_sleep(ms: u32) -> bool {
+    SHORT_TIMER
+        .try_with(|timer| {
+            if timer.0.is_null() {
+                return false;
+            }
+            // Relative, in 100 ns.
+            let due = -(i64::from(ms) * 10_000 - PRECISE_LEAD);
+            let measured = precise_measured();
+            let began = (!measured).then(Instant::now);
+            // SAFETY: this thread's own timer; `due` lives through the call.
+            // A wait on the timer is not alertable, as `Sleep` is not.
+            let slept = unsafe {
+                SetWaitableTimerEx(timer.0, &due, 0, std::ptr::null(), std::ptr::null(), std::ptr::null(), 0) != 0
+                    && host_wait_for_single_object(timer.0, u32::MAX) == 0
+            };
+            if slept && let Some(began) = began {
+                precise_measure(ms, began.elapsed());
+            }
+            slept
+        })
+        .unwrap_or(false)
+}
+
+/// What a precise sleep asks less than its length, in 100 ns: a quarter of
+/// a millisecond, half of the timers' tick ([`precise_sleep`]).
+const PRECISE_LEAD: i64 = 2_500;
+
+/// The first precise sleeps are timed, then said once ([`precise_measure`]).
+const PRECISE_MEASURED: u64 = 8192;
+static PRECISE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Asked and taken, in microseconds, over the timed sleeps.
+static PRECISE_ASKED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRECISE_TOOK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn precise_measured() -> bool {
+    PRECISE_COUNT.load(std::sync::atomic::Ordering::Relaxed) >= PRECISE_MEASURED
+}
+
+/// Counts a precise sleep of `ms` that took `took`; at the
+/// [`PRECISE_MEASURED`]th, says what they took for what was asked.
+fn precise_measure(ms: u32, took: Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let asked = PRECISE_ASKED_US.fetch_add(u64::from(ms) * 1000, Relaxed) + u64::from(ms) * 1000;
+    let taken = PRECISE_TOOK_US.fetch_add(took.as_micros() as u64, Relaxed) + took.as_micros() as u64;
+    if PRECISE_COUNT.fetch_add(1, Relaxed) + 1 == PRECISE_MEASURED {
+        tracing::info!(
+            sleeps = PRECISE_MEASURED,
+            asked_ms_each = format_args!("{:.2}", asked as f64 / 1000.0 / PRECISE_MEASURED as f64),
+            took_ms_each = format_args!("{:.2}", taken as f64 / 1000.0 / PRECISE_MEASURED as f64),
+            "the title's sleeps of 1 and 2 ms are served by a high-resolution timer (LARP_PRECISE_SLEEP=1; plain Sleep took 1.4 to 2.3 ms for 1 ms on 21 December 2026)"
+        );
+    }
 }
 
 /// Maximum spin window accepted from the environment. Longer windows
@@ -311,6 +463,61 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_sleeps_of_1_and_2_ms_are_precise_and_only_with_the_switch_on() {
+        use super::{precise_for, precise_on_for};
+        assert_eq!([0, 1, 2, 3, 16, u32::MAX].map(|ms| precise_for(ms, true)), [false, true, true, false, false, false]);
+        assert_eq!([0, 1, 2, 3].map(|ms| precise_for(ms, false)), [false; 4]);
+        assert!(!precise_on_for(None));
+        assert!(!precise_on_for(Some("")));
+        assert!(!precise_on_for(Some("0")));
+        for on in ["1", "on", " True "] {
+            assert!(precise_on_for(Some(on)), "{on:?}");
+        }
+    }
+
+    /// On this PC: a precise sleep is a sleep, and not a longer one than
+    /// `Sleep`'s. Prints both, for the record.
+    #[test]
+    fn a_precise_sleep_of_1_ms_is_slept_and_is_no_longer_than_sleeps() {
+        use super::precise_sleep;
+        use std::time::Instant;
+        // The clock at 1 ms, as the runtime sets it for the title.
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+            fn timeEndPeriod(period: u32) -> u32;
+        }
+        // SAFETY: plain calls, paired.
+        unsafe { timeBeginPeriod(1) };
+        const N: u32 = 200;
+        let mean = |sleep: &dyn Fn()| {
+            let began = Instant::now();
+            for _ in 0..N {
+                sleep();
+            }
+            began.elapsed().as_secs_f64() * 1000.0 / f64::from(N)
+        };
+        let began = Instant::now();
+        if !precise_sleep(1) {
+            // SAFETY: as above.
+            unsafe { timeEndPeriod(1) };
+            println!("no high-resolution timer on this system: Sleep serves");
+            return;
+        }
+        assert!(began.elapsed().as_micros() >= 400, "it slept: {:?}", began.elapsed());
+        let precise = mean(&|| assert!(precise_sleep(1)));
+        // SAFETY: plain wait.
+        let plain = mean(&|| unsafe { windows_sys::Win32::System::Threading::Sleep(1) });
+        // SAFETY: as above.
+        unsafe { timeEndPeriod(1) };
+        println!("1 ms asked: the high-resolution timer took {precise:.3} ms, Sleep {plain:.3} ms (means of {N})");
+        // In a loop each sleep is asked as the last one's tick wakes the
+        // thread, so none is cut short by the lead.
+        assert!(precise >= 0.7, "not short of what was asked less the lead: {precise:.3} ms");
+        assert!(precise <= plain + 0.25, "no longer than Sleep: {precise:.3} ms against {plain:.3} ms");
+    }
 
     #[test]
     fn pacer_counts_starts_at_100_decides_at_600_then_stops() {

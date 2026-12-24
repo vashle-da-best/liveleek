@@ -69,7 +69,11 @@ fn err(e: windows::core::Error) -> String {
 impl Host {
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
-        let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
+        Self::on(std::env::var("LARP_WARP").is_ok_and(|v| v == "1"))
+    }
+
+    /// WARP, or the default adapter.
+    pub fn on(warp: bool) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `LARP_D3D12_DEBUG`: the debug layer, whose messages a

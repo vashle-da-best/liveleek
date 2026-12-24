@@ -42,11 +42,15 @@
 //! argument is its record, whose pool (+8) holds the pool's number (+0x10).
 //! The main thread is the first that `placement::title_thread` binds; the
 //! layer's frame threads are named.
+//!
+//! The same threads' processor time by class follows each frame line
+//! ("cpu by thread", [`cpu_line`]; `LARP_CPU_LINE`, `larp_gpu::cpuline`). The
+//! presenting thread only wakes the thread here, which reads the times.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Mutex, OnceLock};
 
@@ -492,6 +496,19 @@ pub(super) enum Class {
     Unknown,
     /// A layer frame thread with a name not known.
     LayerUnknown,
+    /// The driver's background threads (`larp_gpu::driverbg`): only in the
+    /// processor line, never registered, so in none of the counts by class.
+    DriverBackground,
+    /// Our own threads by what they do (`larp_gpu::driverbg::Own`), found by
+    /// their names and never registered: only in the processor line, where
+    /// they split its "others".
+    OwnStorage,
+    OwnMipStream,
+    OwnTexturePacker,
+    OwnMipRecorders,
+    OwnAudio,
+    OwnRelease,
+    OwnLists,
 }
 
 const CLASSES: [Class; 16] = [
@@ -532,7 +549,34 @@ impl Class {
             Class::Direct => "title direct",
             Class::Unknown => "unrecognised title",
             Class::LayerUnknown => "unrecognised layer",
+            Class::DriverBackground => "driver background",
+            Class::OwnStorage => "storage workers",
+            Class::OwnMipStream => "mip stream",
+            Class::OwnTexturePacker => "texture packer",
+            Class::OwnMipRecorders => "mip recorders",
+            Class::OwnAudio => "audio",
+            Class::OwnRelease => "release and reclaim",
+            Class::OwnLists => "list helpers",
         }
+    }
+
+    /// The class of a named thread of ours, for the processor line.
+    fn of_own(own: larp_gpu::driverbg::Own) -> Class {
+        use larp_gpu::driverbg::Own;
+        match own {
+            Own::Storage => Class::OwnStorage,
+            Own::MipStream => Class::OwnMipStream,
+            Own::TexturePacker => Class::OwnTexturePacker,
+            Own::MipRecorders => Class::OwnMipRecorders,
+            Own::Audio => Class::OwnAudio,
+            Own::Release => Class::OwnRelease,
+            Own::Lists => Class::OwnLists,
+        }
+    }
+
+    /// One of [`Class::of_own`]'s: a part of the line's "others".
+    fn own(self) -> bool {
+        self as usize >= Class::OwnStorage as usize
     }
 
     /// The frame classes, always printed and checked for mixed priorities.
@@ -721,6 +765,8 @@ fn frame_thread_class_recognises_texture_workers_and_detiler() {
 /// A thread sorted.
 struct Known {
     class: Class,
+    /// What [`register`] was given: a title thread's entry, else 0.
+    detail: usize,
     /// A handle of ours (duplicated), to read it at report time.
     handle: usize,
     /// The title's call at its creation (`Thread_CreateWithPriorityAffinity`
@@ -782,10 +828,17 @@ pub(super) fn register(thread: *mut c_void, class: Class, detail: usize, creatio
         }
     }
     let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
-    let old = threads.get_or_insert_with(HashMap::new).insert(id, Known { class, handle: handle as usize, creation_call, asked: None });
+    let old = threads.get_or_insert_with(HashMap::new).insert(id, Known { class, detail, handle: handle as usize, creation_call, asked: None });
     if let Some(old) = old.filter(|old| old.handle != 0) {
         host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(old.handle as *mut c_void);
     }
+}
+
+/// The threads sorted so far: id, class and a title thread's entry in the
+/// title (else 0), for the sampling profiler.
+pub(super) fn sorted() -> Vec<(u32, &'static str, usize)> {
+    let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    threads.iter().flatten().map(|(&id, known)| (id, known.class.name(), known.detail)).collect()
 }
 
 /// The mask `1` binds a thread of `class` to, if `reserve` is live and
@@ -863,7 +916,9 @@ pub(super) fn title_priority(thread: *mut c_void, asked: i32) -> i32 {
                     }
                     done
                 }
-                None => set(thread, asked),
+                // (The placing thread's level is kept for its next rest while
+                // `LARP_PLACING_TURN` has it raised.)
+                None => crate::placing::title_sets(thread, asked).unwrap_or_else(|| set(thread, asked)),
             }
         }
     }
@@ -1069,6 +1124,202 @@ fn line(label: &str) -> String {
     text
 }
 
+/// The frame line's figures for the processor line (`larp_gpu::cpuline`):
+/// how many reports so far, then the last one's frame and preparing time in
+/// microseconds, the thread that prepared most and its part of that time.
+/// Atomics: the presenting thread writes them and must not wait for the
+/// thread that reads.
+static REPORTED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// The record side's thread, woken at each report.
+static LINES: OnceLock<std::thread::Thread> = OnceLock::new();
+
+/// A report of the frame line: hands it to the record side's thread.
+fn reported(report: larp_gpu::cpuline::CpuReport) {
+    REPORTED[1].store((report.frame_ms * 1e3).round() as u64, Relaxed);
+    REPORTED[2].store((report.preparing_ms * 1e3).round() as u64, Relaxed);
+    REPORTED[3].store(u64::from(report.preparing_thread), Relaxed);
+    REPORTED[4].store((report.preparing_thread_ms * 1e3).round() as u64, Relaxed);
+    REPORTED[0].fetch_add(1, Release);
+    if let Some(lines) = LINES.get() {
+        lines.unpark();
+    }
+}
+
+/// The processor line of a report since `reports` were seen: reads the
+/// threads and keeps them in `times` for the next. `None` without a new
+/// report, and at the first, which has nothing to take a difference from.
+fn processor_line(reports: &mut u64, times: &mut Option<Times>) -> Option<String> {
+    let reported = REPORTED[0].load(Acquire);
+    if reported == std::mem::replace(reports, reported) {
+        return None;
+    }
+    let now = Times::now();
+    let [frame, preparing, thread, its] = [1, 2, 3, 4].map(|i| REPORTED[i].load(Relaxed));
+    let ms = |us: u64| us as f64 / 1e3;
+    let line = times.as_ref().and_then(|last| cpu_line(last, &now, ms(frame), ms(preparing), (thread as u32, ms(its))));
+    *times = Some(now);
+    line
+}
+
+/// A sorted thread's processor time as read.
+#[derive(Clone, Copy, Debug)]
+struct Ran {
+    id: u32,
+    class: Class,
+    /// When it was made (system time, 100 ns): with the id, which thread it
+    /// is, as the system gives an ended thread's id again.
+    made: u64,
+    /// Its processor time so far, 100 ns.
+    ran: u64,
+    /// A title thread's entry in the title, else 0.
+    entry: usize,
+}
+
+/// The processor times at one report.
+struct Times {
+    at: std::time::Instant,
+    /// The system's time, the clock of [`Ran::made`].
+    clock: u64,
+    process: Option<u64>,
+    threads: Vec<Ran>,
+}
+
+fn ticks(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
+}
+
+/// A thread's creation time and processor time, 100 ns. A thread that has
+/// ended answers too, with its last time, while we hold its handle.
+fn thread_times(handle: *mut c_void) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [made, ended, kernel, user] = &mut times;
+    // SAFETY: a thread's handle of ours and outputs of the right kind.
+    let read = unsafe { windows_sys::Win32::System::Threading::GetThreadTimes(handle, made, ended, kernel, user) } != 0;
+    read.then(|| (ticks(times[0]), ticks(times[2]) + ticks(times[3])))
+}
+
+impl Times {
+    fn now() -> Self {
+        let mut clock = windows_sys::Win32::Foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        // SAFETY: an output of the right kind.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut clock) };
+        // (Read under the lock, as `now` does: `register` may close a handle.)
+        let known = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut threads: Vec<Ran> = known
+            .iter()
+            .flatten()
+            .filter(|(_, known)| known.handle != 0)
+            .filter_map(|(&id, known)| {
+                let (made, ran) = thread_times(known.handle as *mut c_void)?;
+                Some(Ran { id, class: known.class, made, ran, entry: known.detail })
+            })
+            .collect();
+        drop(known);
+        larp_gpu::driverbg::each(|id, handle| {
+            if let Some((made, ran)) = thread_times(handle) {
+                threads.push(Ran { id, class: Class::DriverBackground, made, ran, entry: 0 });
+            }
+        });
+        // (One sorted above by what it does stays there.)
+        let sorted = threads.len();
+        larp_gpu::driverbg::each_own(|id, own, handle| {
+            if !threads[..sorted].iter().any(|t| t.id == id)
+                && let Some((made, ran)) = thread_times(handle)
+            {
+                threads.push(Ran { id, class: Class::of_own(own), made, ran, entry: 0 });
+            }
+        });
+        Times { at: std::time::Instant::now(), clock: ticks(clock), process: larp_gpu::cpuline::process_cpu(), threads }
+    }
+}
+
+/// What each thread ran between two readings, 100 ns. One made in between
+/// counts from its beginning; one first seen now but older counts from the
+/// next reading on, as when it ran is not known; one that ended counts to
+/// its end; never below 0.
+fn ran_between(last: &Times, now: &Times) -> Vec<(u32, Class, u64, usize)> {
+    let before: HashMap<(u32, u64), u64> = last.threads.iter().map(|t| ((t.id, t.made), t.ran)).collect();
+    now.threads
+        .iter()
+        .map(|t| {
+            let from = match before.get(&(t.id, t.made)) {
+                Some(&ran) => ran,
+                None if t.made >= last.clock => 0,
+                None => t.ran,
+            };
+            (t.id, t.class, t.ran.saturating_sub(from), t.entry)
+        })
+        .collect()
+}
+
+/// The processor line between two readings: per class the threads' sum and
+/// its busiest thread, scaled to the frame line's `frame_ms` by the time
+/// that passed here; `None` with no time between them. A class under half a
+/// millisecond is in "others", with every thread not sorted (decompression,
+/// pipelines, the driver's other than its background threads); what our named
+/// threads had of it follows in brackets, with the rest. The busiest of the
+/// title's other threads is named by its entry. `most`: the
+/// thread that prepared most (0: none did) and its part of `preparing_ms`;
+/// only that part compares with what the thread ran.
+fn cpu_line(last: &Times, now: &Times, frame_ms: f64, preparing_ms: f64, most: (u32, f64)) -> Option<String> {
+    let wall = now.at.saturating_duration_since(last.at).as_secs_f64() * 1e7;
+    if wall <= 0.0 || frame_ms <= 0.0 {
+        return None;
+    }
+    let ms = |ran: u64| ran as f64 / wall * frame_ms;
+    let ran = ran_between(last, now);
+    // Of each class: the threads that ran, their sum, the busiest and its entry.
+    let mut classes: BTreeMap<Class, (u32, u64, (u64, usize))> = BTreeMap::new();
+    for &(_, class, ran, entry) in ran.iter().filter(|r| r.2 > 0) {
+        let sum = classes.entry(class).or_default();
+        *sum = (sum.0 + 1, sum.1 + ran, sum.2.max((ran, entry)));
+    }
+    let own = classes.split_off(&Class::OwnStorage);
+    debug_assert!(own.keys().all(|c| c.own()));
+    let mut said = 0;
+    let mut parts: Vec<String> = Vec::new();
+    for (class, (threads, sum, busiest)) in classes {
+        let always = matches!(class, Class::Main | Class::Render | Class::Recorder | Class::Submit);
+        if !always && ms(sum) < 0.5 {
+            continue;
+        }
+        said += sum;
+        let (busiest, entry) = busiest;
+        let who = match entry {
+            _ if class != Class::OtherTitle => String::new(),
+            0 => String::new(),
+            entry => format!("title+{entry:#x}"),
+        };
+        parts.push(match (threads, who.is_empty()) {
+            (1, true) => format!("{} {:.1}", class.name(), ms(sum)),
+            (1, false) => format!("{} {:.1} ({who})", class.name(), ms(sum)),
+            (_, true) => format!("{} {:.1} ({threads}, busiest {:.1})", class.name(), ms(sum), ms(busiest)),
+            (_, false) => format!("{} {:.1} ({threads}, busiest {who} {:.1})", class.name(), ms(sum), ms(busiest)),
+        });
+    }
+    let others = now.process.zip(last.process).map(|(now, last)| now.saturating_sub(last).saturating_sub(said));
+    let mut named: Vec<String> = own.iter().map(|(class, sum)| format!("{} {:.1}", class.name(), ms(sum.1))).collect();
+    if let Some(others) = others.filter(|_| !named.is_empty()) {
+        named.push(format!("the rest {:.1}", ms(others.saturating_sub(own.values().map(|sum| sum.1).sum()))));
+    }
+    let named = if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) };
+    parts.push(match others {
+        Some(others) => format!("others {:.1}{named}", ms(others)),
+        None => format!("others unknown{named}"),
+    });
+    let (thread, its) = most;
+    let on = match ran.iter().find(|r| r.0 == thread) {
+        _ if thread == 0 => String::new(),
+        Some(&(_, class, ran, _)) => format!(", {its:.1} of it on one {} thread that ran {:.1} in all", class.name(), ms(ran)),
+        None => format!(", {its:.1} of it on one thread not sorted here"),
+    };
+    Some(format!(
+        "  cpu by thread, ms per frame of {frame_ms:.1}: {}; preparing took {preparing_ms:.1} by the clock{on}",
+        parts.join(", ")
+    ))
+}
+
 /// At each line from the world up on: if the render thread or the
 /// recording threads were never sorted, one WARN and the must-be-zero count.
 fn unsorted_warning() {
@@ -1144,12 +1395,17 @@ pub(super) fn start() {
             if split().is_err() { "; the reserve cannot be live here, so reserve = off and both = priority" } else { "" }
         );
     }
-    let _ = std::thread::Builder::new().name("larp-record-side".into()).spawn(|| {
+    let lines = std::thread::Builder::new().name("larp-record-side".into()).spawn(|| {
         let mut said = false;
+        let (mut reports, mut times) = (0, None);
         let mut last = std::time::Instant::now();
         let (mut step, mut arm_began) = (0usize, std::time::Instant::now());
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            // (Or until the frame line's report, for the processor line.)
+            std::thread::park_timeout(std::time::Duration::from_secs(1));
+            if let Some(line) = processor_line(&mut reports, &mut times) {
+                tracing::info!("{line}");
+            }
             if !said {
                 // (Or, with nothing sorted as recording, 900 frames: the
                 // lines then say loudly that the frame side is not sorted.)
@@ -1182,6 +1438,10 @@ pub(super) fn start() {
             }
         }
     });
+    if let Ok(lines) = lines {
+        let _ = LINES.set(lines.thread().clone());
+        larp_gpu::cpuline::on_cpu_report(reported);
+    }
     unsafe extern "C" {
         fn atexit(f: extern "C" fn()) -> i32;
     }
@@ -1193,4 +1453,227 @@ pub(super) fn start() {
     }
     // SAFETY: registers a function of ours with the C runtime.
     unsafe { atexit(at_crt_exit) };
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// ms as the system's 100 ns.
+    const MS: u64 = 10_000;
+
+    fn ran(id: u32, class: Class, made: u64, ms: u64) -> Ran {
+        Ran { id, class, made, ran: ms * MS, entry: 0 }
+    }
+
+    /// Readings 5 s apart, the first at the system time 1,000.
+    fn readings(last: Vec<Ran>, now: Vec<Ran>, process_ms: u64) -> (Times, Times) {
+        let at = Instant::now();
+        (
+            Times { at, clock: 1_000, process: Some(70 * MS), threads: last },
+            Times {
+                at: at + Duration::from_secs(5),
+                clock: 1_000 + 5_000 * MS,
+                process: Some((70 + process_ms) * MS),
+                threads: now,
+            },
+        )
+    }
+
+    fn here() -> *mut c_void {
+        host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
+    }
+
+    #[test]
+    fn a_thread_counts_what_it_ran_between_the_readings() {
+        let (last, now) = readings(
+            vec![ran(1, Class::Main, 10, 9_000), ran(2, Class::Pool0, 10, 400), ran(3, Class::Pool0, 10, 800)],
+            vec![
+                ran(1, Class::Main, 10, 12_000),
+                // Ended since: its handle still gives its last time.
+                ran(2, Class::Pool0, 10, 450),
+                // Its id is another thread's now, made since the last reading.
+                ran(3, Class::Pool0, 2_000, 100),
+                // Made since.
+                ran(4, Class::Recorder, 3_000, 700),
+                // First seen now, but made before: when it ran is not known.
+                ran(5, Class::OtherTitle, 500, 8_000),
+            ],
+            6_000,
+        );
+        let got: Vec<(u32, u64)> = ran_between(&last, &now).iter().map(|r| (r.0, r.2 / MS)).collect();
+        assert_eq!(got, [(1, 3_000), (2, 50), (3, 100), (4, 700), (5, 0)]);
+        // A time that went back is no time, and no huge one.
+        assert!(ran_between(&now, &last).iter().all(|r| r.2 == 0));
+        // A thread gone from the second reading is left out.
+        let (last, now) = readings(vec![ran(1, Class::Main, 10, 9_000)], vec![], 0);
+        assert!(ran_between(&last, &now).is_empty());
+    }
+
+    #[test]
+    fn the_line_says_each_class_its_busiest_thread_and_the_rest() {
+        // 5 s of 50 ms frames: 100 ms of processor time are 1 ms a frame.
+        let (last, now) = readings(
+            vec![ran(1, Class::Main, 1, 0), ran(4, Class::Submit, 1, 0), ran(5, Class::Lander, 1, 0)],
+            vec![
+                ran(1, Class::Main, 1, 3_120),
+                ran(2, Class::Recorder, 2_000, 2_410),
+                ran(3, Class::Recorder, 2_000, 1_000),
+                ran(4, Class::Submit, 1, 1_230),
+                // Under half a millisecond a frame: with the others.
+                ran(5, Class::Lander, 1, 40),
+            ],
+            10_000,
+        );
+        assert_eq!(
+            cpu_line(&last, &now, 50.0, 5.8, (4, 5.6)).as_deref(),
+            Some(
+                "  cpu by thread, ms per frame of 50.0: main 31.2, recording 34.1 (2, busiest 24.1), submit 12.3, others \
+                 22.4; preparing took 5.8 by the clock, 5.6 of it on one submit thread that ran 12.3 in all"
+            )
+        );
+        let line = cpu_line(&last, &now, 50.0, 5.8, (77, 3.0)).unwrap();
+        assert!(line.ends_with("; preparing took 5.8 by the clock, 3.0 of it on one thread not sorted here"), "{line}");
+        let line = cpu_line(&last, &now, 50.0, 0.0, (0, 0.0)).unwrap();
+        assert!(line.ends_with("; preparing took 0.0 by the clock"), "{line}");
+        // No time between the readings, or no frame: no line.
+        assert_eq!(cpu_line(&last, &last, 50.0, 5.8, (4, 5.6)), None);
+        assert_eq!(cpu_line(&last, &now, 0.0, 5.8, (4, 5.6)), None);
+    }
+
+    #[test]
+    fn the_drivers_background_threads_have_a_name_of_their_own() {
+        let driver = Class::DriverBackground;
+        let (last, now) = readings(
+            vec![ran(1, Class::Main, 1, 0), ran(8, driver, 1, 0), ran(9, driver, 1, 0)],
+            vec![ran(1, Class::Main, 1, 3_000), ran(8, driver, 1, 400), ran(9, driver, 1, 600)],
+            5_000,
+        );
+        assert_eq!(
+            cpu_line(&last, &now, 50.0, 0.0, (0, 0.0)).as_deref(),
+            Some(
+                "  cpu by thread, ms per frame of 50.0: main 30.0, driver background 10.0 (2, busiest 6.0), others 10.0; \
+                 preparing took 0.0 by the clock"
+            )
+        );
+    }
+
+    #[test]
+    fn the_busiest_other_title_thread_is_named_and_the_others_are_split() {
+        let of = |id, entry, ms| Ran { entry, ..ran(id, Class::OtherTitle, 1, ms) };
+        let begun = |id, class| ran(id, class, 1, 0);
+        let (last, now) = readings(
+            vec![
+                begun(1, Class::Main),
+                of(2, 0x5b94c00, 0),
+                of(3, 0x43adc30, 0),
+                begun(4, Class::OwnStorage),
+                begun(5, Class::OwnStorage),
+                begun(6, Class::OwnMipStream),
+                begun(7, Class::OwnAudio),
+            ],
+            vec![
+                ran(1, Class::Main, 1, 3_000),
+                of(2, 0x5b94c00, 200),
+                of(3, 0x43adc30, 500),
+                ran(4, Class::OwnStorage, 1, 300),
+                ran(5, Class::OwnStorage, 1, 400),
+                ran(6, Class::OwnMipStream, 1, 20),
+                // (Did not run: not said.)
+                begun(7, Class::OwnAudio),
+            ],
+            5_000,
+        );
+        assert_eq!(
+            cpu_line(&last, &now, 50.0, 0.0, (0, 0.0)).as_deref(),
+            Some(
+                "  cpu by thread, ms per frame of 50.0: main 30.0, other title 7.0 (2, busiest title+0x43adc30 5.0), others \
+                 13.0 (storage workers 7.0, mip stream 0.2, the rest 5.8); preparing took 0.0 by the clock"
+            )
+        );
+        // One alone is named too.
+        let (last, now) = readings(vec![of(2, 0x5b94c00, 0)], vec![of(2, 0x5b94c00, 200)], 200);
+        let line = cpu_line(&last, &now, 50.0, 0.0, (0, 0.0)).unwrap();
+        assert!(line.contains("50.0: other title 2.0 (title+0x5b94c00), others 0.0; "), "{line}");
+    }
+
+    /// Real threads through the handles kept by [`register`]: one that works
+    /// and ends between the readings, and as many asleep as the title has,
+    /// for the cost of a reading (printed with `--nocapture`; the best of
+    /// many, so that a busy PC does not fail it).
+    #[test]
+    fn real_threads_are_read_and_a_reading_costs_little() {
+        // The first report has nothing before it: no line, a reading kept.
+        let (mut reports, mut times) = (0, None);
+        assert_eq!(processor_line(&mut reports, &mut times), None);
+        assert!(times.is_none());
+        let report = larp_gpu::cpuline::CpuReport {
+            frame_ms: 50.0,
+            preparing_ms: 5.8,
+            preparing_thread: 0,
+            preparing_thread_ms: 5.6,
+        };
+        reported(report);
+        assert_eq!(processor_line(&mut reports, &mut times), None);
+        assert!(times.is_some());
+        // (The system's clock of creation times may stand up to 16 ms.)
+        std::thread::sleep(Duration::from_millis(40));
+        let worked = std::thread::spawn(|| {
+            register(here(), Class::Recorder, 0, false);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(400) {
+                std::hint::spin_loop();
+            }
+            thread_id(here())
+        })
+        .join()
+        .unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let asleep: Vec<_> = (0..64)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    register(here(), Class::Pool1, 0, false);
+                    while !stop.load(Relaxed) {
+                        std::thread::park_timeout(Duration::from_millis(50));
+                    }
+                })
+            })
+            .collect();
+        while THREADS.lock().unwrap().as_ref().map_or(0, |t| t.len()) < 65 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (last, now) = (times.as_ref().unwrap(), Times::now());
+        let ms = ran_between(last, &now).iter().find(|r| r.0 == worked).expect("the ended thread is read").2 / MS;
+        assert!((50..=1_000).contains(&ms), "{ms} ms of 400 worked");
+        let mut took: Vec<Duration> = (0..200)
+            .map(|_| {
+                let start = Instant::now();
+                std::hint::black_box(cpu_line(last, &Times::now(), 50.0, 5.8, (worked, 5.6)));
+                start.elapsed()
+            })
+            .collect();
+        took.sort_unstable();
+        let start = Instant::now();
+        reported(larp_gpu::cpuline::CpuReport { preparing_thread: worked, ..report });
+        let handed = start.elapsed();
+        let line = processor_line(&mut reports, &mut times).expect("the second report's line");
+        println!("{line}");
+        println!(
+            "a reading of {} threads and its line, off the frame: best {:?}, median {:?}; the presenting thread's part {handed:?}",
+            now.threads.len(),
+            took[0],
+            took[100]
+        );
+        assert!(line.starts_with("  cpu by thread, ms per frame of 50.0: recording "), "{line}");
+        assert!(line.contains("; preparing took 5.8 by the clock, 5.6 of it on one recording thread that ran "), "{line}");
+        // No new report: no line.
+        assert_eq!(processor_line(&mut reports, &mut times), None);
+        stop.store(true, Relaxed);
+        for t in asleep {
+            t.join().unwrap();
+        }
+        assert!(took[0] < Duration::from_millis(5), "a reading took {:?}", took[0]);
+    }
 }

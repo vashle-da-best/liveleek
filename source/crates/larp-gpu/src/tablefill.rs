@@ -240,9 +240,29 @@ impl Persistent {
                 // Release pairs with `Acquire` in `writes` so table readers
                 // observe descriptor writes committed before the bump.
                 self.writes[t.index as usize].fetch_add(1, Ordering::Release);
+                if !crate::list::split_on() {
+                    continue;
+                }
+                let outside = !crate::list::tables_rewriting();
+                crate::list::table_written(t.index, outside);
+                if outside {
+                    OUTSIDE.0.fetch_add(1, Relaxed);
+                    OUTSIDE.1[t.index as usize / 64 % 2].fetch_or(1 << (t.index % 64), Relaxed);
+                }
             }
         }
     }
+}
+
+/// Writes of persistent tables on a thread that rewrites none, while the
+/// lighting's lists are written down (`crate::list`): nothing keeps a draw
+/// from such a table meanwhile. How many, and which tables, a bit each.
+static OUTSIDE: (AtomicU64, [AtomicU64; 2]) = (AtomicU64::new(0), [const { AtomicU64::new(0) }; 2]);
+
+/// [`OUTSIDE`] since the last call.
+pub(crate) fn outside() -> (u64, u128) {
+    let [low, high] = OUTSIDE.1.each_ref().map(|w| u128::from(w.swap(0, Relaxed)));
+    (OUTSIDE.0.swap(0, Relaxed), low | high << 64)
 }
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
@@ -400,9 +420,29 @@ pub(crate) enum N {
     Dropped,
     /// Fills whose layout has +10 or +12 set.
     OddLayouts,
+    /// Entries a build found anew (not carried) that the binding stage does
+    /// not read, and of them the constant views; all constant views found
+    /// anew; and of the entries not read, those a later bind of the list
+    /// reads (the others' views were found for nothing).
+    NewUnread,
+    NewUnreadConstants,
+    NewConstants,
+    LateRead,
+    /// Builds that carried nothing from the list of the fill before for the
+    /// one reason that a staged slot had moved (`stage::moved`).
+    CarryRefusedMoved,
+    /// Pipelines set on the host list, and of them those set where the
+    /// list's pipeline was not known (its first, or work of ours between).
+    PipelineSets,
+    PipelineSetsBack,
+    /// Root views of tables' constants asked for (`State::direct_constants`),
+    /// those the table's own answers gave, those the list's memo did.
+    DirectAsked,
+    DirectTable,
+    DirectMemo,
 }
 
-const COUNTS: usize = N::OddLayouts as usize + 1;
+const COUNTS: usize = N::DirectMemo as usize + 1;
 
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -420,6 +460,12 @@ thread_local! {
 /// A thread's counts go to the total after this many additions.
 const TOGETHER: u32 = 256;
 
+/// Whether a report of these counts is printed at all ([`add`]).
+#[inline(always)]
+pub(crate) fn counting() -> bool {
+    cfg!(feature = "diagnostics") || crate::cardzones::times()
+}
+
 /// Counts `by` of `n`. The recording threads count at every bind of every
 /// table, so each counts for itself and adds to the total [`TOGETHER`] at a
 /// time (a report is short of what its threads still hold: under that many
@@ -432,7 +478,7 @@ pub(crate) fn add(n: N, by: u64) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+    if !counting() {
         return;
     }
     add_local(n, by);
@@ -483,7 +529,11 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; entries found anew \
+         that the binding stage does not read {:.0} ({:.0} of them constant views, {:.0} constant views found anew in \
+         all), {:.0} of them read by a later bind of their list; {:.1} lists carried nothing only for a staged slot that \
+         moved; pipelines set {:.0}, {:.0} of them where the list's was not known; root views of tables' constants \
+         asked {:.0}, {:.0} answered by the table's own answers, {:.0} by the list's{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -510,6 +560,16 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::NewUnread),
+        at(N::NewUnreadConstants),
+        at(N::NewConstants),
+        at(N::LateRead),
+        at(N::CarryRefusedMoved),
+        at(N::PipelineSets),
+        at(N::PipelineSetsBack),
+        at(N::DirectAsked),
+        at(N::DirectTable),
+        at(N::DirectMemo),
         carry_check_text(v),
     )
 }
@@ -545,6 +605,68 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// Tests: the persistent tables of the process, made once, each of
+/// [`TEST_TABLE_SLOTS`] slots, all zero, in memory that stays; behind them
+/// [`TEST_ARENA_SLOTS`] slots for tests' transient tables ([`test_arena`]).
+/// A test takes tables and slots no other test does.
+#[cfg(test)]
+pub(crate) const TEST_TABLES: usize = 8;
+#[cfg(test)]
+pub(crate) const TEST_TABLE_SLOTS: usize = 16;
+#[cfg(test)]
+pub(crate) const TEST_ARENA_SLOTS: usize = 1 << 16;
+
+/// The address of test table `i` ([`TEST_TABLES`]): every slot a shader
+/// resource view but the last, a constant view.
+#[cfg(test)]
+pub(crate) fn test_table(i: u32) -> u64 {
+    #[repr(align(4096))]
+    #[derive(Clone, Copy)]
+    struct Page(#[allow(dead_code)] [u8; 4096]);
+    static START: OnceLock<u64> = OnceLock::new();
+    let len = (32 * TEST_TABLE_SLOTS) as u64;
+    let start = *START.get_or_init(|| {
+        let bytes = 32 * (TEST_TABLES * TEST_TABLE_SLOTS + TEST_ARENA_SLOTS);
+        let start = Box::leak(vec![Page([0; 4096]); bytes.div_ceil(4096)].into_boxed_slice()).as_mut_ptr() as u64;
+        let mut classes = [SRV; TEST_TABLE_SLOTS];
+        classes[TEST_TABLE_SLOTS - 1] = CBV;
+        let layout = test_layout(TEST_TABLE_SLOTS as u16, &classes);
+        let tables = (0..TEST_TABLES as u32)
+            .map(|i| Table { start: start + u64::from(i) * len, end: start + u64::from(i + 1) * len, index: i })
+            .collect();
+        let made = Persistent::from_tables(tables, vec![layout; TEST_TABLES].into_boxed_slice());
+        assert!(PERSISTENT.set(made).is_ok(), "the persistent tables are made once, here");
+        start
+    });
+    start + u64::from(i) * len
+}
+
+/// The address of slot `slot` of the tests' room for transient tables.
+#[cfg(test)]
+pub(crate) fn test_arena(slot: usize) -> u64 {
+    assert!(slot < TEST_ARENA_SLOTS);
+    test_table(0) + 32 * (TEST_TABLES * TEST_TABLE_SLOTS + slot) as u64
+}
+
+/// Tests: a layout, in memory that stays, of a table of `count` slots, entry
+/// k of class `classes[k]`: the shader resource views first, then the
+/// unordered access views, then the constant views, as a layout's runs go.
+#[cfg(test)]
+pub(crate) fn test_layout(count: u16, classes: &[u32]) -> u64 {
+    let mut words = vec![0u32; 6];
+    let mut runs = [0u8; 16];
+    for (class, at) in [(SRV, 11), (UAV, 13), (CBV, 15)] {
+        for (k, _) in classes.iter().enumerate().filter(|(_, c)| **c == class) {
+            words.push((k as u32) << 16);
+            runs[at] += 1;
+        }
+    }
+    let [low, high] = count.to_le_bytes();
+    words[2] = u32::from_le_bytes([low, high, runs[10], runs[11]]);
+    words[3] = u32::from_le_bytes([runs[12], runs[13], runs[14], runs[15]]);
+    Box::leak(words.into_boxed_slice()).as_ptr() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,6 +678,36 @@ mod tests {
             vec![Table { start: 0x2000, end: 0x2200, index: 2 }, Table { start: 0x1000, end: 0x1200, index: 0 }],
             vec![0xdead_0001, 0, 0xdead_0002, 0].into_boxed_slice(),
         )
+    }
+
+    /// The report names every count once.
+    #[test]
+    fn the_text_names_each_count_once() {
+        let v: [f64; COUNTS] = std::array::from_fn(|i| (100_001 + i) as f64);
+        let text = text(&v);
+        for i in 0..COUNTS {
+            assert_eq!(text.matches(&(100_001 + i).to_string()).count(), 1, "count {i} in {text}");
+        }
+    }
+
+    /// A view's record written into a persistent table moves that table's
+    /// count and no other's, whatever writes it.
+    #[test]
+    fn a_record_written_into_a_persistent_table_is_counted() {
+        use crate::descriptor::{View, test_write, view};
+        let first = test_table(1);
+        let start = [0, 1, 2].map(writes);
+        for (n, k) in [0u64, 7, TEST_TABLE_SLOTS as u64 - 1].into_iter().enumerate() {
+            assert!(test_write(first + 32 * k, View::Constant(0x2000, 256)));
+            assert_eq!(writes(1), start[1] + n as u64 + 1);
+        }
+        assert_eq!([writes(0), writes(2)], [start[0], start[2]]);
+        // Past its end: the next table's.
+        assert!(test_write(first + 32 * TEST_TABLE_SLOTS as u64, View::Constant(0x2000, 256)));
+        assert_eq!([writes(1), writes(2)], [start[1] + 3, start[2] + 1]);
+        // And the records say what was written, where it was.
+        assert!(matches!(view(first), Some(View::Constant(0x2000, 256))));
+        assert!(view(first + 32).is_none());
     }
 
     #[test]

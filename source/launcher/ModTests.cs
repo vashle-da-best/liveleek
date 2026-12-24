@@ -145,11 +145,18 @@ namespace Liveleek {
             playing=false; mods.Store.Sync(mods.Active); Require(File.Exists(at("scripts/hello.luau")),"the next start did not place the mod.");
             var copy=mods.Store.Duplicate(id); mods.Store.Sync(copy); mods.Store.Rename(copy.Id,"  Race\tnight  ");
             Require(File.ReadAllText(Path.Combine(mods.Store.Live(copy.Id),"mods","Menu","settings.ini"))=="key=F9 mine" && mods.Store.Profile(copy.Id).Name=="Race night","a duplicate lost settings or its name.");
+            // The same for a mod that is off: what waits for it, and the file it had made itself.
+            string made_=at("mods/Menu/own.ini"); File.WriteAllText(made_,"own = 1");
+            mods.Store.Sync(mods.Store.Change(id,x=>x.Find("menu").Enabled=false));
+            var off=mods.Store.Duplicate(id); mods.Store.Sync(mods.Store.Change(off.Id,x=>x.Find("menu").Enabled=true));
+            Require(File.ReadAllText(Path.Combine(mods.Store.Live(off.Id),"mods","Menu","settings.ini"))=="key=F9 mine" && File.ReadAllText(Path.Combine(mods.Store.Live(off.Id),"mods","Menu","own.ini"))=="own = 1","a duplicate lost the settings of a mod that is off.");
+            mods.Store.Sync(mods.Store.Change(id,x=>x.Find("menu").Enabled=true)); Require(File.ReadAllText(at("mods/Menu/settings.ini"))=="key=F9 mine","duplicating took the settings from the first profile.");
+            Directory.Delete(mods.Store.ProfileFolder(off.Id),true); File.Delete(made_);
             File.WriteAllText(at("load-report.json"),"{\"done\":false,\"files\":[{\"file\":\"mods/ViceHook.dll\",\"state\":\"loaded\"},{\"file\":\"mods/Menu.asi\",\"state\":\"loading\"}]}");
             Require(view().GetProperty("installed").EnumerateArray().Single(x=>x.GetProperty("id").GetString()=="menu").GetProperty("problem").GetString().Contains("closed while"),"the mod that ended the game is not named.");
             // The page reads profiles while the worker writes them, and one that cannot be read keeps its mods' files.
             var writing=System.Threading.Tasks.Task.Run(()=>{ for(int i=0;i<150;i++) mods.Store.Change(id,x=>x.Find("menu").Previous=i%2==0?"v1.0":null); });
-            while(!writing.IsCompleted) Require(mods.Store.Profiles().Count==4,"a profile vanished while it was saved.");
+            while(!writing.IsCompleted) { int there=mods.Store.Profiles().Count; Require(there==4,"a profile vanished while it was saved: "+there); }
             writing.Wait(); string damaged=Path.Combine(mods.Store.ProfileFolder(id),"profile.json"), whole=File.ReadAllText(damaged);
             foreach(var other in mods.Store.Profiles().Where(x=>x.Id!=id)) mods.Store.Change(other.Id,x=>x.Mods.Clear());
             File.WriteAllText(damaged,"{"); mods.Store.Tidy(); File.WriteAllText(damaged,whole);
@@ -159,6 +166,157 @@ namespace Liveleek {
             var reshade=mods.Catalog.Find("reshade"); var inside=ModCatalog.Unpack(setup,Path.Combine(root,"setup"),CancellationToken.None);
             Require(String.Join(",",ModStore.Lay(reshade,inside,root,null).Files.Select(x=>x.Key+">"+x.Value))=="ReShade64.dll>dxgi.dll","ReShade was not taken from its setup.");
             Launch(install,profile,id);
+            Settings(Path.Combine(root,"settings"));
+        }
+        /// 1.3.58: the settings files of a mod (list, read, save, default) and the player's name in
+        /// multiplayer mods. Made-up files under the places the real mods use.
+        static void Settings(string root) {
+            var install=new Install(root); var profile=new Profile(); bool playing=false;
+            var mods=new ModManager(install,()=>profile,()=>install.Save(profile),()=>playing);
+            var made=mods.Store.Create("Settings"); profile.ModProfile=made.Id;
+            Action<string,string,(string Place,byte[] Data)[]> add=(mod,name,files)=>{
+                string folder=Path.Combine(mods.Store.LibraryRoot,mod,"v1");
+                foreach(var f in files) { string to=Path.Combine(folder,"files",f.Place.Replace('/','\\')); Directory.CreateDirectory(Path.GetDirectoryName(to)); File.WriteAllBytes(to,f.Data); }
+                Install.Write(Path.Combine(folder,"mod.json"),new JsonCodec().Serialize(new LibraryMod { Id=mod, Name=name, Version="v1", Repo="someone/"+mod, Files=files.Select(f=>f.Place).ToList(), Needs=new List<string>(), Assets=new List<ModAsset>(), LeftOut=new List<string>() }));
+                mods.Store.Change(made.Id,x=>x.Mods.Add(new ProfileMod { Id=mod, Name=name, Version="v1", Enabled=true }));
+            };
+            Func<string,byte[]> text=x=>new UTF8Encoding(false).GetBytes(x);
+            add("menu","Menu",new[]{ ("mods/Cars.asi",text("asi")), ("mods/Cars.ini",text("; keys\r\nmenu = F5\r\n")), ("mods/Cars/bom.ini",new byte[]{0xEF,0xBB,0xBF}.Concat(text("a=1\n")).ToArray()),
+                ("mods/Cars/old.cfg",new byte[]{(byte)'n',(byte)'=',0xE9,(byte)'\n'}), ("mods/Cars/binary.ini",new byte[]{1,0,2}), ("mods/Cars/locales/de.ini",text("x=1")), ("mods/Cars/items.txt",text("x")),
+                ("mods/Cars/README.ini",text("x")), ("mods/Cars/resource.toml",text("x")), ("mods/Cars/big.json",new byte[ModStore.ConfigLimit+1]) });
+            add("kerosene-multiplayer","Kerosene-multiplayer",new[]{ ("mods/Multi.asi",text("asi")), ("mods/Multi/settings.ini",text("# Shown to the other players\nenabled=0\nname=\nmax_players=8\n")) });
+            add("menyoo-dx12","menyoo-dx12",new[]{ ("mods/MenyooDX12.dll",text("dll")), ("mods/menyooStuff/Cards/x.png",text("png")) });
+            add("verity-online","Duomp",new[]{ ("mods/duomp.dll",text("dll")) });
+            add("revivedmp","ReVIvedMP",new[]{ ("mods/revived.dll",text("dll")) });
+            Func<ModProfile> now=()=>mods.Store.Profile(made.Id); string live=mods.Store.Live(made.Id);
+            Func<string,string> at=x=>Path.Combine(live,x.Replace('/','\\')); 
+            Func<string,string[]> kept=x=>mods.Store.ConfigBackups(made.Id,x).Select(File.ReadAllText).ToArray();
+            mods.Store.Sync(now());
+            // The list: settings only, those the mod wrote itself first, another mod's never.
+            File.WriteAllText(at("mods/Cars.json"),"{}"); File.WriteAllText(at("mods/Cars/state.ini"),"s=1"); File.WriteAllText(at("mods/Stranger.ini"),"s=1");
+            Func<string,string> list=mod=>String.Join("|",mods.Store.Configs(now(),mod).Select(x=>x.Place+(x.Shipped?"":"*")));
+            Require(list("menu")=="mods/Cars.json*|mods/Cars/state.ini*|mods/Cars.ini|mods/Cars/binary.ini|mods/Cars/bom.ini|mods/Cars/old.cfg","the settings files listed: "+list("menu"));
+            Require(list("verity-online")=="" && list("kerosene-multiplayer")=="mods/Multi/settings.ini","another mod's settings are listed.");
+            // Saving keeps line endings, the byte-order mark and an old code page, and every version before it.
+            var read=mods.Store.ReadConfig(now(),"menu","mods/Cars.ini"); Require(read.Text=="; keys\nmenu = F5\n","a settings file was read wrongly.");
+            Require(!mods.Store.SaveConfig(now(),"menu","mods/Cars.ini",read.Text) && kept("mods/Cars.ini").Length==0,"an unchanged file was written.");
+            Require(mods.Store.SaveConfig(now(),"menu","mods/Cars.ini","; keys\nmenu = F6\n") && File.ReadAllText(at("mods/Cars.ini"))=="; keys\r\nmenu = F6\r\n" && kept("mods/Cars.ini").Single()=="; keys\r\nmenu = F5\r\n","a settings file did not save with its line endings and a copy of what it was.");
+            mods.Store.SaveConfig(now(),"menu","mods/Cars/bom.ini","a=é\n"); Require(File.ReadAllBytes(at("mods/Cars/bom.ini")).SequenceEqual(new byte[]{0xEF,0xBB,0xBF}.Concat(text("a=é\n"))),"a byte-order mark was lost.");
+            Require(mods.Store.ReadConfig(now(),"menu","mods/Cars/old.cfg").Text=="n=é\n","a file that is not UTF-8 was read wrongly.");
+            mods.Store.SaveConfig(now(),"menu","mods/Cars/old.cfg","n=éa\n"); Require(File.ReadAllBytes(at("mods/Cars/old.cfg")).SequenceEqual(new byte[]{(byte)'n',(byte)'=',0xE9,(byte)'a',(byte)'\n'}),"a file that is not UTF-8 changed its encoding.");
+            Refuses("a character the file cannot hold was saved.",()=>mods.Store.SaveConfig(now(),"menu","mods/Cars/old.cfg","n=\u4e2d\n"));
+            Refuses("a file that is not text was opened.",()=>mods.Store.ReadConfig(now(),"menu","mods/Cars/binary.ini"));
+            foreach(string bad in new[]{"../profile.json","mods/Cars.asi","mods/Stranger.ini","mods/Multi/settings.ini","mods/Cars/big.json",null}) Refuses("a file that is not this mod's settings was opened: "+bad,()=>mods.Store.ReadConfig(now(),"menu",bad));
+            // A saved file is the player's: it stays over a sync and while the mod is off, until its default is put back.
+            Require(mods.Store.Configs(now(),"menu").Single(x=>x.Place=="mods/Cars.ini").Changed,"a saved file does not count as changed.");
+            mods.Store.Sync(now()); mods.Toggle("menu",false).Wait(); Require(list("menu")=="" && !File.Exists(at("mods/Cars.ini")),"a mod that is off still lists settings.");
+            mods.Toggle("menu",true).Wait(); Require(File.ReadAllText(at("mods/Cars.ini")).Contains("F6"),"a saved settings file was lost when its mod was turned off and on.");
+            mods.Store.DefaultConfig(now(),"menu","mods/Cars.ini");
+            Require(File.ReadAllText(at("mods/Cars.ini")).Contains("F5") && kept("mods/Cars.ini").Length==2 && kept("mods/Cars.ini").Any(x=>x.Contains("F6")) && !mods.Store.Configs(now(),"menu").Single(x=>x.Place=="mods/Cars.ini").Changed,"the default did not come back, or the player's version was not kept.");
+            Require(File.ReadAllText(mods.Store.Library("menu","v1").PathOf("mods/Cars.ini")).Contains("F5"),"the library's copy was written.");
+            Refuses("a file the mod did not ship was given a default.",()=>mods.Store.DefaultConfig(now(),"menu","mods/Cars.json"));
+            Versions(mods,now,at,kept);
+            // The page's view, and nothing written while the game runs.
+            mods.Open("menu"); mods.Config("menu",null);
+            Func<JsonElement> config=()=>JsonSerializer.SerializeToElement(mods.View()).GetProperty("detail").GetProperty("config");
+            Require(config().GetProperty("files").GetArrayLength()==6 && config().GetProperty("place").GetString()=="mods/Cars.json" && config().GetProperty("text").GetString()=="{}" && config().GetProperty("names").ValueKind==JsonValueKind.Null,"the settings files are not shown.");
+            mods.ConfigSave("menu","mods/Cars.json","{\"a\":1}"); Require(config().GetProperty("text").GetString()=="{\"a\":1}","the saved text is not shown.");
+            // Written by the mod after it was opened: refused once, shown as it is now, then saved.
+            File.WriteAllText(at("mods/Cars.json"),"{\"mod\":1}"); Refuses("a file the mod had written was replaced unseen.",()=>mods.ConfigSave("menu","mods/Cars.json","{\"a\":2}"));
+            Require(File.ReadAllText(at("mods/Cars.json"))=="{\"mod\":1}" && config().GetProperty("text").GetString()=="{\"mod\":1}","the mod's version is not shown."); mods.ConfigSave("menu","mods/Cars.json","{\"a\":2}"); Require(File.ReadAllText(at("mods/Cars.json"))=="{\"a\":2}","the second save.");
+            playing=true; Refuses("a settings file was saved while the game runs.",()=>mods.ConfigSave("menu","mods/Cars.json","{}")); Refuses("a default was put back while the game runs.",()=>mods.ConfigDefault("menu","mods/Cars.ini")); playing=false;
+            Names(install,profile,mods,now,at);
+        }
+        /// Every version a Save or Restore default replaced is kept under its own name: what the
+        /// page promised to keep is never written over, whatever is saved afterwards.
+        static void Versions(ModManager mods,Func<ModProfile> now,Func<string,string> at,Func<string,string[]> kept) {
+            const string place="mods/Cars.ini"; string file=at(place);
+            Action<string> save=text=>Require(mods.Store.SaveConfig(now(),"menu",place,text),"a save was not made: "+text);
+            // The player's version, gone back to the default, and then saved over: still there.
+            save("mine = 1\n"); mods.Store.DefaultConfig(now(),"menu",place); save("other = 1\n"); save("other = 2\n");
+            Require(kept(place).Contains("mine = 1\r\n") && kept(place).Contains("other = 1\r\n"),"a save after Restore default lost the version that was kept.");
+            // Many saves push out old saves only, never what Restore default replaced.
+            for(int i=0;i<ModStore.BackupsKept+5;i++) save("n = "+i+"\n");
+            Require(kept(place).Contains("mine = 1\r\n") && kept(place).Contains("n = "+(ModStore.BackupsKept+3)+"\r\n") && !kept(place).Contains("other = 1\r\n") &&
+                mods.Store.ConfigBackups(now().Id,place).Count(x=>!x.EndsWith("-before-default"))==ModStore.BackupsKept,"the versions kept: "+kept(place).Length);
+            // Read-only: refused in words, nothing changed; and once the mark is gone it works as before.
+            string[] before=kept(place); string text=File.ReadAllText(file);
+            File.SetAttributes(file,FileAttributes.ReadOnly);
+            string said=null; try { mods.Store.SaveConfig(now(),"menu",place,"x = 1\n"); } catch(InvalidOperationException e) { said=e.Message; }
+            Refuses("the default went over a read-only file.",()=>mods.Store.DefaultConfig(now(),"menu",place));
+            Require(said!=null && said.Contains("read-only") && File.ReadAllText(file)==text && kept(place).SequenceEqual(before),"a read-only settings file: "+said);
+            File.SetAttributes(file,FileAttributes.Normal); save("x = 1\n"); save("x = 2\n"); Require(kept(place).Contains("x = 1\r\n"),"a read-only file broke the versions kept for good.");
+            // Open in another program: not saved, and no version is lost or made up.
+            before=kept(place);
+            using(new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.Read)) Refuses("a file another program holds was saved.",()=>mods.Store.SaveConfig(now(),"menu",place,"x = 3\n"));
+            Require(File.ReadAllText(file)=="x = 2\r\n" && kept(place).SequenceEqual(before) && Directory.GetFiles(Path.GetDirectoryName(file),"*.tmp").Length==0,"a save that failed changed something.");
+            // No room for a version (its folder's name is taken by a file): the file stays as it is.
+            string versions=Path.Combine(mods.Store.ProfileFolder(now().Id),"config-backups","mods"), away=versions+"-away";
+            Directory.Move(versions,away); File.WriteAllText(versions,"x");
+            Refuses("a file was saved without keeping the version before.",()=>mods.Store.SaveConfig(now(),"menu",place,"x = 3\n"));
+            Require(File.ReadAllText(file)=="x = 2\r\n","a file whose version could not be kept was written."); File.Delete(versions); Directory.Move(away,versions);
+            // A file with two kinds of line end is not rewritten for nothing.
+            byte[] mixed=new UTF8Encoding(false).GetBytes("a=1\r\nb=2\nc=3\r\n"); File.WriteAllBytes(file,mixed);
+            Require(!mods.Store.SaveConfig(now(),"menu",place,mods.Store.ReadConfig(now(),"menu",place).Text) && File.ReadAllBytes(file).SequenceEqual(mixed),"a file with mixed line ends was rewritten though nothing was changed.");
+            mods.Store.DefaultConfig(now(),"menu",place);
+        }
+        static void Names(Install install,Profile profile,ModManager mods,Func<ModProfile> now,Func<string,string> at) {
+            // One line of a settings file, wherever it stands; every other line stays.
+            Require(ModIni.Set("# c\nname=\nx=1\n",null,"name","Vice")=="# c\nname=Vice\nx=1\n" && ModIni.Set("[coop]\nplayer_name = Old\n[x]\nplayer_name = keep\n","coop","player_name","New")=="[coop]\nplayer_name = New\n[x]\nplayer_name = keep\n","a line was not set in place.");
+            Require(ModIni.Set("[a]\nb = 1\n","coop","player_name","New")=="[a]\nb = 1\n\n[coop]\nplayer_name = New\n" && ModIni.Set("[coop]\nport = 1\n\n[x]\ny = 2\n","coop","player_name","New")=="[coop]\nport = 1\nplayer_name = New\n\n[x]\ny = 2\n","a missing key went to the wrong place.");
+            Require(ModIni.Set("","coop","player_name","New")=="[coop]\nplayer_name = New\n" && ModIni.Set("x=1",null,"name","New")=="x=1\nname=New\n" && ModIni.Get("; name=no\n[a]\nname=\"Quoted\"\n","a","name")=="Quoted" && ModIni.Get("[a]\nname=x\n","b","name")==null,"a settings line was read or added wrongly.");
+            Require(ModNames.Rules.Select(x=>x.Mod).Distinct().Count()==ModNames.Rules.Length && ModNames.Rules.All(x=>(x.Env==null)!=(x.Anchor==null)),"the name rules.");
+            foreach(var rule in ModNames.Rules) Require(rule.As("Vice City 86")!=null && rule.As("Vice City 86").Length<=20,"a name rule: "+rule.Mod);
+            // At a start: a file the mod has made gets the name; one it has not made is not created.
+            Directory.CreateDirectory(Path.GetDirectoryName(at("mods/menyooStuff/menyooConfig.ini")));
+            File.WriteAllText(at("mods/menyooStuff/menyooConfig.ini"),"[ui]\r\nscale = 1\r\n[coop]\r\nport = 1\r\nplayer_name = Player\r\n");
+            var changed=mods.Store.WriteNames(now(),"Vice City 86");
+            Require(String.Join("|",changed.OrderBy(x=>x,StringComparer.Ordinal))=="Kerosene-multiplayer|menyoo-dx12" && File.ReadAllText(at("mods/Multi/settings.ini")).Contains("\nname=Vice_City_86\nmax_players=8\n") &&
+                File.ReadAllText(at("mods/menyooStuff/menyooConfig.ini"))=="[ui]\r\nscale = 1\r\n[coop]\r\nport = 1\r\nplayer_name = Vice City 86\r\n" && !File.Exists(at("mods/duomp/online.ini")),"the player's name in the mods' files: "+String.Join("|",changed));
+            Require(mods.Store.WriteNames(now(),"Vice City 86").Count==0 && mods.Store.WriteNames(now(),"").Count==0,"a name that is there already was written again.");
+            // The launcher's own write: no version is kept for it, and a shipped file nobody had
+            // changed still counts as unchanged, so that an update of the mod brings its new settings.
+            Require(mods.Store.ConfigBackups(now().Id,"mods/Multi/settings.ini").Count==0 && !mods.Store.Configs(now(),"kerosene-multiplayer").Single().Changed,"the name made a shipped settings file count as changed.");
+            // Only the name's characters change: line ends that are mixed, quotes and a comment stay.
+            Require(ModIni.Change("a=1\r\nname = \"Old\"  ; shown to others\nb=2\r\n",null,"name","New")=="a=1\r\nname = \"New\"  ; shown to others\nb=2\r\n","more than the name was changed.");
+            File.WriteAllText(at("mods/menyooStuff/menyooConfig.ini"),"[coop]\r\nport = 1\nplayer_name = Player\r\nend = 1\n"); mods.Store.WriteNames(now(),"Vice City 86");
+            Require(File.ReadAllText(at("mods/menyooStuff/menyooConfig.ini"))=="[coop]\r\nport = 1\nplayer_name = Vice City 86\r\nend = 1\n","the name rewrote the file's line ends.");
+            // A name the game refuses goes to no mod.
+            foreach(string bad in new[]{ "9 lives","na\"me","Abcdefghijklmnop" }) Require(mods.Store.WriteNames(now(),bad).Count==0 && ModNames.Environment(now(),bad).Count==0,"a name the game refuses went to the mods: "+bad);
+            // One file that cannot be written does not keep the name from the others.
+            var failed=new List<string>(); File.SetAttributes(at("mods/Multi/settings.ini"),FileAttributes.ReadOnly);
+            Require(mods.Store.WriteNames(now(),"Raul",failed).SequenceEqual(new[]{ "menyoo-dx12" }) && failed.SequenceEqual(new[]{ "Kerosene-multiplayer" }) && File.ReadAllText(at("mods/menyooStuff/menyooConfig.ini")).Contains("player_name = Raul"),"one bad file stopped the other names: "+String.Join("|",failed));
+            File.SetAttributes(at("mods/Multi/settings.ini"),FileAttributes.Normal);
+            Require(mods.Store.NamesHeld(now()).Count==2,"the mods that hold a name are not known."); mods.Store.WriteNames(now(),"Vice City 86");
+            Require(mods.Store.WriteNames(now(),"V").Count==1 && File.ReadAllText(at("mods/Multi/settings.ini")).Contains("name=Vice_City_86"),"a name too short for a mod was given to it.");
+            // Shown on the mod's page, with what it says now.
+            profile.Advanced[Launcher.NameKey]="Lucia"; mods.Open("verity-online"); mods.Config("verity-online",null);
+            Func<JsonElement> names=()=>JsonSerializer.SerializeToElement(mods.View()).GetProperty("detail").GetProperty("config").GetProperty("names");
+            Require(names().GetProperty("place").GetString()=="mods/duomp/online.ini" && names().GetProperty("now").ValueKind==JsonValueKind.Null && names().GetProperty("fits").GetString()=="Lucia","a mod without its file yet.");
+            Refuses("a name went into a file the mod has not made.",()=>mods.ConfigName("verity-online"));
+            Directory.CreateDirectory(Path.GetDirectoryName(at("mods/duomp/online.ini"))); File.WriteAllText(at("mods/duomp/online.ini"),"name=Player\nlook=0\n");
+            mods.ConfigName("verity-online"); Require(File.ReadAllText(at("mods/duomp/online.ini"))=="name=Lucia\nlook=0\n" && names().GetProperty("now").GetString()=="Lucia","the name did not reach the mod's file.");
+            // With the switch off, a name given by hand is the player's own change: nothing would write
+            // it again, so it is kept over an update and while the mod is off.
+            string multi=at("mods/Multi/settings.ini"); Func<bool> counts=()=>mods.Store.Configs(now(),"kerosene-multiplayer").Single().Changed;
+            Action<bool> turn=on=>mods.Store.Sync(mods.Store.Change(now().Id,x=>x.Find("kerosene-multiplayer").Enabled=on));
+            mods.ConfigName("kerosene-multiplayer"); Require(!counts() && File.ReadAllText(multi).Contains("name=Lucia"),"a name the launcher keeps writing made the file count as changed.");
+            mods.Store.DefaultConfig(now(),"kerosene-multiplayer","mods/Multi/settings.ini"); profile.NameInMods=false;
+            mods.ConfigName("kerosene-multiplayer"); Require(counts(),"a name given by hand does not count as a change of the player's.");
+            turn(false); Require(!File.Exists(multi),"the file of a mod that is off stayed."); turn(true);
+            Require(File.ReadAllText(multi).Contains("name=Lucia"),"a name given by hand was lost when the mod was turned off and on."); profile.NameInMods=true;
+            // A read-only mark does not stop the next start: unchanged, the file goes and comes back.
+            mods.Store.DefaultConfig(now(),"kerosene-multiplayer","mods/Multi/settings.ini"); File.SetAttributes(multi,FileAttributes.ReadOnly);
+            turn(false); Require(!File.Exists(multi),"a read-only file of a mod that is off stayed."); turn(true); Require(File.Exists(multi) && !counts(),"a file that had been read-only did not come back.");
+            // By a variable: only for a mod that is on, with the switch on and a name set.
+            Directory.CreateDirectory(install.Shaders); File.WriteAllText(install.Runtime,"inert"); File.WriteAllText(Path.Combine(install.Shaders,"t.dxil"),"inert");
+            string game=Path.Combine(install.Root,"game"); Directory.CreateDirectory(game); File.WriteAllText(Path.Combine(game,Install.GameName),"inert"); profile.Game=game;
+            Func<string,string> set=key=>{ var env=install.StartInfo(profile).EnvironmentVariables; return env.ContainsKey(key) ? env[key] : null; };
+            Require(set("REVIVED_NAME")=="Lucia" && set("VIMP_NAME")==null && set(Launcher.NameKey)=="Lucia","the name's variables.");
+            profile.NameInMods=false; Require(set("REVIVED_NAME")==null && set(Launcher.NameKey)=="Lucia","the switch for mods' names."); profile.NameInMods=true;
+            mods.Store.Change(now().Id,x=>x.Find("revivedmp").Enabled=false); Require(set("REVIVED_NAME")==null,"a mod that is off got the name.");
+            mods.Store.Change(now().Id,x=>x.Find("revivedmp").Enabled=true); profile.ModsEnabled=false; Require(set("REVIVED_NAME")==null,"the name went to mods that are switched off."); profile.ModsEnabled=true;
+            Require(new JsonCodec().Deserialize<Profile>("{\"Console\":\"series-s\"}").NameInMods,"a profile of an older launcher starts with the switch off.");
         }
         /// What the runtime is given: the profile's folder, or no mods at all.
         static void Launch(Install install,Profile profile,string id) {

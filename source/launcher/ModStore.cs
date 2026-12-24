@@ -72,13 +72,14 @@ namespace Liveleek {
         }
         internal List<ModProfile> Profiles() { return Profiles(out _); }
         /// `every`: no profile was left out because its file could not be read.
-        List<ModProfile> Profiles(out bool every) {
+        internal List<ModProfile> Profiles(out bool every) {
             var list=new List<ModProfile>(); every=true;
             if(Directory.Exists(ProfilesRoot)) foreach(string folder in Directory.GetDirectories(ProfilesRoot)) {
                 string file=Path.Combine(folder,"profile.json");
-                if(!SafeName(Path.GetFileName(folder)) || !File.Exists(file)) continue;
+                if(!SafeName(Path.GetFileName(folder))) continue;
                 try {
-                    string text; lock(profileFiles) text=ReadProfile(file);
+                    // Looked for under the lock too: while a profile is replaced there is a moment without the file.
+                    string text; lock(profileFiles) { if(!File.Exists(file)) continue; text=ReadProfile(file); }
                     var p=new JsonCodec().Deserialize<ModProfile>(text);
                     if(p==null) { every=false; continue; }
                     p.Id=Path.GetFileName(folder); p.Name=CleanName(p.Name);

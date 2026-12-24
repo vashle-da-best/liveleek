@@ -397,7 +397,7 @@ namespace Liveleek {
             };
             Action<string> select=name=>{
                 while(content.Controls.Count>0) content.Controls[0].Dispose();
-                var tab=actions[name](); tab.Dock=DockStyle.Fill; content.Controls.Add(tab);
+                var tab=actions[name](); tab.Dock=DockStyle.Fill; content.Controls.Add(tab); FitNow(tab);
                 foreach(PillButton button in choices.Controls) { button.Selected=button.Text==name; button.Invalidate(); }
             };
             foreach(string name in actions.Keys) {
@@ -478,7 +478,7 @@ namespace Liveleek {
                     if(!autoState.IsDisposed) autoState.Text="Auto setup failed: "+error.GetBaseException().Message;
                 } finally { busy=false; }
             },true);
-            Row(t,"Automatic setup",autoState,auto);
+            WideRow(t,"Automatic setup",autoState,auto);
 
             // Resizable BAR on its own: what the runtime reports, and its switches alone.
             var rebarState=Label("Checks Resizable BAR the way the game will (larp.exe gpu-caps).",10,false,Theme.Muted);
@@ -506,7 +506,7 @@ namespace Liveleek {
                     useRebar.Enabled=rebarFound.FedHeap!=null || rebarFound.Cvv!=null;
                 } catch(Exception error) { if(!rebarState.IsDisposed) rebarState.Text=error.GetBaseException().Message; }
             });
-            Row(t,"Resizable BAR",rebarState,Buttons(check,useRebar));
+            WideRow(t,"Resizable BAR",rebarState,Buttons(check,useRebar));
 
             // Step by step, as before.
             var adapters=new DarkCombo { DropDownStyle=ComboBoxStyle.DropDownList, BackColor=Theme.Input, ForeColor=Theme.Text, FlatStyle=FlatStyle.Flat };
@@ -562,15 +562,15 @@ namespace Liveleek {
             });
             Row(t,"Graphics adapter",adapters,inspect);
             Row(t,"VRAM (MiB)",manual,preview);
-            Row(t,"Suggested settings",recommendation,apply);
+            WideRow(t,"Suggested settings",recommendation,apply);
             // The decoded-data caches.
             var diskState=Label(DiskCacheLine(),10,false,Theme.Muted);
             diskState.MinimumSize=new Size(0,40);
-            Row(t,"Disk cache",diskState,Action("Clear disk cache",()=>Apply(()=>ClearDiskCache(diskState))));
+            WideRow(t,"Disk cache",diskState,Action("Clear disk cache",()=>Apply(()=>ClearDiskCache(diskState))));
             Row(t,"Disk cache cap (GB)",Choice(SwitchOr(DiskCacheKey,"Default (256)"),new[]{"Default (256)","5","10","20","40","80"},
                 v=>SetSwitch(DiskCacheKey,v.StartsWith("Default",StringComparison.Ordinal) ? null : v)));
             string ramNow=SwitchOr(RamCacheKey,"Default (1024)");
-            Row(t,"RAM cache (MiB)",Choice(ramNow=="0" ? "Off" : ramNow,new[]{"Off","512","Default (1024)","2048","4096","8192"},
+            WideRow(t,"RAM cache (MiB)",Choice(ramNow=="0" ? "Off" : ramNow,new[]{"Off","512","Default (1024)","2048","4096","8192"},
                 v=>SetSwitch(RamCacheKey,v=="Off" ? "0" : v.StartsWith("Default",StringComparison.Ordinal) ? null : v)),
                 Label("Decoded game data kept in memory; takes effect at the next start.",9,false,Theme.Muted));
             var heap=new DarkCombo { DropDownStyle=ComboBoxStyle.DropDownList, BackColor=Theme.Input, ForeColor=Theme.Text };
@@ -581,10 +581,10 @@ namespace Liveleek {
                 try { string result=await Task.Run(()=>RunRuntime("nv-profile")); if(!driver.IsDisposed) driver.Text=result; }
                 catch(Exception error) { if(!driver.IsDisposed) driver.Text=error.GetBaseException().Message; }
             }));
-            Row(t,"Driver tools",Label("Driver changes require administrator approval.",10,false,Theme.Muted),
+            WideRow(t,"Driver tools",Label("Driver changes require administrator approval.",10,false,Theme.Muted),
                 Action("Remove override",()=>Apply(()=>NvidiaSetup("RemoveNvidia",1024))));
             var shortcutState=Label(ShortcutState(),10,false,Theme.Muted);
-            Row(t,"Desktop shortcut",shortcutState,Action("Create shortcut",()=>Apply(()=>{
+            WideRow(t,"Desktop shortcut",shortcutState,Action("Create shortcut",()=>Apply(()=>{
                 CreateDesktopShortcut();
                 shortcutState.Text=ShortcutState();
                 message.Text="Liveleek shortcut added to your desktop.";

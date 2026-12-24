@@ -2,18 +2,18 @@
 
 <p align="center"><img src="Liveleek-logo.png" alt="Liveleek" width="560"></p>
 
-Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.54.1.bunny**.
+Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.58.ribbit**.
 
-[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.54.1.bunny.md) · [Runtime options](docs/environment-variables.md)
+[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.58.ribbit.md) · [Runtime options](docs/environment-variables.md)
 
 Join the [Fluxer community](https://fluxer.gg/OA2xEDKf).
 
 ## What's new
 
-- **Update hotfix.** Updating from 1.3.43 and older no longer stops at "Unsupported update entry: bin/larp-compat.exe". Check for updates again, or run `Liveleek-Hotfix-1.3.54.1.exe` from the release. See the [release notes](RELEASE-NOTES-1.3.54.1.bunny.md).
-- **Mod menus and HUD with frame generation on.** What mods draw through VISE, such as an emote wheel, is now visible while DLSS frame generation runs. See the [release notes](RELEASE-NOTES-1.3.54.bunny.md).
-- **Mods page fixes.** Profiles, ReShade and mods with several builds install and save more reliably, and Discover says where its mods are indexed from. See the [Mods guide](docs/mods.md).
-- **Separate mod profiles.** Create, duplicate and share sets of mods with codes. The global Mods switch can disable loading while keeping profiles intact.
+- **Faster and steadier driving.** Lighting work is prepared on threads of its own, hot shaders are smaller, and shaders commonly met in play are loaded before the city appears. The first start after updating takes much longer than usual. See the [release notes](RELEASE-NOTES-1.3.58.ribbit.md).
+- **Benchmark mode.** A fixed route flown with your settings, with a result and suggestions at the end. It is based on [rbench](https://github.com/PoolBoyVI/rbench) by PoolBoyVI and its contributors. See the [launcher guide](docs/liveleek-launcher.md#benchmark).
+- **A new launcher layout.** The window resizes, settings are real switches with a search, and saves from other builds can be found and copied.
+- **Crash reports.** If the game crashes, the launcher says why as far as it can tell and offers a small log with private details removed.
 
 ## First run
 
@@ -44,9 +44,11 @@ Close the game and use **Updates → Apply update** with the UPDATE ZIP and its 
 
 ## Source and credits
 
+Benchmark mode is an edit of [rbench](https://github.com/PoolBoyVI/rbench) by PoolBoyVI and the rbench contributors, with the flight and route by the VIrage Team and the script hook by the ScriptHook VI contributors. It is not an official rbench version, and results cannot be compared with rbench's. Licences are in `licenses/benchmark`, and the source is a ZIP of its own on the release page.
+
 Liveleek is based on LarpCity, descended from VIctory and CNF's larp. See [source identity](SOURCE-COMMIT.txt), [upstream notes](README-LarpCity.md), [source audit](docs/vodka-source-audit.md) and [license](LICENSE). The source is under `source/`.
 
-For a Windows build, install Rust 1.98.1, Visual Studio C++ Build Tools and the Windows SDK. Set `$env:LARP_BUILD = '1.3.54.bunny'` and run `cargo build --release -p larp` from the Rust workspace. The launcher and Setup use the .NET SDK. See `source/launcher/Build.ps1` and `source/installer/Build.ps1`.
+For a Windows build, install Rust 1.98.1, Visual Studio C++ Build Tools and the Windows SDK. Set `$env:LARP_BUILD = '1.3.58.ribbit'` and run `cargo build --release -p larp` from the Rust workspace. The launcher and Setup use the .NET SDK. See `source/launcher/Build.ps1` and `source/installer/Build.ps1`.
 
 ## Research credits
 

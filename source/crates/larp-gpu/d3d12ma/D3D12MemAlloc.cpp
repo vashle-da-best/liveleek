@@ -216,6 +216,11 @@ especially to test compatibility with D3D12_RESOURCE_HEAP_TIER_1 on modern GPUs.
 
 #define D3D12MA_IID_PPV_ARGS(ppType)   __uuidof(**(ppType)), reinterpret_cast<void**>(ppType)
 
+// larp: in shim.cpp; the move this thread searches a place for (null: none), and whether it
+// passes over a heap.
+const void* larp_d3d12ma_moving() noexcept;
+bool larp_d3d12ma_passes(const void* move, ID3D12Heap* heap) noexcept;
+
 namespace D3D12MA
 {
 static constexpr UINT HEAP_TYPE_COUNT = 5;
@@ -5830,6 +5835,7 @@ public:
 
     void Free(Allocation* hAllocation);
     UINT64 TrimEmptyBlock();
+    ID3D12Heap* EmptyHeap();
 
     HRESULT CreateResource(
         UINT64 size,
@@ -8788,6 +8794,18 @@ UINT64 BlockVector::TrimEmptyBlock()
     return bytes;
 }
 
+// larp: so that a heap that emptied but stays here is not taken for one that went back.
+ID3D12Heap* BlockVector::EmptyHeap()
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    for (size_t i = m_HasEmptyBlock ? m_Blocks.size() : 0; i > 0; --i)
+    {
+        if (m_Blocks[i - 1]->m_pMetadata->IsEmpty())
+            return m_Blocks[i - 1]->GetHeap();
+    }
+    return NULL;
+}
+
 HRESULT BlockVector::CreateResource(
     UINT64 size,
     UINT64 alignment,
@@ -8969,11 +8987,18 @@ HRESULT BlockVector::AllocatePage(
 
     // 1. Search existing allocations
     {
+        // larp: a move out of a heap that is being emptied passes over the heaps it may not land in
+        // (shim.cpp `larp_d3d12ma_passes`). Only such a move sets this.
+        const void* const larpMove = larp_d3d12ma_moving();
         // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
         for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
+            if (larpMove && larp_d3d12ma_passes(larpMove, pCurrBlock->GetHeap()))
+            {
+                continue;
+            }
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,
@@ -10195,6 +10220,12 @@ UINT64 Pool::TrimEmptyBlock()
 {
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     return m_Pimpl->GetBlockVector()->TrimEmptyBlock();
+}
+
+ID3D12Heap* Pool::EmptyHeap()
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return m_Pimpl->GetBlockVector()->EmptyHeap();
 }
 
 void Pool::CalculateStatistics(DetailedStatistics* pStats)

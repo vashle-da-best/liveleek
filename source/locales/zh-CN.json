@@ -70,6 +70,7 @@
         "look.menu_style.new": "新",
         "look.options": "选项",
         "look.pending_restart": "部分更改将在游戏重启后生效。",
+        "look.perf.full": "完整（开发）",
         "look.perf.medium": "中",
         "look.perf.small": "小",
         "look.preset.performance.applied": "已应用性能预设。选择“恢复之前的设置”即可撤销。",

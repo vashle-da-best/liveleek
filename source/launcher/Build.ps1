@@ -15,6 +15,14 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'SystemSetup.ps1') -Destination 
 $exe = Join-Path $OutputDirectory 'Liveleek.exe'
 if (!(Test-Path -LiteralPath $exe)) { throw 'Publish did not produce Liveleek.exe.' }
 if (!$SkipTests) {
+    # The self-test looks for every variable the launcher writes in the runtime's source. Without
+    # it the report says that this check was not run.
+    # LIVELEEK_RUNTIME_SOURCE set beforehand names another copy of it.
+    $source = if ($env:LIVELEEK_RUNTIME_SOURCE) { $env:LIVELEEK_RUNTIME_SOURCE } else { Join-Path $PSScriptRoot '..\..\source' }
+    if (Test-Path -LiteralPath $source) {
+        $env:LIVELEEK_RUNTIME_SOURCE = [IO.Path]::GetFullPath($source)
+        $env:LIVELEEK_LAUNCHER_SOURCE = $PSScriptRoot
+    }
     foreach ($test in @('--self-test','--web-self-test')) {
         $report = Join-Path $OutputDirectory ($test.TrimStart('-') + '.txt')
         Remove-Item -LiteralPath $report,($report+'.error.txt') -Force -ErrorAction SilentlyContinue

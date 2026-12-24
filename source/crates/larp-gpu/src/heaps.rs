@@ -1482,7 +1482,11 @@ mod trim_tests {
         assert_eq!(POOLS.len(), Kind::CardLasting as usize + 1);
         assert!(Kind::CardScratch.on_card() && on_card(Kind::CardScratch as usize));
         assert_eq!(heap_bytes(Kind::CardScratch), heap_bytes(Kind::Card));
-        assert_eq!(card_occupancy(), [[0; 5]; 5]);
+        // (Other tests of this program may have made copies: they fill the
+        // copies' pool, the second here, and no other.)
+        let mut pools = card_occupancy();
+        pools[1] = [0; 5];
+        assert_eq!(pools, [[0; 5]; 5]);
     }
 
     #[test]

@@ -19,6 +19,9 @@ extern "system" fn create_device(
 ) -> HRESULT {
     larp_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     larp_gpu::on_failure(host_gpu_failed);
+    // Set here, before any picture is shown: the layer's own window exists
+    // only once the title presents, which needs this device.
+    larp_gpu::on_close(super::lifecycle::own_window_closed);
     device::create(adapter, parameters, iid, out)
 }
 
@@ -28,6 +31,10 @@ fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
+    super::lifecycle::lost("The graphics card stopped answering");
+    // The end below stops the thread that writes the log.
+    larp_core::logging::flush();
+    // One code for every failure; the real error is first in the line above.
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
@@ -102,3 +109,59 @@ pub(crate) fn module() -> HleModule {
 pub use larp_gpu::hud_layout::{
     enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
 };
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "LARP_TEST_GPU_FAILURE_CHILD";
+
+    fn child(how: &str, log: &std::path::Path) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "modules::d3d12x::tests::a_lost_card_ends_the_run_with_its_last_lines", "--nocapture"])
+            .env(CHILD, how)
+            .env("LARP_TEST_GPU_FAILURE_LOG", log)
+            .env("LARP_CRASH_DUMP", "0")
+            .env("NO_COLOR", "1")
+            .env_remove("LARP_LOG")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Real processes (this test again) that end as a run with a lost card
+    /// does, and as one whose title ends itself does.
+    #[test]
+    fn a_lost_card_ends_the_run_with_its_last_lines() {
+        if let Ok(how) = std::env::var(CHILD) {
+            larp_core::logging::init();
+            larp_loader::log_crashes_to(std::env::var_os("LARP_TEST_GPU_FAILURE_LOG").unwrap().into());
+            for i in 0..200 {
+                tracing::warn!("line {i}");
+            }
+            if how == "title" {
+                crate::modules::kernel::TerminateProcess(-1isize as *mut _, 9);
+            }
+            tracing::error!("0x887A0006: the last line");
+            super::host_gpu_failed("0x887A0006: the last line");
+        }
+        let folder = std::env::temp_dir().join(format!("larp-gpu-failure-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("crashes.log");
+
+        let out = child("card", &file).output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code().map(|c| c as u32), Some(0x887A_0005), "{log}");
+        assert!(log.contains(": 0x887A0006: the last line"), "{log}");
+        assert!(log.contains("larp: host GPU failure: 0x887A0006: the last line\n"), "{log}");
+        let entries = std::fs::read_to_string(&file).unwrap();
+        assert!(entries.contains("\nlarp: host GPU failure: 0x887A0006: the last line\n\n"), "{entries}");
+
+        let out = child("title", &file).output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(9), "{log}");
+        assert!(log.lines().last().is_some_and(|l| l.contains("title: terminates the process code=9")), "{log}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}

@@ -355,6 +355,18 @@ impl Sparse {
         })
     }
 
+    /// `f` with the question of [`Sparse::first_held`] for one range (bytes at, length), asked as
+    /// often as it likes under one lock: for a search that stops at the first range held.
+    /// `None` once the buffer is gone.
+    pub(crate) fn look_held<R>(&self, f: impl FnOnce(&dyn Fn(u64, u64) -> bool) -> R) -> Option<R> {
+        let r = registry();
+        let entry = r.buffers.get(&self.id)?;
+        Some(f(&|at, len| {
+            span_chunks(self.width, self.chunk, at, len)
+                .is_some_and(|(first, last)| (first..=last).all(|c| entry.chunks.contains_key(&c)))
+        }))
+    }
+
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {

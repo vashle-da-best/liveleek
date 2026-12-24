@@ -24,12 +24,23 @@
 //!
 //! Entries are written by one thread from a queue of at most 256 MiB of
 //! decoded bytes; a result that does not fit is not stored (counted). The
-//! store stops taking entries at `LARP_DSTORAGE_CACHE_GB` of data
-//! (256 by default), or sooner when storing more would leave its drive
-//! with less than [`KEEP_FREE`] free ([`Room`]).
+//! data ends at `LARP_DSTORAGE_CACHE_GB` (256 by default), or sooner where
+//! more would leave its drive with less than [`KEEP_FREE`] free ([`Room`]).
+//!
+//! At that end the store turns over (1.3.58; [`turn`]): the writer goes back
+//! to the start of the data and writes over the oldest records, which are
+//! let go as it reaches them, so the store follows where the title is played
+//! instead of holding only what it saw first. Before, it stopped storing
+//! there, and every texture not yet in it was decoded each time it streamed
+//! in. The two files' layout does not change for it. An index record whose
+//! data a later record lies over is ignored when the index is read (records
+//! are read in the order they were written), and an index with more such
+//! records than live ones is written anew ([`rewrite_index`]). A hit is
+//! checked as before, so a record written over while it is read is a miss.
+//! `LARP_DSTORAGE_TURNOVER=0`: nothing more is stored at the end, as before.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -102,6 +113,13 @@ static STORED_BYTES: AtomicU64 = AtomicU64::new(0);
 static DUPLICATES: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static OVER_CAP: AtomicU64 = AtomicU64::new(0);
+/// Records let go to make room for newer ones ([`turn`]).
+static TURNED: AtomicU64 = AtomicU64::new(0);
+/// The store has turned over in this run (said once).
+static TURNING: AtomicBool = AtomicBool::new(false);
+/// An index is written anew at the start when it holds this many records
+/// of data since written over, and more of them than live ones.
+const INDEX_SLACK: usize = 1024;
 static CHECKED: AtomicU64 = AtomicU64::new(0);
 static DIFFERENT: AtomicU64 = AtomicU64::new(0);
 static ENTRIES: AtomicU64 = AtomicU64::new(0);
@@ -137,6 +155,8 @@ type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 struct Store {
     data: PathBuf,
     cap: u64,
+    /// At the data's end the oldest records make room (`LARP_DSTORAGE_TURNOVER`).
+    turnover: bool,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
     queue: Mutex<VecDeque<Entry>>,
@@ -148,6 +168,7 @@ impl Store {
         Self {
             data: dir.join("data.bin"),
             cap,
+            turnover: true,
             index: RwLock::new(IndexMap::default()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
@@ -176,6 +197,12 @@ struct Entry {
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
+
+/// Whether a value of `LARP_DSTORAGE_TURNOVER` leaves the turning over on:
+/// all but `0`, `off` and `false`.
+fn turnover_for(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
 
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -217,7 +244,8 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
     let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
-    let store = Store::new(&dir, cap);
+    let mut store = Store::new(&dir, cap);
+    store.turnover = turnover_for(std::env::var("LARP_DSTORAGE_TURNOVER").ok().as_deref());
     if STORE.set(store).is_err() {
         return;
     }
@@ -264,12 +292,132 @@ fn identity() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// The open data and index files and where each ends.
+/// A data record in the file: where it starts, its length, its key.
+#[derive(Clone, Copy)]
+struct Placed {
+    offset: u64,
+    len: u64,
+    key: Key,
+}
+
+/// The live records by where they start: their length and key.
+type Lying = BTreeMap<u64, (u64, Key)>;
+
+/// Lets go of the record of `lying` that starts at `at`, and of its key in
+/// `map` if the key still names that record.
+fn forget(lying: &mut Lying, map: &mut IndexMap, at: u64) {
+    if let Some((_, key)) = lying.remove(&at)
+        && map.get(&key).is_some_and(|loc| loc.offset == at)
+    {
+        map.remove(&key);
+    }
+}
+
+/// Lets go of the records of `lying` that lie in `from..to`, where a later
+/// record was written; how many.
+fn lie_over(lying: &mut Lying, map: &mut IndexMap, from: u64, to: u64) -> u64 {
+    // At most one record starts before `from` and reaches into it.
+    let before = lying.range(..from).next_back().filter(|&(&at, &(len, _))| at + len > from).map(|(&at, _)| at);
+    let gone: Vec<u64> = before.into_iter().chain(lying.range(from..to).map(|(&at, _)| at)).collect();
+    for &at in &gone {
+        forget(lying, map, at);
+    }
+    gone.len() as u64
+}
+
+/// The open data and index files, where the writer is in each, and what the
+/// data holds.
 struct Files {
     data: std::fs::File,
     index: std::fs::File,
+    /// Where the next data record goes: the end of the newest one.
     data_end: u64,
     index_end: u64,
+    /// Where the data ends: the data file's length. `data_end` until the
+    /// store has turned over.
+    high: u64,
+    /// The live records in the order the writer reaches them: those from
+    /// `data_end` on (the oldest, of the turn before), then those before it.
+    order: VecDeque<Placed>,
+    /// The drive's room, looked at when the data grows; `None`: not asked
+    /// (the writer sets it; tests leave it).
+    room: Option<Room>,
+}
+
+impl Files {
+    /// Lets go of the records that start in `from..to`, which are at the
+    /// front of `order`: the next record is written there.
+    fn let_go(&mut self, store: &Store, from: u64, to: u64) {
+        let mut gone = Vec::new();
+        while let Some(placed) = self.order.front().copied()
+            && placed.offset >= from
+            && placed.offset < to
+        {
+            gone.push(placed);
+            self.order.pop_front();
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+        for placed in &gone {
+            if index.get(&placed.key).is_some_and(|loc| loc.offset == placed.offset) {
+                index.remove(&placed.key);
+            }
+        }
+        ENTRIES.store(index.len() as u64, Relaxed);
+        TURNED.fetch_add(gone.len() as u64, Relaxed);
+    }
+
+    /// Back to the start of the data ([`Turn::Wrap`]): the records from the
+    /// writer's place to the data's end are the oldest and are let go, and
+    /// the file is cut where they began.
+    fn wrap(&mut self, store: &Store) -> std::io::Result<()> {
+        let head = self.data_end;
+        self.let_go(store, head, u64::MAX);
+        if self.high > head {
+            self.data.set_len(head)?;
+            self.high = head;
+        }
+        self.data_end = HEADER;
+        if !TURNING.swap(true, Relaxed) {
+            tracing::info!(
+                cap_gb = store.cap >> 30,
+                gb = format_args!("{:.2}", self.high as f64 / (1u64 << 30) as f64),
+                "dstorage store: at its end; it turns over from here, the oldest entries making room for new ones (LARP_DSTORAGE_TURNOVER=0: nothing more is stored instead)"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// What the writer does with a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// Written where the writer is.
+    Append,
+    /// Written at the start of the data, over the oldest records.
+    Wrap,
+    /// Not stored; `cap`: for the cap, else for the drive's room.
+    Refuse { cap: bool },
+}
+
+/// Where a record of `len` bytes goes, with the writer at `head` and the
+/// data ending at `high`: where it is if the record ends under `cap` there,
+/// else (with `turnover`) at the start of the data. `room(end, more)`: whether the drive
+/// takes `more` bytes after `end`, asked only where the data would grow.
+fn turn(head: u64, high: u64, len: u64, cap: u64, turnover: bool, room: &mut dyn FnMut(u64, u64) -> bool) -> Turn {
+    let mut fits = |at: u64| {
+        let end = at.saturating_add(len);
+        end <= cap && (end <= high || room(high, end - high))
+    };
+    if fits(head) {
+        Turn::Append
+    } else if turnover && head > HEADER && fits(HEADER) {
+        Turn::Wrap
+    } else {
+        Turn::Refuse { cap: head.saturating_add(len) > cap }
+    }
 }
 
 /// How far the data may grow and still leave [`KEEP_FREE`] on the drive,
@@ -364,13 +512,19 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             index,
             data_end: HEADER,
             index_end: HEADER,
+            high: HEADER,
+            order: VecDeque::new(),
+            room: None,
         });
     }
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
     let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
-    let (mut data_end, mut bad) = (HEADER, 0u64);
+    // The live records by where they lie: what a later record was written
+    // over (a store that has turned over) is found there and let go.
+    let mut lying = Lying::new();
+    let (mut head, mut bad, mut over) = (HEADER, 0u64, 0u64);
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
     let mut at = HEADER;
@@ -395,9 +549,18 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 continue;
             }
             let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
+            let end = loc.offset + loc.record_len();
+            over += lie_over(&mut lying, &mut map, loc.offset, end);
             // A later record of a key (one stored again after a bad read) wins.
-            map.insert(key, loc);
-            data_end = data_end.max(loc.offset + loc.record_len());
+            if let Some(was) = map.insert(key, loc)
+                && was.offset != loc.offset
+            {
+                lying.remove(&was.offset);
+            }
+            lying.insert(loc.offset, (loc.record_len(), key));
+            // Records are read in the order they were written: the last is
+            // the newest, and the writer goes on after it.
+            head = end;
         }
         remaining -= take;
         at += bytes as u64;
@@ -406,27 +569,107 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     if index_len > index_end {
         index.set_len(index_end)?;
     }
-    if data_len > data_end {
-        data.set_len(data_end)?;
+    // A cap set lower than the data: what lies past it is let go.
+    let past: Vec<u64> = lying.iter().filter(|&(&at, &(len, _))| at + len > store.cap).map(|(&at, _)| at).collect();
+    for &at in &past {
+        forget(&mut lying, &mut map, at);
     }
+    let high = lying.last_key_value().map_or(HEADER, |(&at, &(len, _))| at + len);
+    let head = head.min(high);
+    if data_len > high {
+        data.set_len(high)?;
+    }
+    let order: VecDeque<Placed> =
+        lying.range(head..).chain(lying.range(..head)).map(|(&offset, &(len, key))| Placed { offset, len, key }).collect();
+    let dead = whole - order.len();
+    let (index, index_end, rewritten) = if dead > order.len().max(INDEX_SLACK) {
+        rewrite_index(dir, index, index_end, &header, &order, &map, &open)?
+    } else {
+        (index, index_end, false)
+    };
     ENTRIES.store(map.len() as u64, Relaxed);
-    DATA_END.store(data_end, Relaxed);
+    DATA_END.store(high, Relaxed);
     tracing::info!(
         dir = %dir.display(),
         entries = map.len(),
-        mb = data_end >> 20,
+        mb = high >> 20,
         cap_gb = store.cap >> 30,
+        turnover = store.turnover,
+        writer_at_mb = head >> 20,
         bad_records = bad,
-        torn_index_bytes = index_len - index_end,
-        unindexed_data_bytes = data_len - data_end,
+        written_over = over,
+        past_the_cap = past.len(),
+        index_written_anew = rewritten,
+        torn_index_bytes = index_len - (HEADER + (whole * INDEX_RECORD) as u64),
+        unindexed_data_bytes = data_len.saturating_sub(high),
         "dstorage store: read"
     );
     *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
     Ok(Files {
         data,
         index,
-        data_end,
+        data_end: head,
         index_end,
+        high,
+        order,
+        room: None,
+    })
+}
+
+/// An entry's record of the index.
+fn index_record(key: &Key, loc: Loc) -> [u8; INDEX_RECORD] {
+    let mut record = [0u8; INDEX_RECORD];
+    record[..KEY].copy_from_slice(&key.0);
+    record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
+    record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
+    record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
+    record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
+    let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
+    record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
+    record
+}
+
+/// Writes the index anew with the live records only, oldest first, so that
+/// it does not grow by every record the store has turned over: beside the
+/// old one (`index.new`), then in its place by one rename. On a failure
+/// before the rename the old index stays as it was. The file, its end, and
+/// whether it is the new one.
+fn rewrite_index(
+    dir: &Path,
+    index: std::fs::File,
+    index_end: u64,
+    header: &[u8],
+    order: &VecDeque<Placed>,
+    map: &IndexMap,
+    open: &dyn Fn(&str) -> std::io::Result<std::fs::File>,
+) -> std::io::Result<(std::fs::File, u64, bool)> {
+    let mut bytes = Vec::with_capacity(header.len() + order.len() * INDEX_RECORD);
+    bytes.extend_from_slice(header);
+    for placed in order {
+        if let Some(loc) = map.get(&placed.key).filter(|loc| loc.offset == placed.offset) {
+            bytes.extend_from_slice(&index_record(&placed.key, *loc));
+        }
+    }
+    let new = dir.join("index.new");
+    let written = std::fs::File::create(&new).and_then(|file| {
+        write_all_at(&file, &bytes, 0)?;
+        file.sync_all()
+    });
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&new);
+        tracing::debug!(%error, "dstorage store: the index was not written anew");
+        return Ok((index, index_end, false));
+    }
+    // Windows renames over a file only when no one holds it open.
+    drop(index);
+    let renamed = std::fs::rename(&new, dir.join("index.bin"));
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    let index = open("index.bin")?;
+    Ok(match renamed {
+        Ok(()) => (index, bytes.len() as u64, true),
+        Err(_) => (index, index_end, false),
     })
 }
 
@@ -434,12 +677,15 @@ enum WriteOutcome {
     Stored,
     Duplicate,
     OverCap,
+    /// The drive has no room for it ([`Room`]).
+    DriveFull,
     Oversized,
 }
 
-/// Appends one entry to `files` and publishes it into `store.index`, reusing
-/// `write_buf` across calls to avoid per-entry heap allocations and extra
-/// `seek_write` syscalls.
+/// Writes one entry where [`turn`] puts it and publishes it into
+/// `store.index`, reusing `write_buf` across calls to avoid per-entry heap
+/// allocations and extra `seek_write` syscalls. The records lying where it
+/// goes are let go first.
 fn append_entry(
     store: &Store,
     files: &mut Files,
@@ -453,15 +699,30 @@ fn append_entry(
     let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
         return Ok(WriteOutcome::Oversized);
     };
-    let loc = Loc {
+    let mut loc = Loc {
         offset: files.data_end,
         path_len,
         len,
         crc: zlib_rs::crc32::crc32(0, bytes),
     };
-    if files.data_end.saturating_add(loc.record_len()) > store.cap {
-        return Ok(WriteOutcome::OverCap);
+    let record_len = loc.record_len();
+    let turn = {
+        let dir = store.data.parent().unwrap_or(Path::new(""));
+        let room = &mut files.room;
+        turn(files.data_end, files.high, record_len, store.cap, store.turnover, &mut |end, more| {
+            room.as_mut().is_none_or(|room| room.allows(end, more, || crate::modules::storage::disk_free(dir)))
+        })
+    };
+    match turn {
+        Turn::Append => {}
+        Turn::Wrap => {
+            files.wrap(store)?;
+            loc.offset = HEADER;
+        }
+        Turn::Refuse { cap: true } => return Ok(WriteOutcome::OverCap),
+        Turn::Refuse { cap: false } => return Ok(WriteOutcome::DriveFull),
     }
+    files.let_go(store, loc.offset, loc.offset + record_len);
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
@@ -473,14 +734,7 @@ fn append_entry(
     if merge {
         write_buf.extend_from_slice(bytes);
     }
-    let mut record = [0u8; INDEX_RECORD];
-    record[..KEY].copy_from_slice(&entry.key.0);
-    record[KEY..KEY + 8].copy_from_slice(&loc.offset.to_le_bytes());
-    record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
-    record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
-    record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
-    let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
-    record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
+    let record = index_record(&entry.key, loc);
 
     if merge {
         write_all_at(&files.data, write_buf, loc.offset)?;
@@ -492,8 +746,14 @@ fn append_entry(
     if write_buf.capacity() > SCRATCH_RETAIN_CAP {
         *write_buf = Vec::new();
     }
-    files.data_end += loc.record_len();
+    files.data_end = loc.offset + record_len;
+    files.high = files.high.max(files.data_end);
     files.index_end += INDEX_RECORD as u64;
+    files.order.push_back(Placed {
+        offset: loc.offset,
+        len: record_len,
+        key: entry.key,
+    });
     let entries = {
         let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
         index.insert(entry.key, loc);
@@ -502,17 +762,51 @@ fn append_entry(
     STORED.fetch_add(1, Relaxed);
     STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
     ENTRIES.store(entries as u64, Relaxed);
-    DATA_END.store(files.data_end, Relaxed);
+    DATA_END.store(files.high, Relaxed);
     Ok(WriteOutcome::Stored)
 }
 
-/// The writer: appends each queued entry not already stored, data record
+/// How often the writer says what the store did ([`minute_line`]).
+const SAY_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the store did since the last such line, about once a minute while
+/// it did anything. Release builds only: a diagnostics build has
+/// [`report`], which takes the same counts.
+fn minute_line() {
+    if cfg!(feature = "diagnostics") {
+        return;
+    }
+    let take = |a: &AtomicU64| a.swap(0, Relaxed);
+    let (served, served_bytes, not_found) = (take(&HITS), take(&HIT_BYTES), take(&MISSES));
+    let (stored, stored_bytes, let_go) = (take(&STORED), take(&STORED_BYTES), take(&TURNED));
+    let (bad, queue_full, not_stored) = (take(&BAD), take(&DROPPED), take(&OVER_CAP));
+    if served + not_found + stored + let_go + bad + queue_full + not_stored == 0 {
+        return;
+    }
+    tracing::info!(
+        served,
+        served_mb = served_bytes >> 20,
+        not_found,
+        stored,
+        stored_mb = stored_bytes >> 20,
+        let_go,
+        bad,
+        queue_full,
+        not_stored,
+        entries = ENTRIES.load(Relaxed),
+        gb = format_args!("{:.2}", DATA_END.load(Relaxed) as f64 / (1u64 << 30) as f64),
+        "dstorage store: since the last line (served: read from the store instead of decoded; let_go: oldest entries written over)"
+    );
+}
+
+/// The writer: stores each queued entry not already stored, data record
 /// first, then its index record, then makes it visible. Stops cleanly after
 /// any write error so late-enqueued entries do not overwrite or spam logs.
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
-    let mut room = Room::new();
+    files.room = Some(Room::new());
     let dir = store.data.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut said = std::time::Instant::now();
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -521,35 +815,45 @@ fn write(store: &Store, mut files: Files) {
                     queue.clear();
                     return;
                 }
-                match queue.pop_front() {
-                    Some(entry) => break entry,
-                    None => queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner()),
+                if let Some(entry) = queue.pop_front() {
+                    break Some(entry);
                 }
+                if said.elapsed() >= SAY_EVERY {
+                    break None;
+                }
+                queue = store.wake.wait_timeout(queue, SAY_EVERY).unwrap_or_else(|e| e.into_inner()).0;
             }
         };
-        let len = (RECORD_HEAD + entry.path.len() + entry.bytes.0.len()) as u64;
-        if !room.allows(files.data_end, len, || crate::modules::storage::disk_free(&dir)) {
-            if !FULL.swap(true, Relaxed) {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    gb = files.data_end >> 30,
-                    keep_free_gb = KEEP_FREE >> 30,
-                    "dstorage store: its drive is nearly full; nothing more is stored"
-                );
-            }
-            OVER_CAP.fetch_add(1, Relaxed);
-            continue;
+        if said.elapsed() >= SAY_EVERY {
+            said = std::time::Instant::now();
+            minute_line();
         }
+        let Some(entry) = entry else { continue };
         match append_entry(store, &mut files, &entry, &mut write_buf) {
             Ok(WriteOutcome::Stored) => {}
             Ok(WriteOutcome::Duplicate) => {
                 DUPLICATES.fetch_add(1, Relaxed);
             }
             Ok(WriteOutcome::OverCap) => {
-                if !FULL.swap(true, Relaxed) {
-                    tracing::debug!(
+                // With the turning over on, only a record larger than the
+                // whole store comes here.
+                if !store.turnover && !FULL.swap(true, Relaxed) {
+                    tracing::info!(
                         cap_gb = store.cap >> 30,
-                        "dstorage store: full (LARP_DSTORAGE_CACHE_GB); nothing more is stored"
+                        entries = ENTRIES.load(Relaxed),
+                        "dstorage store: full (LARP_DSTORAGE_CACHE_GB); nothing more is stored, and a texture not in it is decoded each time it is read (LARP_DSTORAGE_TURNOVER=0 asked for this)"
+                    );
+                }
+                OVER_CAP.fetch_add(1, Relaxed);
+            }
+            Ok(WriteOutcome::DriveFull) => {
+                // A store with data in it goes on turning over within it.
+                if (!store.turnover || files.high <= HEADER) && !FULL.swap(true, Relaxed) {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        gb = files.high >> 30,
+                        keep_free_gb = KEEP_FREE >> 30,
+                        "dstorage store: its drive is nearly full; nothing more is stored"
                     );
                 }
                 OVER_CAP.fetch_add(1, Relaxed);
@@ -763,10 +1067,13 @@ impl Wanted<'_> {
                 None
             }
             Err(Unread::Bad) => {
-                BAD.fetch_add(1, Relaxed);
                 let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
                 if index.get(&self.key) == Some(&loc) {
+                    BAD.fetch_add(1, Relaxed);
                     index.remove(&self.key);
+                } else {
+                    // The writer let it go while it was read ([`turn`]).
+                    MISSES.fetch_add(1, Relaxed);
                 }
                 None
             }
@@ -881,7 +1188,7 @@ pub(crate) fn report() {
     tracing::debug!(
         "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
-         already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
+         already stored {}, not stored: writer's queue full {}, over the cap {}, let go to make room {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
         take(&HITS),
         mb(take(&HIT_BYTES)),
@@ -895,6 +1202,7 @@ pub(crate) fn report() {
         take(&DUPLICATES),
         take(&DROPPED),
         take(&OVER_CAP),
+        take(&TURNED),
         ENTRIES.load(Relaxed),
         DATA_END.load(Relaxed) as f64 / 1e9,
         take(&CHECKED),
@@ -1419,5 +1727,302 @@ mod tests {
         assert_eq!(state.load(Acquire), FAILED);
         assert!(!writing.load(Acquire));
         assert!(store.queue.lock().unwrap().is_empty());
+    }
+    /// A store whose cap holds `records` records of `payload` bytes from
+    /// `file`, and a few bytes more.
+    fn ring(dir: &TempDir, file: &FileId, payload: usize, records: u64) -> (Store, u64) {
+        let record = (RECORD_HEAD + file.path.len() + payload) as u64;
+        (Store::new(&dir.0, HEADER + records * record + 10), record)
+    }
+
+    fn payload(seed: u64, len: usize) -> Vec<u8> {
+        (0..len as u64).map(|i| (i.wrapping_mul(31).wrapping_add(seed.wrapping_mul(131)) & 0xff) as u8).collect()
+    }
+
+    /// Stores entry `n` (its key by `n`, its bytes by `n`).
+    fn store_nth(store: &Store, files: &mut Files, file: &FileId, n: u64, len: usize) -> WriteOutcome {
+        let entry = make_entry(file, n * 0x1000, payload(n, len));
+        append_entry(store, files, &entry, &mut Vec::new()).expect("write")
+    }
+
+    /// Entry `n` as the store serves it: `Some(true)` its own bytes,
+    /// `Some(false)` other bytes, `None` not found.
+    fn served(store: &Store, file: &FileId, n: u64, len: usize) -> Option<bool> {
+        let wanted = Wanted { key: fake_key(file, n * 0x1000, len as u32), file };
+        wanted.get_from(store).map(|stored| stored.bytes() == payload(n, len).as_slice())
+    }
+
+    fn reopen(dir: &TempDir, cap: u64) -> (Store, Files) {
+        READER.with(|c| c.borrow_mut().open = None);
+        let store = Store::new(&dir.0, cap);
+        let files = load(&store, &dir.0).expect("reload");
+        (store, files)
+    }
+
+    #[test]
+    fn the_turnover_switch_parses() {
+        assert!(turnover_for(None));
+        assert!(turnover_for(Some("1")));
+        assert!(turnover_for(Some("")));
+        for off in ["0", "off", " FALSE "] {
+            assert!(!turnover_for(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_goes_where_the_writer_is_or_to_the_start() {
+        let cap = HEADER + 1000;
+        let yes = &mut |_: u64, _: u64| true;
+        let no = &mut |_: u64, _: u64| false;
+        // Under the cap, the data growing: where the writer is.
+        assert_eq!(turn(HEADER, HEADER, 100, cap, true, yes), Turn::Append);
+        assert_eq!(turn(HEADER + 900, HEADER + 900, 100, cap, true, yes), Turn::Append);
+        // Past the cap: to the start, or refused for the cap with the switch off.
+        assert_eq!(turn(HEADER + 950, HEADER + 950, 100, cap, true, yes), Turn::Wrap);
+        assert_eq!(turn(HEADER + 950, HEADER + 950, 100, cap, false, yes), Turn::Refuse { cap: true });
+        // Larger than the whole store: never.
+        assert_eq!(turn(HEADER + 500, HEADER + 500, 1001, cap, true, yes), Turn::Refuse { cap: true });
+        assert_eq!(turn(HEADER, HEADER, 1001, cap, true, yes), Turn::Refuse { cap: true });
+        // A drive with no room: the data does not grow, and the store turns
+        // over within what it has.
+        assert_eq!(turn(HEADER + 400, HEADER + 400, 100, cap, true, no), Turn::Wrap);
+        assert_eq!(turn(HEADER + 400, HEADER + 400, 100, cap, false, no), Turn::Refuse { cap: false });
+        assert_eq!(turn(HEADER, HEADER, 100, cap, true, no), Turn::Refuse { cap: false });
+        // No drive is asked where the data does not grow.
+        let mut asked = 0;
+        assert_eq!(turn(HEADER + 100, HEADER + 400, 100, cap, true, &mut |_, _| { asked += 1; false }), Turn::Append);
+        assert_eq!(asked, 0);
+        // The drive is asked for what is more than the data, from its end.
+        let mut seen = None;
+        assert_eq!(turn(HEADER + 350, HEADER + 400, 100, cap, true, &mut |end, more| { seen = Some((end, more)); true }), Turn::Append);
+        assert_eq!(seen, Some((HEADER + 400, 50)));
+    }
+
+    #[test]
+    fn the_store_turns_over_at_its_end_and_the_oldest_make_room() {
+        let dir = TempDir::new("turnover");
+        let file = fake_file("G:\\data\\t.rpf");
+        const LEN: usize = 1000;
+        let (store, record) = ring(&dir, &file, LEN, 5);
+        let mut files = load(&store, &dir.0).expect("load new store");
+        for n in 0..5 {
+            assert!(matches!(store_nth(&store, &mut files, &file, n, LEN), WriteOutcome::Stored));
+        }
+        assert_eq!((files.data_end, files.high), (HEADER + 5 * record, HEADER + 5 * record));
+        // The sixth does not fit: it goes to the start, over the first.
+        assert!(matches!(store_nth(&store, &mut files, &file, 5, LEN), WriteOutcome::Stored));
+        assert_eq!((files.data_end, files.high), (HEADER + record, HEADER + 5 * record));
+        assert_eq!(served(&store, &file, 0, LEN), None);
+        for n in 1..=5 {
+            assert_eq!(served(&store, &file, n, LEN), Some(true), "entry {n}");
+        }
+        for n in 6..=7 {
+            assert!(matches!(store_nth(&store, &mut files, &file, n, LEN), WriteOutcome::Stored));
+        }
+        assert_eq!([1, 2].map(|n| served(&store, &file, n, LEN)), [None, None]);
+        for n in 3..=7 {
+            assert_eq!(served(&store, &file, n, LEN), Some(true), "entry {n}");
+        }
+        assert_eq!(files.data.metadata().expect("data").len(), HEADER + 5 * record);
+        assert!(files.data.metadata().expect("data").len() <= store.cap);
+        assert_eq!(store.index.read().unwrap().len(), 5);
+        // An entry let go is stored again like any other.
+        assert!(matches!(store_nth(&store, &mut files, &file, 0, LEN), WriteOutcome::Stored));
+        assert_eq!(served(&store, &file, 3, LEN), None);
+        assert_eq!(served(&store, &file, 0, LEN), Some(true));
+        let (head, index_end) = (files.data_end, files.index_end);
+        drop(files);
+
+        // Read again: the records written over are not served, the writer
+        // goes on where it was, and the next record takes the oldest's place.
+        let (store, mut files) = reopen(&dir, store.cap);
+        assert_eq!((files.data_end, files.high, files.index_end), (head, HEADER + 5 * record, index_end));
+        assert_eq!(files.order.front().map(|p| p.offset), Some(head));
+        assert_eq!(store.index.read().unwrap().len(), 5);
+        assert_eq!([1, 2, 3].map(|n| served(&store, &file, n, LEN)), [None, None, None]);
+        for n in [4, 5, 6, 7, 0] {
+            assert_eq!(served(&store, &file, n, LEN), Some(true), "entry {n} after the reload");
+        }
+        assert!(matches!(store_nth(&store, &mut files, &file, 8, LEN), WriteOutcome::Stored));
+        assert_eq!(served(&store, &file, 4, LEN), None);
+        for n in [5, 6, 7, 0, 8] {
+            assert_eq!(served(&store, &file, n, LEN), Some(true), "entry {n} after one more");
+        }
+    }
+
+    #[test]
+    fn records_of_other_lengths_let_go_of_all_they_lie_over() {
+        let dir = TempDir::new("turnover-lengths");
+        let file = fake_file("G:\\data\\t.rpf");
+        let (store, record) = ring(&dir, &file, 1000, 6);
+        let mut files = load(&store, &dir.0).expect("load new store");
+        for n in 0..6 {
+            assert!(matches!(store_nth(&store, &mut files, &file, n, 1000), WriteOutcome::Stored));
+        }
+        // One of two and a half records' length: it takes the place of three.
+        let long = 2 * record as usize + 500;
+        assert!(matches!(store_nth(&store, &mut files, &file, 6, long), WriteOutcome::Stored));
+        assert_eq!([0, 1, 2].map(|n| served(&store, &file, n, 1000)), [None, None, None]);
+        assert_eq!([3, 4, 5].map(|n| served(&store, &file, n, 1000)), [Some(true); 3]);
+        assert_eq!(served(&store, &file, 6, long), Some(true));
+        // A short one after it lies in the gap the long one left; nothing
+        // more is let go for it.
+        assert!(matches!(store_nth(&store, &mut files, &file, 7, 100), WriteOutcome::Stored));
+        assert_eq!([3, 4, 5].map(|n| served(&store, &file, n, 1000)), [Some(true); 3]);
+        drop(files);
+        let (store, mut files) = reopen(&dir, store.cap);
+        assert_eq!([0, 1, 2].map(|n| served(&store, &file, n, 1000)), [None, None, None]);
+        assert_eq!([3, 4, 5].map(|n| served(&store, &file, n, 1000)), [Some(true); 3]);
+        assert_eq!((served(&store, &file, 6, long), served(&store, &file, 7, 100)), (Some(true), Some(true)));
+        // Going on, the writer reaches the turn before's records in order,
+        // then wraps: the long one is the oldest then.
+        for n in 8..11 {
+            assert!(matches!(store_nth(&store, &mut files, &file, n, 1000), WriteOutcome::Stored));
+        }
+        assert_eq!([3, 4, 5].map(|n| served(&store, &file, n, 1000)), [None, None, None]);
+        assert_eq!(served(&store, &file, 6, long), Some(true));
+        assert!(matches!(store_nth(&store, &mut files, &file, 11, 1000), WriteOutcome::Stored));
+        assert_eq!(served(&store, &file, 6, long), None);
+        for n in [8, 9, 10, 11] {
+            assert_eq!(served(&store, &file, n, 1000), Some(true), "entry {n}");
+        }
+        assert!(files.data.metadata().expect("data").len() <= store.cap);
+    }
+
+    #[test]
+    fn with_the_switch_off_nothing_more_is_stored_at_the_end() {
+        let dir = TempDir::new("turnover-off");
+        let file = fake_file("G:\\data\\t.rpf");
+        let (mut store, _) = ring(&dir, &file, 1000, 5);
+        store.turnover = false;
+        let mut files = load(&store, &dir.0).expect("load new store");
+        for n in 0..5 {
+            assert!(matches!(store_nth(&store, &mut files, &file, n, 1000), WriteOutcome::Stored));
+        }
+        assert!(matches!(store_nth(&store, &mut files, &file, 5, 1000), WriteOutcome::OverCap));
+        for n in 0..5 {
+            assert_eq!(served(&store, &file, n, 1000), Some(true), "entry {n}");
+        }
+        assert_eq!(served(&store, &file, 5, 1000), None);
+    }
+
+    #[test]
+    fn a_cap_set_lower_lets_go_of_what_lies_past_it() {
+        let dir = TempDir::new("turnover-lower");
+        let file = fake_file("G:\\data\\t.rpf");
+        let (store, record) = ring(&dir, &file, 1000, 5);
+        let mut files = load(&store, &dir.0).expect("load new store");
+        for n in 0..5 {
+            assert!(matches!(store_nth(&store, &mut files, &file, n, 1000), WriteOutcome::Stored));
+        }
+        drop(files);
+        let (store, mut files) = reopen(&dir, HEADER + 3 * record + 10);
+        assert_eq!((files.data_end, files.high), (HEADER + 3 * record, HEADER + 3 * record));
+        assert_eq!(files.data.metadata().expect("data").len(), HEADER + 3 * record);
+        assert_eq!([0, 1, 2].map(|n| served(&store, &file, n, 1000)), [Some(true); 3]);
+        assert_eq!([3, 4].map(|n| served(&store, &file, n, 1000)), [None, None]);
+        // The next one turns the smaller store over.
+        assert!(matches!(store_nth(&store, &mut files, &file, 9, 1000), WriteOutcome::Stored));
+        assert_eq!(served(&store, &file, 0, 1000), None);
+        assert_eq!([1, 2, 9].map(|n| served(&store, &file, n, 1000)), [Some(true); 3]);
+    }
+
+    #[test]
+    fn an_index_of_mostly_dead_records_is_written_anew() {
+        let dir = TempDir::new("turnover-index");
+        let file = fake_file("G:\\data\\t.rpf");
+        let (store, record) = ring(&dir, &file, 64, 8);
+        let mut files = load(&store, &dir.0).expect("load new store");
+        let stored = INDEX_SLACK as u64 + 40;
+        for n in 0..stored {
+            assert!(matches!(store_nth(&store, &mut files, &file, n, 64), WriteOutcome::Stored));
+        }
+        assert_eq!(files.index_end, HEADER + stored * INDEX_RECORD as u64);
+        let (head, high) = (files.data_end, files.high);
+        drop(files);
+        let (store, files) = reopen(&dir, store.cap);
+        assert_eq!(files.index_end, HEADER + 8 * INDEX_RECORD as u64);
+        assert_eq!(files.index.metadata().expect("index").len(), files.index_end);
+        assert!(!dir.0.join("index.new").exists());
+        assert_eq!((files.data_end, files.high), (head, high));
+        assert_eq!(high, HEADER + 8 * record);
+        for n in stored - 8..stored {
+            assert_eq!(served(&store, &file, n, 64), Some(true), "entry {n}");
+        }
+        assert_eq!(served(&store, &file, stored - 9, 64), None);
+        drop(files);
+        // The index written anew reads as the old one did: same entries,
+        // the writer in the same place.
+        let (store, mut files) = reopen(&dir, store.cap);
+        assert_eq!((files.data_end, files.high, files.index_end), (head, high, HEADER + 8 * INDEX_RECORD as u64));
+        assert!(matches!(store_nth(&store, &mut files, &file, stored, 64), WriteOutcome::Stored));
+        assert_eq!(served(&store, &file, stored - 8, 64), None);
+        for n in stored - 7..=stored {
+            assert_eq!(served(&store, &file, n, 64), Some(true), "entry {n}");
+        }
+    }
+    /// A copy of a real store's index beside a stand-in for its data, in
+    /// the folder `LARP_TEST_STORE`: the index is read as the game reads
+    /// it, and one record more turns the store over. The stand-in is a file
+    /// of the real data's length that starts with its first 48 bytes; no
+    /// record of it is read. The folder is changed: a fresh copy each time.
+    #[test]
+    #[ignore = "a copy of a real store: LARP_TEST_STORE=<folder>; run by name"]
+    fn a_real_stores_index_is_read_and_turns_over() {
+        let dir = PathBuf::from(std::env::var_os("LARP_TEST_STORE").expect("LARP_TEST_STORE is set"));
+        let records = (std::fs::metadata(dir.join("index.bin")).expect("index.bin").len() - HEADER) / INDEX_RECORD as u64;
+        // As it is, under a cap nothing reaches.
+        let store = Store::new(&dir, u64::MAX);
+        let began = std::time::Instant::now();
+        let files = load(&store, &dir).expect("load");
+        let entries = store.index.read().unwrap().len();
+        println!(
+            "read in {:?}: {entries} entries of {records} index records; the data ends at {} MB, the writer is at {} MB",
+            began.elapsed(),
+            files.high >> 20,
+            files.data_end >> 20
+        );
+        assert_eq!(entries, files.order.len());
+        assert_eq!(files.data_end, files.high, "a store that has never turned over");
+        assert_eq!(files.index_end, HEADER + records * INDEX_RECORD as u64, "the index is left as it is");
+        assert!(
+            files.order.iter().zip(files.order.iter().skip(1)).all(|(a, b)| a.offset + a.len <= b.offset),
+            "the records in order, none over another"
+        );
+        let high = files.high;
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        // Under a cap it has reached: the next record goes to the start,
+        // over the oldest.
+        let store = Store::new(&dir, high + 10);
+        let mut files = load(&store, &dir).expect("load again");
+        assert_eq!(store.index.read().unwrap().len(), entries);
+        let file = fake_file("G:\\rehearsal\\t.rpf");
+        const LEN: usize = 300_000;
+        let record = (RECORD_HEAD + file.path.len() + LEN) as u64;
+        assert!(matches!(store_nth(&store, &mut files, &file, 1, LEN), WriteOutcome::Stored));
+        let after = store.index.read().unwrap().len();
+        println!(
+            "one record of {LEN} bytes more: the writer is at {} KB, {} of the oldest entries were let go, {after} entries now, the data ends at {} MB",
+            files.data_end >> 10,
+            entries + 1 - after,
+            files.high >> 20
+        );
+        assert_eq!((files.data_end, files.high), (HEADER + record, high));
+        assert!(after <= entries, "at least one of the oldest made room");
+        assert_eq!(files.order.len(), after);
+        assert!(files.order.front().is_some_and(|oldest| oldest.offset >= HEADER + record), "what is left lies after the new record");
+        assert_eq!(served(&store, &file, 1, LEN), Some(true));
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        // Read once more: the same entries, the writer where it was.
+        let store = Store::new(&dir, high + 10);
+        let files = load(&store, &dir).expect("load a third time");
+        assert_eq!(store.index.read().unwrap().len(), after);
+        assert_eq!((files.data_end, files.high), (HEADER + record, high));
+        assert_eq!(served(&store, &file, 1, LEN), Some(true));
+        READER.with(|c| c.borrow_mut().open = None);
     }
 }

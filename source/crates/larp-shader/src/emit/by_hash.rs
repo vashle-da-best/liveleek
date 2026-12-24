@@ -178,6 +178,14 @@ pub(super) fn current() -> Rules {
     CURRENT.get()
 }
 
+/// Programs whose legacy products keep their guard, by [`hash`].
+const SOUND_LEGACY_MULS: &[u64] = include!("by_hash/sound_legacy_muls.rs");
+
+/// Whether the program of hash `hash` is one of [`SOUND_LEGACY_MULS`].
+pub(super) fn sound_legacy_muls(hash: u64) -> bool {
+    SOUND_LEGACY_MULS.contains(&hash)
+}
+
 thread_local! {
     /// The hash of the program being emitted on this thread ([`enter_hash`]).
     static HASH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -707,6 +715,10 @@ fn rules_digest_with_scoped(
         push_tag!(6);
         any = true;
     }
+    if sound_legacy_muls(h) {
+        push_tag!(19);
+        any = true;
+    }
     // (tag 7 + tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
     let has_site = super::sites::feed(h, &mut f);
     if has_site {
@@ -882,7 +894,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 9);
-        assert_eq!(aux.len(), 5);
+        assert_eq!(aux.len(), 6);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1102,6 +1114,7 @@ mod tests {
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
+            .chain(SOUND_LEGACY_MULS.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
             .collect();
@@ -1124,6 +1137,7 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
+                    && sound_legacy_muls(h1) == sound_legacy_muls(h2)
                     && site_digest(h1) == site_digest(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }

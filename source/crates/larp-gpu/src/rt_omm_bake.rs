@@ -896,6 +896,47 @@ pub(crate) fn move_blas_sources(from: u64, to: u64) {
     }
 }
 
+/// A source told apart by `generation`, for tests; `None` without a device.
+#[cfg(test)]
+pub(crate) fn source_for_test(generation: u64) -> Option<AlphaSource> {
+    static HEAP: OnceLock<Option<ID3D12DescriptorHeap>> = OnceLock::new();
+    let heap = HEAP.get_or_init(|| {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: a valid heap description.
+        unsafe { crate::host::host()?.device.CreateDescriptorHeap(&desc).ok() }
+    });
+    let srv_heap = heap.clone()?;
+    // SAFETY: a live heap.
+    let alpha_srv = unsafe { srv_heap.GetGPUDescriptorHandleForHeapStart() };
+    Some(AlphaSource {
+        uv_gpu_va: 0x9000_0000,
+        uv_buf_bytes: 800,
+        uv_stride: 8,
+        uv_offset: 0,
+        uv_format: 1,
+        srv_heap,
+        alpha_srv,
+        cutoff: 0.5,
+        alpha_channel: 3,
+        flags: 0,
+        level: 2,
+        format: Format::TwoState,
+        uv_quant_scale: 1.0,
+        uv_xform: [1.0, 1.0, 0.0, 0.0],
+        source_kind: SourceKind::Ia,
+        generation,
+        slot_check: None,
+        uv_refresh: None,
+        alpha_host_tex: None,
+        keep: Vec::new(),
+    })
+}
+
 /// Fast-path check used before cloning COM heaps or building an [`AlphaSource`].
 pub(crate) fn has_vertex_source(vertex_va: u64, generation: u64) -> bool {
     let mut guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
@@ -941,27 +982,40 @@ static COMPUTE_UAV_SEQ: AtomicU64 = AtomicU64::new(1);
 struct ComputeUavRing {
     /// `(base, end) -> most recent write sequence`. O(1) update on repeated dispatches
     /// instead of an O(N) `VecDeque::iter().position()` + `remove()` shift.
-    map: HashMap<(u64, u64), u64>,
+    map: crate::host::FastMap<(u64, u64), u64>,
+    /// Every note in order, as (sequence, range): the least recently noted range is the
+    /// first whose sequence the map still has. Notes a later one of the same range
+    /// replaced go when they come to the front, or all at once past [`NOTES_MOST`].
+    notes: VecDeque<(u64, (u64, u64))>,
 }
+
+/// The most notes [`ComputeUavRing::notes`] holds before the replaced ones are taken out.
+const NOTES_MOST: usize = 4 * MAX_COMPUTE_UAV_RANGES;
 
 impl ComputeUavRing {
     fn new() -> Self {
         Self {
-            map: HashMap::with_capacity(MAX_COMPUTE_UAV_RANGES),
+            map: crate::host::FastMap::with_capacity_and_hasher(MAX_COMPUTE_UAV_RANGES, Default::default()),
+            notes: VecDeque::with_capacity(NOTES_MOST + 1),
         }
     }
 
+    /// `[base, end)` was written, `seq` past every sequence noted before.
     fn note(&mut self, base: u64, end: u64, seq: u64) {
-        if let Some(slot) = self.map.get_mut(&(base, end)) {
-            *slot = seq;
-            return;
+        let range = (base, end);
+        if self.map.insert(range, seq).is_none() && self.map.len() > MAX_COMPUTE_UAV_RANGES {
+            while let Some((old, range)) = self.notes.pop_front() {
+                if self.map.get(&range) == Some(&old) {
+                    self.map.remove(&range);
+                    break;
+                }
+            }
         }
-        if self.map.len() >= MAX_COMPUTE_UAV_RANGES
-            && let Some((&oldest_key, _)) = self.map.iter().min_by_key(|&(_, &s)| s)
-        {
-            self.map.remove(&oldest_key);
+        self.notes.push_back((seq, range));
+        if self.notes.len() > NOTES_MOST {
+            let map = &self.map;
+            self.notes.retain(|(seq, range)| map.get(range) == Some(seq));
         }
-        self.map.insert((base, end), seq);
     }
 
     fn recent_seq(&self, base: u64, end: u64) -> Option<u64> {
@@ -982,8 +1036,9 @@ pub(crate) fn note_compute_uav_range(base: u64, len: u64) {
         return;
     }
     let end = base.saturating_add(len);
-    let seq = COMPUTE_UAV_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut guard = COMPUTE_UAV_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    // Under the lock: the ring's notes are in the order of their sequences.
+    let seq = COMPUTE_UAV_SEQ.fetch_add(1, Ordering::Relaxed);
     guard.get_or_insert_with(ComputeUavRing::new).note(base, end, seq);
 }
 
@@ -1827,6 +1882,19 @@ fn sampler(device: &ID3D12Device) -> Option<&'static (ID3D12DescriptorHeap, D3D1
         .as_ref()
 }
 
+/// Where the raw view of the texture coordinates starts, and how many bytes later they do.
+fn uv_view_start(va: u64, alignment: u64) -> (u64, u32) {
+    (va & !(alignment - 1), (va & (alignment - 1)) as u32)
+}
+
+/// D3D12 wants a raw buffer view to start on 16 bytes (D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT); one on 4 is
+/// refused, its slot keeps what it held and the bake reads that. It starts there
+/// unless `LARP_RT_OMM_UV_VIEW=0`.
+fn uv_view_alignment() -> u64 {
+    static AT: OnceLock<u64> = OnceLock::new();
+    *AT.get_or_init(|| if std::env::var_os("LARP_RT_OMM_UV_VIEW").is_some_and(|v| v == "0") { 4 } else { 16 })
+}
+
 pub(crate) struct PreparedItem {
     pub(crate) geometry_index: u32,
     pub(crate) generation: u64,
@@ -2030,8 +2098,7 @@ pub(crate) fn prepare_pending(
             }
             None => None,
         };
-        let uv_align_bias = (source.uv_gpu_va & 3) as u32;
-        let aligned_uv_va = source.uv_gpu_va & !3;
+        let (aligned_uv_va, uv_align_bias) = uv_view_start(source.uv_gpu_va, uv_view_alignment());
         let Some(aligned_uv_offset) = source.uv_offset.checked_add(uv_align_bias) else {
             BAKE_COUNTS.failed.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -2846,6 +2913,15 @@ pub(crate) struct ParsedRtMaterial {
     pub cutoff: f32,
 }
 
+/// [`ParsedRtMaterial`] as a key: its slots, flags, transform and cutoff.
+type MaterialWords = (u32, u32, u32, [u32; 4], u32);
+
+impl ParsedRtMaterial {
+    fn words(&self) -> MaterialWords {
+        (self.alpha_slot, self.uv_hdr_slot, self.mat_flags, self.uv_xform.map(f32::to_bits), self.cutoff.to_bits())
+    }
+}
+
 pub(crate) fn parse_rt_material_record_checked(
     words: &[u32; RT_MATERIAL_RECORD_WORDS],
     require_bit23: bool,
@@ -3037,6 +3113,8 @@ struct ValidatedRtEntry {
 pub(crate) struct RtMaterialRegistry {
     non_opaque_rehyd: HashMap<u64, Vec<u32>>,
     rehyd_epoch: u64,
+    /// The epoch each of `non_opaque_rehyd` was last made or changed in.
+    marked: HashMap<u64, u64>,
     tlas_snapshots: HashMap<u64, TlasSnapshot>,
     tlas_order: VecDeque<u64>,
     tear_guard: HashMap<(u64, u64, u32), TearEntry>,
@@ -3100,6 +3178,7 @@ impl RtMaterialRegistry {
         if changed {
             self.non_opaque_rehyd.insert(dest, geoms);
             self.rehyd_epoch = self.rehyd_epoch.wrapping_add(1);
+            self.marked.insert(dest, self.rehyd_epoch);
         }
         // Clear stale queued-key suppression when a BLAS is freshly rehydrated.
         let keys: Vec<(u64, u32)> = self
@@ -3114,6 +3193,7 @@ impl RtMaterialRegistry {
     }
 
     pub(crate) fn clear_blas(&mut self, dest: u64) {
+        self.marked.remove(&dest);
         if self.non_opaque_rehyd.remove(&dest).is_some() {
             self.rehyd_epoch = self.rehyd_epoch.wrapping_add(1);
         }
@@ -3299,6 +3379,7 @@ impl RtMaterialRegistry {
         }
     }
 
+    #[cfg(test)]
     fn already_observed_cpu_frame(
         &self,
         tlas_va: u64,
@@ -3317,6 +3398,7 @@ impl RtMaterialRegistry {
         r_va: u64,
         pass_kind: RtPassKind,
         frame: u64,
+        epoch: u64,
     ) {
         if self.last_cpu_obs_frame.len() >= 256 {
             let cutoff = frame.saturating_sub(4);
@@ -3326,7 +3408,7 @@ impl RtMaterialRegistry {
             }
         }
         self.last_cpu_obs_frame
-            .insert((tlas_va, r_va, pass_kind), (frame, self.rehyd_epoch));
+            .insert((tlas_va, r_va, pass_kind), (frame, epoch));
     }
 
     #[cfg(test)]
@@ -3371,7 +3453,7 @@ impl RtMaterialRegistry {
         mut read_record: impl FnMut(u32) -> Option<[u32; RT_MATERIAL_RECORD_WORDS]>,
         mut resolve_material: impl FnMut(&ParsedRtMaterial) -> Option<ResolvedRtMaterial>,
     ) -> Vec<(u64, u32)> {
-        let mut parsed_cache: HashMap<(u32, u32, u32, [u32; 4], u32), Option<ResolvedRtMaterial>> = HashMap::new();
+        let mut parsed_cache: HashMap<MaterialWords, Option<ResolvedRtMaterial>> = HashMap::new();
         let mut cleared_omms: Vec<(u64, u32)> = Vec::new();
         let require_bit23 = pass_kind == RtPassKind::Reflection;
 
@@ -3422,15 +3504,8 @@ impl RtMaterialRegistry {
                             break;
                         }
                     };
-                    let cache_k = (
-                        parsed.alpha_slot,
-                        parsed.uv_hdr_slot,
-                        parsed.mat_flags,
-                        parsed.uv_xform.map(f32::to_bits),
-                        parsed.cutoff.to_bits(),
-                    );
                     let resolved = parsed_cache
-                        .entry(cache_k)
+                        .entry(parsed.words())
                         .or_insert_with(|| resolve_material(&parsed))
                         .clone();
                     let Some(mat) = resolved else {
@@ -3553,6 +3628,11 @@ impl RtMaterialRegistry {
 }
 
 static RT_MATERIAL_REG: Mutex<Option<RtMaterialRegistry>> = Mutex::new(None);
+/// Whether [`RT_MATERIAL_REG`]'s `non_opaque_rehyd` holds anything, stored under its lock by
+/// the two that change it ([`mark_non_opaque_rehyd_blas`], [`clear_non_opaque_rehyd_blas`]):
+/// every dispatch asks, on every recording thread, with no lock. As with the lock, the answer
+/// is of the moment it is asked.
+static ANY_NON_OPAQUE_REHYD: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct ReadbackReadyGuard {
     ready: Arc<AtomicBool>,
@@ -3713,21 +3793,21 @@ fn create_readback_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Reso
 
 pub(crate) fn mark_non_opaque_rehyd_blas(dest: u64, geoms: Vec<u32>) {
     let mut guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(RtMaterialRegistry::default)
-        .mark_non_opaque_rehyd(dest, geoms);
+    let reg = guard.get_or_insert_with(RtMaterialRegistry::default);
+    reg.mark_non_opaque_rehyd(dest, geoms);
+    ANY_NON_OPAQUE_REHYD.store(!reg.non_opaque_rehyd.is_empty(), Ordering::Release);
 }
 
 pub(crate) fn clear_non_opaque_rehyd_blas(dest: u64) {
     let mut guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(reg) = guard.as_mut() {
         reg.clear_blas(dest);
+        ANY_NON_OPAQUE_REHYD.store(!reg.non_opaque_rehyd.is_empty(), Ordering::Release);
     }
 }
 
 pub(crate) fn has_non_opaque_rehyd_blases() -> bool {
-    let guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().is_some_and(|r| !r.non_opaque_rehyd.is_empty())
+    ANY_NON_OPAQUE_REHYD.load(Ordering::Acquire)
 }
 
 pub(crate) fn observe_tlas_instances(tlas_title_va: u64, count: u32, raw_bytes: &[u8]) {
@@ -3835,7 +3915,163 @@ pub(crate) fn poll_rt_readbacks(
     }
 }
 
+/// A ray pass's look at the materials of a scene in a frame: once for each.
+#[derive(Clone, Copy)]
+struct LookKey {
+    tlas_title_va: u64,
+    r_title_va: u64,
+    pass_kind: RtPassKind,
+    frame: u64,
+    /// The structures' state the look was taken at (`rehyd_epoch`).
+    epoch: u64,
+}
+
+impl LookKey {
+    /// Whether it was made; and it in words, with the structures' state a new
+    /// look is worth its while at.
+    fn made(self) -> (bool, [u64; 4]) {
+        let LookKey { tlas_title_va, r_title_va, pass_kind, frame, epoch } = self;
+        let guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+        let reg = guard.as_ref();
+        let made = reg.is_some_and(|reg| {
+            // (One of a later state saw all that this one would, but what is gone.)
+            reg.last_cpu_obs_frame.get(&(tlas_title_va, r_title_va, pass_kind)).is_some_and(|&(f, at)| f == frame && at >= epoch)
+        });
+        // (The kind's bit is past every address of the title's.)
+        let shadow = u64::from(pass_kind == RtPassKind::Shadow) << 63;
+        (made, [tlas_title_va, r_title_va | shadow, frame, epoch])
+    }
+}
+
+/// Materials the processor writes, as a ray pass's dispatch found them: their
+/// words. Nothing is recorded for it; what it says of the opacity maps goes by
+/// which pass looked before ([`RtMaterialRegistry`]) and is made of it by
+/// [`Self::made`], in the order of the lists.
+pub(crate) struct CpuLook {
+    key: LookKey,
+    r_bytes: u64,
+    blases: Vec<(u64, Vec<u32>, Vec<TlasInstanceEntry>)>,
+    records: HashMap<u32, Option<[u32; RT_MATERIAL_RECORD_WORDS]>>,
+    /// What the records name, looked up at the dispatch ([`Self::name`]).
+    names: Option<HashMap<MaterialWords, Option<ResolvedRtMaterial>>>,
+}
+
+impl CpuLook {
+    fn read(key: LookKey, r_bytes: u64, blases: Vec<(u64, Vec<u32>, Vec<TlasInstanceEntry>)>) -> Self {
+        let mut records = HashMap::new();
+        for (_, geoms, entries) in &blases {
+            for &g in geoms {
+                for &entry in entries {
+                    if key.pass_kind == RtPassKind::Reflection
+                        && (entry.contrib_upper_nonzero || !entry.alpha_bit23)
+                    {
+                        // (No record after it is asked for.)
+                        break;
+                    }
+                    let Some(r) = entry.contrib_base.checked_add(g) else {
+                        continue;
+                    };
+                    if (u64::from(r) + 1) * (RT_MATERIAL_RECORD_STRIDE as u64) > r_bytes {
+                        continue;
+                    }
+                    records.entry(r).or_insert_with(|| Self::record(key.r_title_va, r));
+                }
+            }
+        }
+        CpuLook { key, r_bytes, blases, records, names: None }
+    }
+
+    /// Before it is put by: looks up now what its records name in the heap. The
+    /// title may write those slots anew, or use the memory of what they show for
+    /// something else, before it is made.
+    pub(crate) fn name(&mut self, mut resolve_material: impl FnMut(&ParsedRtMaterial) -> Option<ResolvedRtMaterial>) {
+        let bit23 = self.key.pass_kind == RtPassKind::Reflection;
+        let mut names = HashMap::new();
+        for (_, geoms, entries) in &self.blases {
+            for &g in geoms {
+                for &entry in entries {
+                    let words = entry.contrib_base.checked_add(g).and_then(|r| self.records.get(&r).copied().flatten());
+                    let Some(words) = words else { continue };
+                    if let Ok(parsed) = parse_rt_material_record_checked(&words, bit23, entry.alpha_bit23) {
+                        names.entry(parsed.words()).or_insert_with(|| resolve_material(&parsed));
+                    }
+                }
+            }
+        }
+        self.names = Some(names);
+    }
+
+    /// Record `r` of those at `from`, as it is now.
+    fn record(from: u64, r: u32) -> Option<[u32; RT_MATERIAL_RECORD_WORDS]> {
+        let mut raw = [0u8; RT_MATERIAL_RECORD_STRIDE];
+        let addr = from.checked_add(u64::from(r) * (RT_MATERIAL_RECORD_STRIDE as u64))?;
+        if !crate::host::read_into(addr as *const u8, &mut raw) {
+            return None;
+        }
+        let mut words = [0u32; RT_MATERIAL_RECORD_WORDS];
+        for (i, w) in words.iter_mut().enumerate() {
+            let b = i * 4;
+            *w = u32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]]);
+        }
+        Some(words)
+    }
+
+    /// Makes of it what it says. `put_by`: other lists' looks were made since it
+    /// was read, and one of them may have been this.
+    pub(crate) fn made(
+        self,
+        put_by: bool,
+        mut resolve_material: impl FnMut(&ParsedRtMaterial) -> Option<ResolvedRtMaterial>,
+    ) {
+        let CpuLook { key, r_bytes, mut blases, records, names } = self;
+        let LookKey { tlas_title_va, r_title_va, pass_kind, frame, epoch } = key;
+        if put_by {
+            if key.made().0 {
+                return;
+            }
+            if crate::list::split_checked() {
+                let changed = records.iter().filter(|&(&r, words)| Self::record(r_title_va, r) != *words).count();
+                crate::list::records_read_again(records.len() as u64, changed as u64);
+            }
+        }
+        RT_MAT_FUNNEL.cpu.fetch_add(1, Ordering::Relaxed);
+        let cleared = {
+            let mut guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(reg) = guard.as_mut() else {
+                return;
+            };
+            reg.mark_cpu_obs_frame(tlas_title_va, r_title_va, pass_kind, frame, epoch);
+            // (A structure let go of or made anew since is not the one looked at.)
+            blases.retain(|(blas, ..)| reg.marked.get(blas).is_some_and(|&at| at <= epoch));
+            reg.evaluate_pass_and_reconcile_with_limit(
+                tlas_title_va,
+                r_title_va,
+                r_bytes,
+                frame,
+                true,
+                pass_kind,
+                u32::MAX,
+                &blases,
+                |r| records.get(&r).copied().flatten(),
+                |parsed| match &names {
+                    Some(names) => names.get(&parsed.words()).cloned().flatten(),
+                    None => resolve_material(parsed),
+                },
+            )
+        };
+        for (blas_va, g) in cleared {
+            clear_alpha_source(blas_va, g);
+            link_omm(blas_va, g, None);
+        }
+    }
+}
+
+/// A ray pass's dispatch reads the materials at `r_title_va`. Those the card
+/// writes are copied for the processor in `list`, and looked at some frames
+/// later; those the processor writes are read here, and what follows from them is
+/// the caller's to make ([`CpuLook`]).
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub(crate) fn observe_rt_material_pass(
     list: &crate::host::HostList,
     device: &ID3D12Device,
@@ -3846,91 +4082,36 @@ pub(crate) fn observe_rt_material_pass(
     frame: u64,
     pass_kind: RtPassKind,
     mut resolve_material: impl FnMut(&ParsedRtMaterial) -> Option<ResolvedRtMaterial>,
-) {
+) -> Option<CpuLook> {
     let r_owned = r_shadow.owned();
     if r_owned {
+        crate::list::order_missed();
         poll_rt_readbacks(frame, &mut resolve_material);
     }
 
-    let (blases, max_r) = {
+    let (blases, max_r, epoch) = {
         let guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
         let Some(reg) = guard.as_ref() else {
             RT_MAT_FUNNEL.miss_tlas.fetch_add(1, Ordering::Relaxed);
-            return;
+            return None;
         };
-        reg.plan_for_tlas(tlas_title_va, r_bytes, pass_kind)
+        let (blases, max_r) = reg.plan_for_tlas(tlas_title_va, r_bytes, pass_kind);
+        (blases, max_r, reg.rehyd_epoch)
     };
     if blases.is_empty() {
         RT_MAT_FUNNEL.miss_tlas.fetch_add(1, Ordering::Relaxed);
-        return;
+        return None;
     }
     RT_MAT_FUNNEL.tlas.fetch_add(1, Ordering::Relaxed);
 
     if !r_owned {
-        {
-            let guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|reg| {
-                reg.already_observed_cpu_frame(tlas_title_va, r_title_va, pass_kind, frame)
-            }) {
-                return;
-            }
+        let key = LookKey { tlas_title_va, r_title_va, pass_kind, frame, epoch };
+        // (Of the lists before, those that have ended: the others are asked when it is made.)
+        let (made, words) = key.made();
+        if made || crate::list::looks_again(words) {
+            return None;
         }
-        RT_MAT_FUNNEL.cpu.fetch_add(1, Ordering::Relaxed);
-        let mut read_cache: HashMap<u32, Option<[u32; RT_MATERIAL_RECORD_WORDS]>> = HashMap::new();
-        for (_blas_va, geoms, entries) in &blases {
-            for &g in geoms {
-                for &entry in entries {
-                    if pass_kind == RtPassKind::Reflection
-                        && (entry.contrib_upper_nonzero || !entry.alpha_bit23)
-                    {
-                        continue;
-                    }
-                    let Some(r) = entry.contrib_base.checked_add(g) else {
-                        continue;
-                    };
-                    if (u64::from(r) + 1) * (RT_MATERIAL_RECORD_STRIDE as u64) > r_bytes {
-                        continue;
-                    }
-                    read_cache.entry(r).or_insert_with(|| {
-                        let mut raw = [0u8; RT_MATERIAL_RECORD_STRIDE];
-                        let addr = r_title_va.checked_add(u64::from(r) * (RT_MATERIAL_RECORD_STRIDE as u64))?;
-                        if !crate::host::read_into(addr as *const u8, &mut raw) {
-                            return None;
-                        }
-                        let mut words = [0u32; RT_MATERIAL_RECORD_WORDS];
-                        for (i, w) in words.iter_mut().enumerate() {
-                            let b = i * 4;
-                            *w = u32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]]);
-                        }
-                        Some(words)
-                    });
-                }
-            }
-        }
-        let cleared = {
-            let mut guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(reg) = guard.as_mut() else {
-                return;
-            };
-            reg.mark_cpu_obs_frame(tlas_title_va, r_title_va, pass_kind, frame);
-            reg.evaluate_pass_and_reconcile_with_limit(
-                tlas_title_va,
-                r_title_va,
-                r_bytes,
-                frame,
-                true,
-                pass_kind,
-                u32::MAX,
-                &blases,
-                |r| read_cache.get(&r).copied().flatten(),
-                &mut resolve_material,
-            )
-        };
-        for (blas_va, g) in cleared {
-            clear_alpha_source(blas_va, g);
-            link_omm(blas_va, g, None);
-        }
-        return;
+        return Some(CpuLook::read(key, r_bytes, blases));
     }
 
     let Some(max_r) = max_r else {
@@ -3939,7 +4120,7 @@ pub(crate) fn observe_rt_material_pass(
         let cleared = {
             let mut guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
             let Some(reg) = guard.as_mut() else {
-                return;
+                return None;
             };
             reg.evaluate_pass_and_reconcile_with_limit(
                 tlas_title_va,
@@ -3958,19 +4139,19 @@ pub(crate) fn observe_rt_material_pass(
             clear_alpha_source(blas_va, g);
             link_omm(blas_va, g, None);
         }
-        return;
+        return None;
     };
     let copy_bytes = ((u64::from(max_r) + 1) * (RT_MATERIAL_RECORD_STRIDE as u64))
         .min(r_bytes)
         .min(u64::from(MAX_RT_READBACK_RECORDS) * (RT_MATERIAL_RECORD_STRIDE as u64));
     if copy_bytes == 0 {
-        return;
+        return None;
     }
     let offset_in_res = r_shadow.offset(r_title_va);
     // SAFETY: live buffer resource pinned by `r_shadow`.
     let res_width = unsafe { r_shadow.buffer.GetDesc().Width };
     if offset_in_res.saturating_add(copy_bytes) > res_width {
-        return;
+        return None;
     }
 
     let acquired = {
@@ -3984,7 +4165,7 @@ pub(crate) fn observe_rt_material_pass(
         }
     };
     let Some((slot_idx, rb_buf, read_guard)) = acquired else {
-        return;
+        return None;
     };
 
     crate::barriers::wait_buffers(
@@ -4032,6 +4213,7 @@ pub(crate) fn observe_rt_material_pass(
         ring.last_enqueued_frame.insert((tlas_title_va, r_title_va), frame);
         RT_MAT_FUNNEL.rb_enq.fetch_add(1, Ordering::Relaxed);
     }
+    None
 }
 
 #[cfg(test)]
@@ -4428,6 +4610,134 @@ mod tests {
         ring.give(2, 128 << 10, false);
         assert_eq!(ring.take(64 << 10), Some((1, 64 << 10, true)));
         assert_eq!(ring.take(64 << 10), Some((2, 128 << 10, false)));
+    }
+
+    /// The ring as it was: every eviction looks at every range.
+    struct LookingRing(HashMap<(u64, u64), u64>);
+
+    impl LookingRing {
+        fn note(&mut self, base: u64, end: u64, seq: u64) {
+            if let Some(slot) = self.0.get_mut(&(base, end)) {
+                *slot = seq;
+                return;
+            }
+            if self.0.len() >= MAX_COMPUTE_UAV_RANGES
+                && let Some((&oldest_key, _)) = self.0.iter().min_by_key(|&(_, &s)| s)
+            {
+                self.0.remove(&oldest_key);
+            }
+            self.0.insert((base, end), seq);
+        }
+    }
+
+    /// ns a call on each of 8 threads at once: the question every dispatch asks, by the lock
+    /// and by the flag; ns a note on one thread, of ranges in turn past the ring's most.
+    #[test]
+    #[ignore = "benchmark: run alone, optimised"]
+    fn bench_material_question_and_uav_ring() {
+        const CALLS: u32 = 200_000;
+        fn threads(f: impl Fn() -> bool + Sync) -> f64 {
+            let start = std::sync::Barrier::new(8);
+            let ns: Vec<f64> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            let t = std::time::Instant::now();
+                            for _ in 0..CALLS {
+                                std::hint::black_box(f());
+                            }
+                            t.elapsed().as_nanos() as f64 / f64::from(CALLS)
+                        })
+                    })
+                    .collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            ns.iter().sum::<f64>() / 8.0
+        }
+        let spread = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            format!("{:.1} ({:.1} to {:.1})", v[v.len() / 2], v[0], v[v.len() - 1])
+        };
+        let locked = || {
+            let guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().is_some_and(|r| !r.non_opaque_rehyd.is_empty())
+        };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for _ in 0..11 {
+            a.push(threads(locked));
+            b.push(threads(has_non_opaque_rehyd_blases));
+        }
+        println!("material question, 8 threads: by the lock {} ns, by the flag {} ns", spread(a), spread(b));
+        for ranges in [200u64, 400] {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for _ in 0..11 {
+                let (mut old, mut new) = (LookingRing(HashMap::new()), ComputeUavRing::new());
+                let t = std::time::Instant::now();
+                for seq in 1..=u64::from(CALLS) {
+                    old.note(seq % ranges << 16, (seq % ranges << 16) + 4096, seq);
+                }
+                a.push(t.elapsed().as_nanos() as f64 / f64::from(CALLS));
+                let t = std::time::Instant::now();
+                for seq in 1..=u64::from(CALLS) {
+                    new.note(seq % ranges << 16, (seq % ranges << 16) + 4096, seq);
+                }
+                b.push(t.elapsed().as_nanos() as f64 / f64::from(CALLS));
+                assert_eq!(old.0.len(), new.map.len());
+            }
+            println!("compute UAV ring, {ranges} ranges in turn: before {} ns a note, now {} ns", spread(a), spread(b));
+        }
+    }
+
+    /// 100,000 notes at random: the ring keeps the ranges, with their sequences, that the
+    /// one that looked at every range at each eviction kept.
+    #[test]
+    fn the_ring_keeps_what_looking_at_every_range_kept() {
+        let (mut old, mut new) = (LookingRing(HashMap::new()), ComputeUavRing::new());
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        for seq in 1..=100_000u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // By turns a few ranges again and again, about the ring's most, and far more.
+            let base = (seed % [40, 270, 5000][(seq / 3000 % 3) as usize]) << 16;
+            let end = base + 4096 * (1 + (seed >> 40) % 2);
+            old.note(base, end, seq);
+            new.note(base, end, seq);
+            assert!(new.notes.len() <= NOTES_MOST);
+            if seq % 37 == 0 {
+                assert!(old.0.len() == new.map.len() && old.0.iter().all(|(k, v)| new.map.get(k) == Some(v)), "{seq}");
+            }
+        }
+    }
+
+    /// A test that marks structures in the one registry there is: a look is made
+    /// again in its frame if any was marked since, by another test too.
+    static ONE_AT_THE_REGISTRY: Mutex<()> = Mutex::new(());
+
+    /// The flag the dispatches ask is the set's emptiness after each change of it.
+    #[test]
+    fn the_flag_says_whether_any_blas_is_marked() {
+        let _one = ONE_AT_THE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let same = || {
+            let guard = RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            let any = guard.as_ref().is_some_and(|r| !r.non_opaque_rehyd.is_empty());
+            assert_eq!(has_non_opaque_rehyd_blases(), any);
+            any
+        };
+        same();
+        let (a, b) = (0x7E51_0000_0000u64, 0x7E52_0000_0000u64);
+        mark_non_opaque_rehyd_blas(0, vec![0]);
+        same();
+        mark_non_opaque_rehyd_blas(a, vec![0]);
+        assert!(same());
+        mark_non_opaque_rehyd_blas(b, vec![1, 2]);
+        clear_non_opaque_rehyd_blas(a);
+        assert!(same());
+        std::thread::spawn(move || clear_non_opaque_rehyd_blas(b)).join().unwrap();
+        same();
+        clear_non_opaque_rehyd_blas(b);
+        same();
     }
 
     #[test]
@@ -5588,6 +5898,18 @@ mod tests {
     }
 
     #[test]
+    fn the_view_of_texture_coordinates_starts_where_d3d12_takes_it() {
+        for va in 0x9000_0000u64..0x9000_0040 {
+            for alignment in [4, u64::from(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT)] {
+                let (start, bias) = super::uv_view_start(va, alignment);
+                assert_eq!(start % alignment, 0);
+                assert!(u64::from(bias) < alignment);
+                assert_eq!(start + u64::from(bias), va);
+            }
+        }
+    }
+
+    #[test]
     fn pending_verdict_blocks_premature_bake_until_all_passes_agree() {
         let mut reg = super::RtMaterialRegistry::default();
         let blas_va = 0x10_0000_A000u64;
@@ -5845,7 +6167,7 @@ mod tests {
         // 2. Same-frame + same-rehyd-epoch CPU dedup cache prevents redundant re-evaluations
         //    on repeated dispatches, and invalidates on next frame or new `mark_non_opaque_rehyd`.
         assert!(!reg.already_observed_cpu_frame(0x20_9100, 0x30_9100, super::RtPassKind::Reflection, 10));
-        reg.mark_cpu_obs_frame(0x20_9100, 0x30_9100, super::RtPassKind::Reflection, 10);
+        reg.mark_cpu_obs_frame(0x20_9100, 0x30_9100, super::RtPassKind::Reflection, 10, reg.rehyd_epoch);
         assert!(reg.already_observed_cpu_frame(0x20_9100, 0x30_9100, super::RtPassKind::Reflection, 10));
         assert!(!reg.already_observed_cpu_frame(0x20_9100, 0x30_9100, super::RtPassKind::Shadow, 10));
         assert!(!reg.already_observed_cpu_frame(0x20_9100, 0x30_9100, super::RtPassKind::Reflection, 11));
@@ -5868,5 +6190,172 @@ mod tests {
                 drop(g1);
             }
         }
+    }
+
+    /// What the processor wrote for a dispatch is read at the dispatch, however
+    /// much later something is made of it; and one look put by is not made
+    /// where a list before has made the same.
+    #[test]
+    fn a_look_put_by_goes_by_the_records_at_its_dispatch() {
+        let _one = ONE_AT_THE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let (blas, tlas, geometry) = (0x10_0000_B100u64, 0x20_B100u64, 3u32);
+        let mut records = vec![[0u32; super::RT_MATERIAL_RECORD_WORDS]; 8];
+        records[5] = make_rt_record(0, 1, 2, [1.0, 1.0, 0.0, 0.0], 0.1);
+        let at = records.as_ptr() as u64;
+        let bytes = std::mem::size_of_val(&*records) as u64;
+        super::mark_non_opaque_rehyd_blas(blas, vec![geometry]);
+        super::observe_tlas_instances(tlas, 1, &make_tlas_desc(blas, super::INSTANCE_ALPHA_TEST_BIT23, 2));
+        let look = |frame| {
+            let guard = super::RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            let (blases, _) = guard.as_ref().unwrap().plan_for_tlas(tlas, bytes, super::RtPassKind::Reflection);
+            let epoch = guard.as_ref().unwrap().rehyd_epoch;
+            drop(guard);
+            assert_eq!(blases.len(), 1);
+            let key = super::LookKey { tlas_title_va: tlas, r_title_va: at, pass_kind: super::RtPassKind::Reflection, frame, epoch };
+            super::CpuLook::read(key, bytes, blases)
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
+        let resolve = |p: &super::ParsedRtMaterial| {
+            seen.borrow_mut().push(p.alpha_slot);
+            Some(fake_resolved(0xAA, 0xBB, 0xCC00, p))
+        };
+        // (A record is taken from its second frame on.)
+        look(10).made(false, resolve);
+        let (one, same) = (look(12), look(12));
+        let was = records[5];
+        // SAFETY: the test's own memory, which the looks read as the title's.
+        unsafe { std::ptr::write_volatile(&mut records[5], make_rt_record(0, 1, 77, [1.0, 1.0, 0.0, 0.0], 0.1)) };
+        seen.borrow_mut().clear();
+        one.made(true, resolve);
+        let first = seen.borrow().clone();
+        assert_eq!(first.len(), 1, "the record at the dispatch is the one of the frame before");
+        assert_ne!(first[0], super::parse_rt_material_record_checked(&records[5], true, true).ok().unwrap().alpha_slot);
+        assert_eq!(first[0], super::parse_rt_material_record_checked(&was, true, true).ok().unwrap().alpha_slot);
+        same.made(true, resolve);
+        assert_eq!(seen.borrow().len(), 1, "looked at twice in a frame");
+        super::clear_non_opaque_rehyd_blas(blas);
+    }
+
+    /// A structure whose memory the title gave back between a dispatch
+    /// and what is made of its look must not come back with its old material.
+    #[test]
+    fn look_a_structure_gone_meanwhile_leaves_nothing_behind() {
+        let _one = ONE_AT_THE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let (blas, tlas, geometry) = (0x10_0000_C100u64, 0x20_C100u64, 3u32);
+        let mut records = vec![[0u32; super::RT_MATERIAL_RECORD_WORDS]; 8];
+        records[5] = make_rt_record(0, 1, 2, [1.0, 1.0, 0.0, 0.0], 0.1);
+        let at = records.as_ptr() as u64;
+        let bytes = std::mem::size_of_val(&*records) as u64;
+        super::mark_non_opaque_rehyd_blas(blas, vec![geometry]);
+        super::observe_tlas_instances(tlas, 1, &make_tlas_desc(blas, super::INSTANCE_ALPHA_TEST_BIT23, 2));
+        let look = |frame| {
+            let guard = super::RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            let (blases, _) = guard.as_ref().unwrap().plan_for_tlas(tlas, bytes, super::RtPassKind::Reflection);
+            let epoch = guard.as_ref().unwrap().rehyd_epoch;
+            drop(guard);
+            let key = super::LookKey { tlas_title_va: tlas, r_title_va: at, pass_kind: super::RtPassKind::Reflection, frame, epoch };
+            super::CpuLook::read(key, bytes, blases)
+        };
+        let resolve = |p: &super::ParsedRtMaterial| Some(fake_resolved(0xAA, 0xBB, 0xCC00, p));
+        look(10).made(false, resolve);
+        let put_by = look(12);
+        // The title gives the structure's memory back, then the look is made.
+        super::clear_non_opaque_rehyd_blas(blas);
+        put_by.made(true, resolve);
+        // Another structure is made at the address.
+        super::mark_non_opaque_rehyd_blas(blas, vec![geometry]);
+        let key = {
+            let guard = super::RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().unwrap().validated_key(blas, geometry)
+        };
+        super::clear_non_opaque_rehyd_blas(blas);
+        assert!(key.is_none(), "the new structure has the material of the one before it");
+    }
+
+    /// Two looks of a frame, a structure made between them: the second
+    /// sees it, with one thread; so it must when both are put by.
+    #[test]
+    fn look_the_second_look_of_a_frame_sees_a_structure_made_since_the_first() {
+        let _one = ONE_AT_THE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let (one, two, tlas, geometry) = (0x10_0000_D100u64, 0x10_0000_D900u64, 0x20_D100u64, 3u32);
+        let mut records = vec![[0u32; super::RT_MATERIAL_RECORD_WORDS]; 16];
+        records[5] = make_rt_record(0, 1, 2, [1.0, 1.0, 0.0, 0.0], 0.1);
+        records[9] = make_rt_record(0, 1, 7, [1.0, 1.0, 0.0, 0.0], 0.1);
+        let at = records.as_ptr() as u64;
+        let bytes = std::mem::size_of_val(&*records) as u64;
+        let mut both = make_tlas_desc(one, super::INSTANCE_ALPHA_TEST_BIT23, 2).to_vec();
+        both.extend_from_slice(&make_tlas_desc(two, super::INSTANCE_ALPHA_TEST_BIT23, 6));
+        let look = |frame| {
+            let guard = super::RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            let (blases, _) = guard.as_ref().unwrap().plan_for_tlas(tlas, bytes, super::RtPassKind::Reflection);
+            let epoch = guard.as_ref().unwrap().rehyd_epoch;
+            drop(guard);
+            let key = super::LookKey { tlas_title_va: tlas, r_title_va: at, pass_kind: super::RtPassKind::Reflection, frame, epoch };
+            super::CpuLook::read(key, bytes, blases)
+        };
+        let resolve = |p: &super::ParsedRtMaterial| Some(fake_resolved(0xAA, 0xBB, 0xCC00, p));
+        let seen = || {
+            let guard = super::RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().unwrap().pass_verdicts.contains_key(&(two, geometry))
+        };
+        let mut found = Vec::new();
+        for put_by in [false, true] {
+            super::mark_non_opaque_rehyd_blas(one, vec![geometry]);
+            super::observe_tlas_instances(tlas, 2, &both);
+            let frame = 20 + u64::from(put_by);
+            let first = look(frame);
+            let mut first = Some(first);
+            if !put_by {
+                first.take().unwrap().made(false, resolve);
+            }
+            super::mark_non_opaque_rehyd_blas(two, vec![geometry]);
+            super::observe_tlas_instances(tlas, 2, &both);
+            let second = look(frame);
+            if let Some(first) = first {
+                first.made(true, resolve);
+            }
+            second.made(put_by, resolve);
+            found.push(seen());
+            super::clear_non_opaque_rehyd_blas(one);
+            super::clear_non_opaque_rehyd_blas(two);
+        }
+        assert_eq!(found, [true, true], "(at once, put by)");
+    }
+
+    /// The title writes a heap slot anew between a dispatch and what is made of
+    /// its look: the look goes by what the slot showed at the dispatch.
+    #[test]
+    fn look_a_look_put_by_goes_by_the_slots_at_its_dispatch() {
+        let _one = ONE_AT_THE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let (blas, tlas, geometry) = (0x10_0000_E100u64, 0x20_E100u64, 3u32);
+        let mut records = vec![[0u32; super::RT_MATERIAL_RECORD_WORDS]; 8];
+        records[5] = make_rt_record(0, 1, 2, [1.0, 1.0, 0.0, 0.0], 0.1);
+        let at = records.as_ptr() as u64;
+        let bytes = std::mem::size_of_val(&*records) as u64;
+        super::mark_non_opaque_rehyd_blas(blas, vec![geometry]);
+        super::observe_tlas_instances(tlas, 1, &make_tlas_desc(blas, super::INSTANCE_ALPHA_TEST_BIT23, 2));
+        let look = |frame| {
+            let guard = super::RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            let (blases, _) = guard.as_ref().unwrap().plan_for_tlas(tlas, bytes, super::RtPassKind::Reflection);
+            let epoch = guard.as_ref().unwrap().rehyd_epoch;
+            drop(guard);
+            let key = super::LookKey { tlas_title_va: tlas, r_title_va: at, pass_kind: super::RtPassKind::Reflection, frame, epoch };
+            super::CpuLook::read(key, bytes, blases)
+        };
+        // What the slot shows: a texture, by its address.
+        let slot = std::cell::Cell::new(0xAA);
+        let resolve = |p: &super::ParsedRtMaterial| Some(fake_resolved(slot.get(), 0xBB, 0xCC00, p));
+        look(10).made(false, resolve);
+        let mut put_by = look(12);
+        put_by.name(resolve);
+        slot.set(0xEE);
+        put_by.made(true, resolve);
+        let found = {
+            let guard = super::RT_MATERIAL_REG.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().unwrap().validated_key(blas, geometry)
+        };
+        super::clear_non_opaque_rehyd_blas(blas);
+        let parsed = super::parse_rt_material_record_checked(&records[5], true, true).ok().unwrap();
+        assert!(found == Some(fake_resolved(0xAA, 0xBB, 0xCC00, &parsed).key), "not what the slot showed at the dispatch");
     }
 }

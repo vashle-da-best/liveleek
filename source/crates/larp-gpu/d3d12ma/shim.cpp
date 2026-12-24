@@ -83,10 +83,12 @@ static int transient_of(int pool) noexcept {
 // The bytes taken in each heap of the pools, so that the layer can move the textures
 // of nearly empty heaps into fuller ones and let those heaps go (`larp_gpu::mips` `compact`): a heap
 // goes back only empty, and on long drives 0.5-0.8 GB sat free in part-used heaps. Kept only with
-// the packer (`Heaps::compact`): without it the map stays empty and its lock is never taken.
+// the packer or the spending of the cache (`Heaps::compact`, `mips::heaps_counted`): else the map stays empty and its lock is never taken.
 struct Use {
     UINT64 used;
     int pool;
+    // Being emptied (`larp_d3d12ma_leaving`): no move may land in it, or it would not empty.
+    bool leaving = false;
 };
 static std::mutex USE_LOCK;
 static std::unordered_map<ID3D12Heap*, Use> USE;
@@ -135,7 +137,7 @@ static bool has_room(UINT64 block, UINT64 used, UINT64 len) noexcept {
 // `block` is that pool's heap size. Called with `USE_LOCK` held.
 static bool any_fuller(ID3D12Heap* self, int pool, UINT64 used, UINT64 len, UINT64 block) {
     for (const auto& [other, use] : USE) {
-        if (other != self && use.pool == pool && use.used > used && has_room(block, use.used, len)) return true;
+        if (other != self && use.pool == pool && !use.leaving && use.used > used && has_room(block, use.used, len)) return true;
     }
     return false;
 }
@@ -153,11 +155,30 @@ static bool lands_fuller(ID3D12Heap* heap, int pool, UINT64 away, UINT64 more_th
         auto from = USE.find(left);
         if (from == USE.end() || from->second.pool != pool) return false;
         auto it = USE.find(heap);
-        if (it == USE.end() || it->second.pool != pool) return false;
+        if (it == USE.end() || it->second.pool != pool || it->second.leaving) return false;
         return it->second.used > more_than && it->second.used <= block;
     } catch (...) {
         return false;
     }
+}
+
+// The move out of a heap that is being emptied for which this thread searches a place now, null for
+// none (`place`): the allocator passes over the heaps where it may not land. That heap is mostly
+// full, so it is among the first walked, and each of its holes would be offered before any other
+// heap's. (To hold the refused pieces until another heap came up ended after 64 of them, and an
+// 8 MB heap of 16 KiB textures has more holes; and other threads could not take them meanwhile.)
+struct Move {
+    int pool;
+    UINT64 away, more_than, block;
+};
+static thread_local const Move* MOVING = nullptr;
+
+const void* larp_d3d12ma_moving() noexcept { return MOVING; }
+
+// Called under the pool's lock; `USE_LOCK` is taken last everywhere.
+bool larp_d3d12ma_passes(const void* move, ID3D12Heap* heap) noexcept {
+    const Move& m = *static_cast<const Move*>(move);
+    return !lands_fuller(heap, m.pool, m.away, m.more_than, m.block);
 }
 
 // The pool of a heap with pieces counted, -1 if none are (or the lock threw).
@@ -181,6 +202,12 @@ struct Holder final : IUnknown {
     D3D12MA::Allocation* piece;
     ID3D12Heap* heap;
     UINT64 len;
+    // The heap's own size, asked of it. (Its pool's: a pool with a heap size set, as all here, makes no
+    // heap of another size, `D3D12MemAlloc.cpp` `SupportsCommittedAllocations`; that of the texture
+    // alone where the heap is no pool's.)
+    UINT64 size;
+    // Counted (`count`): all but one whose count failed. `pool` is -1 for a heap of one texture that
+    // is no pool's.
     bool pooled;
     int pool;
     std::atomic<ULONG> refs{1};
@@ -431,6 +458,9 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
                      UINT32* how, INT32 layout = -1) noexcept {
     *texture = nullptr;
     *how = 0;
+    // A move out of a heap that is to be emptied (`larp_d3d12ma_texture`'s `grow` 3).
+    const bool emptying = grow == 3;
+    if (emptying) grow = 2;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
@@ -445,7 +475,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         if (pool < 0 || (pool == POOL_SMALL) != on_small || (pool == POOL_TARGET) != (target != 0) ||
             info->SizeInBytes > heaps->block_sizes[pool])
             return NOT_FULLER;
+        const Move move = {pool, away, more_than, heaps->block_sizes[pool]};
+        if (emptying) MOVING = &move;
         hr = take(heaps, pool, info, false, &piece);
+        MOVING = nullptr;
     } else if (info->SizeInBytes > committed_over) {
         // A heap of its own makes a heap, so without `grow` the texture first takes room in the
         // heaps there are: a non-target up to a block fits the xlarge pools' heaps (targets over a
@@ -534,9 +567,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     holder->piece = piece;
     holder->heap = piece->GetHeap();
     holder->len = piece->GetSize();
-    holder->pooled = pool >= 0;
+    holder->size = holder->heap->GetDesc().SizeInBytes;
+    holder->pooled = true;
     holder->pool = pool;
-    if (holder->pooled && !count(holder->heap, holder->len, holder->pool)) {
+    if (!count(holder->heap, holder->len, holder->pool)) {
         // Nothing was counted, so nothing is to be taken off: the texture, then its piece, go.
         holder->pooled = false;
         (*texture)->Release();
@@ -561,7 +595,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // the heaps there are where one can hold it, and a heap of its own made all the same is `how` 3.
 // `grow` 2 is a move of the packer's: in the heaps there are or not at all, only into the pool of
 // the heap `away` (which holds `more_than` bytes) and only into a fuller heap of it; else
-// `NOT_FULLER`, with nothing made. `transient`: a streamed mip handle's texture, for the transient
+// `NOT_FULLER`, with nothing made. 3: such a move out of a heap that is to be emptied: the search passes
+// over the heaps that would not do (`Move`). `transient`: a streamed mip handle's texture, for the transient
 // pools (`transient_of`; the caller passes it only with `LARP_TEX_TRANSIENT=1`). `how` has 4 added
 // for a texture placed on 4 KiB, and `saved` is what that took less than the default alignment
 // would have. A texture the device said it places on 4 KiB and then does not is placed at the
@@ -579,7 +614,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     // A move stays in the pool of the heap it leaves: a texture that went to another pool when
     // the 4 KiB pool had no room is moved there, not back to the 4 KiB pool.
-    const bool small_pool_ok = grow != 2 || pool_of(away) == POOL_SMALL;
+    const bool small_pool_ok = grow < 2 || pool_of(away) == POOL_SMALL;
     if (smallCandidate && small_pool_ok && on_4k(heaps, device, &desc, &info)) {
         *bytes = info.SizeInBytes;
         // (Not named `small`: the Windows headers define that as `char`.)
@@ -610,7 +645,7 @@ extern "C" HRESULT larp_d3d12ma_title_texture(Heaps* heaps, ID3D12Device* device
     *how = 0;
     *saved = 0;
     *bytes = 0;
-    if (layout < 0 || grow == 2) return E_INVALIDARG;
+    if (layout < 0 || grow >= 2) return E_INVALIDARG;
     try {
         D3D12_RESOURCE_DESC desc = *asked;
         const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
@@ -648,8 +683,8 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) noe
 }
 
 // Where a texture of `larp_d3d12ma_texture`'s lies: its heap (as a number), the bytes taken in that
-// heap, the heap's size (its pool's), and its own piece's bytes. 0: not one of a pool's heaps (a
-// heap of its own, not ours, or no packer). `fuller`: another heap of its pool holds more and has
+// heap, the heap's own size, and its own piece's bytes. 2: in a heap of its own that is no pool's
+// (nothing moves there, but it goes back with the texture). 0: not ours, or no packer. `fuller`: another heap of its pool holds more and has
 // the room of its piece left (that room may be in pieces: a move may still find none).
 extern "C" int larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64* heap, UINT64* used, UINT64* size,
                                   UINT64* len, int* fuller) noexcept {
@@ -663,15 +698,16 @@ extern "C" int larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64*
     int pooled = 0;
     // Only the lock can throw here: then the texture is reported as not placed in a pool (no move).
     if (holder->pooled) try {
-        const UINT64 block = heaps->block_sizes[holder->pool];
+        const bool own = holder->pool < 0;
+        const UINT64 block = own ? holder->size : heaps->block_sizes[holder->pool];
         std::lock_guard<std::mutex> g(USE_LOCK);
         auto it = USE.find(holder->heap);
         *heap = reinterpret_cast<UINT64>(holder->heap);
         *used = it == USE.end() ? 0 : it->second.used;
-        *size = block;
+        *size = holder->size;
         *len = holder->len;
-        pooled = 1;
-        if (fuller && any_fuller(holder->heap, holder->pool, *used, holder->len, block)) *fuller = 1;
+        pooled = own ? 2 : 1;
+        if (fuller && !own && any_fuller(holder->heap, holder->pool, *used, holder->len, block)) *fuller = 1;
     } catch (...) {
         pooled = 0;
         if (fuller) *fuller = 0;
@@ -701,6 +737,60 @@ extern "C" void larp_d3d12ma_trim_empty(Heaps* heaps, UINT64* count, UINT64* byt
         const UINT64 freed = pool->TrimEmptyBlock();
         *count += freed != 0;
         *bytes += freed;
+    }
+}
+
+// Whether a pool with `free` bytes free in its heaps, of `block` each, wants to keep the empty heap it
+// may have: its other heaps then hold under two heaps' room, and the next texture could need the
+// empty one, or a heap made in the middle of a frame.
+static bool wants_spare(UINT64 free, UINT64 block) noexcept { return free < 3 * block; }
+
+// Gives back the empty heap of each pool in `which` (a bit a pool) that does not want it
+// (`wants_spare`), or with `all` of each that has one. Never the targets' pool: their heaps are no cache's.
+extern "C" void larp_d3d12ma_trim_spares(Heaps* heaps, UINT32 which, int all, UINT64* count, UINT64* bytes) noexcept {
+    *count = 0;
+    *bytes = 0;
+    for (int i = 0; i < (int)POOLS; ++i) {
+        if (i == (int)POOL_TARGET || !(which >> i & 1)) continue;
+        D3D12MA::Statistics s = {};
+        heaps->pools[i]->GetStatistics(&s);
+        if (!all && wants_spare(s.BlockBytes - s.AllocationBytes, heaps->block_sizes[i])) continue;
+        const UINT64 freed = heaps->pools[i]->TrimEmptyBlock();
+        *count += freed != 0;
+        *bytes += freed;
+    }
+}
+
+// The empty heap the pool keeps for its next texture, which `larp_d3d12ma_heap_used` cannot tell from
+// one that went back; 0: none.
+extern "C" UINT64 larp_d3d12ma_spare(Heaps* heaps, UINT32 pool) noexcept {
+    if (pool >= (UINT32)POOLS) return 0;
+    return static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(heaps->pools[pool]->EmptyHeap()));
+}
+
+// The heap is being emptied (`on`) or no more: while it is, no move lands in it (`lands_fuller`).
+// Its pool; -1 with nothing counted in it (or the lock threw).
+extern "C" int larp_d3d12ma_leaving(UINT64 heap, int on) noexcept {
+    try {
+        std::lock_guard<std::mutex> g(USE_LOCK);
+        auto it = USE.find(reinterpret_cast<ID3D12Heap*>(static_cast<std::uintptr_t>(heap)));
+        if (it == USE.end()) return -1;
+        it->second.leaving = on != 0;
+        return it->second.pool;
+    } catch (...) {
+        return -1;
+    }
+}
+
+// The bytes counted in a heap: 0 once it is empty or gone (a heap made since at its address counts
+// as it; `UINT64_MAX` if the lock threw).
+extern "C" UINT64 larp_d3d12ma_heap_used(UINT64 heap) noexcept {
+    try {
+        std::lock_guard<std::mutex> g(USE_LOCK);
+        auto it = USE.find(reinterpret_cast<ID3D12Heap*>(static_cast<std::uintptr_t>(heap)));
+        return it == USE.end() ? 0 : it->second.used;
+    } catch (...) {
+        return UINT64_MAX;
     }
 }
 

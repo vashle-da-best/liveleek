@@ -1,11 +1,8 @@
-Liveleek 1.3.54.1.bunny source snapshot
+Liveleek 1.3.58.ribbit source snapshot
 
-Runtime: 1.3.54.bunny, unchanged
-Runtime source commit: d8775726af6f56b39998eccb1a27521b75f92de5
-Runtime SHA-256: 0c3c87a6711051346d1e69daa8737671539d0434f3c41810f9b740d28ef553b4
-Compat runtime (any x86-64) SHA-256: 2a1c0b04f992de0a317c03ab1c45081af92694217a39b991e8ee1ca7df92b68e
-Launcher SHA-256: bc4b49a3456316735ce767e0b49e16c0f133cc471e2f3a9fd90ad2cc36848e22
+Runtime source commit: f6f3cef9b5837ac2f44edcac41d1dc0ec02ad221
+Runtime SHA-256: df889bf75176cccf2814d925fd344d83bd1651f6551a01aa5079231faa9775a5
+Compat runtime (any x86-64) SHA-256: a0938e08a446cb4887a322539e510099b77bac459f8b4e3d26b70d7aa2070505
+Launcher SHA-256: cc189fd79c7a13e590b75e35c4bb45dab6a26b1d4892a7a811bde2b015c5fff9
 Compiled shader-replace files: 275
-
-Runtime source is that of 1.3.54.bunny; the launcher, Setup and the hotfix changed.
-Setup SHA-256: 16f56a32047f6263db79b574aa900a549f4f00b5b25e73ea953615527bab28f5
+Setup SHA-256: 07b8d1d25014cfdcdc6c66d865b27da7e4ac2ed0648748f4cf07965056a6ff3b

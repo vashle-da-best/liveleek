@@ -10,6 +10,11 @@
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
+//! Since 1.3.58 the bias the title sets for its own upscaler arrives with its
+//! samplers (`crate::sampler::console`, the second bias), and it is the same
+//! formula as `auto`. `auto` and `auto-soft` therefore leave a sampler that
+//! already comes with a negative bias as it is: added again it would double.
+//!
 //! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
 //! on top of any in-game `manual_mip_bias` or title upscaler bias already
 //! written into the descriptor) and the sum is clamped to the D3D12 range.
@@ -116,6 +121,16 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     }
 }
 
+/// The offset for one sampler whose bias from the title is `own`: the two
+/// `auto` modes stand in for a bias the title did not set, and add nothing to
+/// one it did.
+fn offset_for(mode: Mode, ratio: Option<f32>, own: f32) -> f32 {
+    match mode {
+        Mode::Auto | Mode::AutoSoft if own < 0.0 => 0.0,
+        _ => offset(mode, ratio),
+    }
+}
+
 /// What became of one sampler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -168,6 +183,9 @@ struct Stats {
     changed: u64,
     same: u64,
     kept: [u64; 4],
+    /// The title's anisotropic samplers: how many, and the least and the most
+    /// anisotropy they ask for.
+    aniso: [u64; 3],
 }
 
 impl Stats {
@@ -185,6 +203,18 @@ impl Stats {
         }
     }
 
+    /// One sampler's filtering, for [`Stats::aniso`].
+    fn add_filtering(&mut self, desc: &D3D12_SAMPLER_DESC) {
+        if desc.Filter.0 & 0x40 == 0 {
+            return;
+        }
+        let asked = u64::from(desc.MaxAnisotropy);
+        self.aniso = match self.aniso {
+            [0, ..] => [1, asked, asked],
+            [n, least, most] => [n + 1, least.min(asked), most.max(asked)],
+        };
+    }
+
     fn summary(&self) -> String {
         let hist = LABELS
             .iter()
@@ -193,8 +223,18 @@ impl Stats {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "LARP_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}",
-            self.total, self.changed, self.same, self.kept[0], self.kept[1], self.kept[2], self.kept[3]
+            "LARP_MIP_BIAS ({}): {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}; anisotropic {} asking {}x to {}x",
+            describe(mode()),
+            self.total,
+            self.changed,
+            self.same,
+            self.kept[0],
+            self.kept[1],
+            self.kept[2],
+            self.kept[3],
+            self.aniso[0],
+            self.aniso[1],
+            self.aniso[2]
         )
     }
 }
@@ -204,21 +244,46 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
+/// Counts one sampler as the title made it, and says the summary once it is
+/// due.
+fn count(stats: &mut Stats, own: &D3D12_SAMPLER_DESC, verdict: Verdict) {
+    let first = *stats.first.get_or_insert_with(Instant::now);
+    stats.add(own.MipLODBias, verdict);
+    stats.add_filtering(own);
+    if !stats.summarised && (stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER) {
+        stats.summarised = true;
+        SUMMARISED.store(true, Relaxed);
+        tracing::info!("{}", stats.summary());
+    }
+}
+
 /// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
-pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
-    let desc = aniso(desc, aniso_asked());
+/// default): `desc` as it came. Until the summary is said the title's own
+/// samplers are counted in either case, then the path is one `OnceLock` read.
+pub(crate) fn adjust(title: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = aniso(title, aniso_asked());
     let mode = mode();
     if mode == Mode::Off {
+        // Nothing is changed. The title's own biases and anisotropy are counted
+        // all the same (1.3.57): whether the title already biases its textures
+        // for its own upscaler decides what `auto` should add, and no log said
+        // it while the switch was off.
+        if !SUMMARISED.load(Relaxed) {
+            let verdict = match apply(desc, 0.0).1 {
+                // A bias that is not a number: `apply` would write 0; off leaves it.
+                Verdict::Changed => Verdict::Same,
+                kept => kept,
+            };
+            count(&mut stats().lock().unwrap_or_else(|e| e.into_inner()), &title, verdict);
+        }
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (out, verdict) = apply(desc, offset_for(mode, ratio, desc.MipLODBias));
     if SUMMARISED.load(Relaxed) {
         return out;
     }
     let mut stats = stats().lock().unwrap_or_else(|e| e.into_inner());
-    let first = *stats.first.get_or_insert_with(Instant::now);
     if !stats.announced {
         stats.announced = true;
         tracing::info!(
@@ -228,12 +293,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
             ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
         );
     }
-    stats.add(desc.MipLODBias, verdict);
-    if !stats.summarised && (stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER) {
-        stats.summarised = true;
-        SUMMARISED.store(true, Relaxed);
-        tracing::info!("{}", stats.summary());
-    }
+    count(&mut stats, &title, verdict);
     out
 }
 
@@ -242,7 +302,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
 /// data run made fewer than 256 samplers and none after the first 30 s, so
 /// the summary, said only when a sampler is made, never came.
 pub(crate) fn summarise_if_due() {
-    if SUMMARISED.load(Relaxed) || mode() == Mode::Off {
+    if SUMMARISED.load(Relaxed) {
         return;
     }
     let mut stats = stats().lock().unwrap_or_else(|e| e.into_inner());
@@ -254,22 +314,36 @@ pub(crate) fn summarise_if_due() {
     tracing::info!("{}", stats.summary());
 }
 
+/// The anisotropy asked for while `LARP_ANISO` is not set (since 1.3.58; the
+/// title's own asks are 1x to 16x). Measured on an RTX 5070 at 3440x1440 with
+/// ray tracing on 22 December 2026: 26.2 fps with 16x, 23.2 to 26.0 without,
+/// so any cost is below what two runs of the same scene differ by.
+const ANISO_DEFAULT: u32 = 16;
+
+/// What `LARP_ANISO` asks for: 0 keeps the title's own.
+fn aniso_of(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") => ANISO_DEFAULT,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n @ (2 | 4 | 8 | 16)) => n,
+            _ => 0,
+        },
+    }
+}
+
 /// `LARP_ANISO=<2|4|8|16>`: the least anisotropy of the title's own
 /// anisotropic samplers, as a driver's "application-controlled" override
 /// would set it, but only where the title asked for anisotropic filtering
 /// (filter 0x55, or 0xD5 comparison) already: a trilinear or point sampler
 /// stays as it is, so nothing the title meant to be sharp or flat changes.
-/// Unset or anything else: the title's own (`MaxAnisotropy` as asked).
+/// Unset: [`ANISO_DEFAULT`]. Anything else (`0`, `off`): the title's own
+/// (`MaxAnisotropy` as asked).
 fn aniso_asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let v = std::env::var("LARP_ANISO").ok().and_then(|v| v.trim().parse::<u32>().ok());
-        let n = match v {
-            Some(n @ (2 | 4 | 8 | 16)) => n,
-            _ => 0,
-        };
+        let n = aniso_of(std::env::var("LARP_ANISO").ok().as_deref());
         if n != 0 {
-            tracing::info!(least = n, "LARP_ANISO: the title's anisotropic samplers filter at least this much");
+            tracing::info!(least = n, "LARP_ANISO: the title's anisotropic samplers filter at least this much (0 keeps its own)");
         }
         n
     })
@@ -293,6 +367,28 @@ mod aniso_tests {
 
     fn with(filter: i32, max: u32) -> D3D12_SAMPLER_DESC {
         D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(filter), MaxAnisotropy: max, ..Default::default() }
+    }
+
+    #[test]
+    fn the_titles_anisotropy_is_counted_from_anisotropic_samplers_only() {
+        let mut s = Stats::default();
+        s.add_filtering(&with(D3D12_FILTER_MIN_MAG_MIP_LINEAR.0, 16));
+        assert_eq!(s.aniso, [0, 0, 0]);
+        for asked in [4, 16, 2] {
+            s.add_filtering(&with(D3D12_FILTER_ANISOTROPIC.0, asked));
+        }
+        assert_eq!(s.aniso, [3, 2, 16]);
+        assert!(s.summary().contains("anisotropic 3 asking 2x to 16x"));
+    }
+
+    #[test]
+    fn sixteen_unless_told_otherwise() {
+        assert_eq!(aniso_of(None), 16);
+        assert_eq!(aniso_of(Some("")), 16);
+        assert_eq!(aniso_of(Some(" 8 ")), 8);
+        for own in ["0", "off", "1", "3", "32"] {
+            assert_eq!(aniso_of(Some(own)), 0, "{own:?}");
+        }
     }
 
     #[test]
@@ -354,6 +450,18 @@ mod tests {
     }
 
     #[test]
+    fn auto_does_not_double_the_titles_own_bias() {
+        let half = Some(0.5);
+        for (mode, full) in [(Mode::Auto, -2.0), (Mode::AutoSoft, -1.0)] {
+            assert_eq!(offset_for(mode, half, 0.0), full);
+            assert_eq!(offset_for(mode, half, 0.5), full);
+            assert_eq!(offset_for(mode, half, -2.0), 0.0);
+        }
+        // A number is an offset whatever the title set.
+        assert_eq!(offset_for(Mode::Offset(-1.5), half, -2.0), -1.5);
+    }
+
+    #[test]
     fn the_offset_adds_to_the_titles_bias_and_clamps() {
         let own = desc(|w| w[11] = (-0.5f32).to_bits());
         let (d, v) = apply(own, -1.5);
@@ -392,7 +500,8 @@ mod tests {
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
     }
 
-    /// Off (the default) hands the description back as it came.
+    /// Off (the default) hands the description back as it came, and counts it
+    /// for the summary of the title's own samplers all the same (1.3.57).
     #[test]
     fn unset_leaves_the_descriptor_alone() {
         if mode() != Mode::Off {
@@ -402,10 +511,14 @@ mod tests {
             desc(|w| w[11] = (-0.75f32).to_bits()),
             desc(|w| w[16] = 4),
             desc(|w| w[3] = 0),
+            // A bias that is not a number stays as it came too.
+            desc(|w| w[11] = f32::NAN.to_bits()),
         ] {
             assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
         }
-        assert_eq!(stats().lock().unwrap_or_else(|e| e.into_inner()).total, 0);
+        // No other test goes through `adjust`.
+        let stats = stats().lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!((stats.total, stats.changed), (4, 0));
     }
 
     #[test]

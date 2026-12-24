@@ -179,6 +179,21 @@ pub(crate) fn test_mirrored_view_heap() -> Box<Heap> {
     heap
 }
 
+/// Tests: `view`'s record written at `handle`, its host slot not made.
+#[cfg(test)]
+pub(crate) fn test_write(handle: u64, view: View) -> bool {
+    write_record(handle, view)
+}
+
+/// Tests: the same with an entry of the placed views' table carried
+/// (`stage::test_entry_words`).
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn test_write_carried(handle: u64, view: View, place: u64) {
+    let [i, generation] = words_for(view);
+    write_words(handle, i, generation, Some(stage::test_entry_words(i, generation, place)));
+}
+
 #[cfg(test)]
 pub(crate) fn test_release_heap(heap: Box<Heap>) -> u32 {
     let ptr = Box::into_raw(heap).cast::<Object>();
@@ -1728,7 +1743,7 @@ fn write_record(handle: u64, view: View) -> bool {
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     // A view made straight into a persistent table in a rewrite.
     crate::tablefill::will_write(handle, 1);
-    let _writing = writing(handle);
+    let writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
             // SAFETY: the handle is a view's descriptor slot, 32 bytes.
@@ -1736,6 +1751,12 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
         }
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
+    }
+    drop(writing);
+    // After the store: a persistent table's list built from the record
+    // before stands no more, as after a copy into the table.
+    if carried.is_some() {
+        crate::tablefill::written(handle, 1);
     }
 }
 
@@ -1852,6 +1873,27 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     }
 }
 
+/// The first four words of the view record at `handle`, of a slot of the
+/// title's heaps, by one plain load of 16 bytes: only to tell whether they
+/// are words read through [`read_record`] before.
+pub(crate) fn plain_words(handle: u64) -> [u32; 4] {
+    read_words(handle)
+}
+
+/// The first four words of the record at `handle` if it is a constant view's
+/// whose words hold it whole, with its address and size; none for another.
+#[inline]
+pub(crate) fn constant_record(handle: u64) -> Option<([u32; 4], u64, u32)> {
+    let words @ [tag, i, generation, _] = read_record::<4>(handle);
+    if tag != VIEW_TAG || generation >> KIND_SHIFT != CONSTANT {
+        return None;
+    }
+    match constant_of(i, generation) {
+        View::Constant(address, size) => Some((words, address, size)),
+        _ => None,
+    }
+}
+
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
 /// title's heaps) by 16-byte loads, each one access.
 fn read_words<const N: usize>(handle: u64) -> [u32; N] {
@@ -1890,7 +1932,7 @@ pub(crate) const EVENT_WRITES_WAITED: usize = 2;
 #[cfg(feature = "diagnostics")]
 pub(crate) const LINGER_REFUSED: usize = 3;
 #[cfg(feature = "diagnostics")]
-pub(crate) const REMADE: usize = 4;
+pub(crate) const REMADE_ANY: usize = 4;
 #[cfg(feature = "diagnostics")]
 pub(crate) const REMADE_KEPT: usize = 5;
 

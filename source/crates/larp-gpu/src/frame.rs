@@ -149,6 +149,12 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// The title begins a frame, as [`current`] sees it.
+#[cfg(test)]
+pub(crate) fn next_for_test() {
+    FRAME.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -368,6 +374,7 @@ pub(crate) extern "system" fn wait(
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
+        larp_core::marks::mark(larp_core::marks::Mark::Frame, frame);
         crate::host::tick();
         crate::cardmem::stream_pressure_tick();
         crate::pager::budget_test_tick();

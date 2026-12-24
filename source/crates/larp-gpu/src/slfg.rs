@@ -1389,6 +1389,7 @@ pub(crate) fn after_present() {
     let shown = state.num_frames_actually_presented.max(1);
     FG_PER.store(shown, Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    crate::benchrec::pictures_of_one_present(shown);
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(

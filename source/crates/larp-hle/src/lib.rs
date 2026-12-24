@@ -33,12 +33,14 @@ mod host;
 pub mod mousehook;
 pub mod modules;
 pub mod inputnames;
+mod placing;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
 pub mod spatial_fallback;
+pub mod stands;
 pub mod vehicle;
 
 pub use host::HostPolicy;
@@ -46,11 +48,12 @@ pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
+pub use larp_gpu::cpuline;
 pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::mfg;
 pub use larp_gpu::ffx;
-pub use larp_gpu::list::thin_drain;
+pub use larp_gpu::list::{hold_asked, hold_memory, split_asked, split_task, thin_drain, waits_for_its_turn};
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::slfg;
@@ -128,6 +131,7 @@ pub(crate) fn hook_return_lost(hook: &str) -> ! {
     let text = hook_return_lost_text(hook, std::thread::current().name());
     tracing::error!("{text}");
     larp_loader::log_crash(&text);
+    larp_core::logging::flush();
     std::process::abort();
 }
 

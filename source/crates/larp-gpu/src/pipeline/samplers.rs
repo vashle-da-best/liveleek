@@ -236,6 +236,19 @@ pub(crate) fn take_run_own() -> bool {
     RUN_OWN.replace(false)
 }
 
+/// [`take_run_own`] without taking it: the warm keys of `super::library` leave
+/// such a pipeline out.
+pub(crate) fn run_own() -> bool {
+    RUN_OWN.get()
+}
+
+/// Whether every place is this run's own, [`prime`] having had a sampler refused.
+pub(crate) fn all_run_own() -> bool {
+    identity() == RUN_PLACES
+}
+
+const RUN_PLACES: &[u8] = b"this run's places";
+
 /// What [`places`] puts in this run's names, for the identity of the
 /// pipelines' warm manifest (`super::manifest`): nothing where the order does
 /// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
@@ -251,7 +264,7 @@ pub(crate) fn identity() -> &'static [u8] {
     if made.samplers.starts_with(&TITLE) {
         b"title places"
     } else {
-        b"this run's places"
+        RUN_PLACES
     }
 }
 

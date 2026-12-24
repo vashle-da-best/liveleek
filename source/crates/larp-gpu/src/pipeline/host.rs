@@ -1129,21 +1129,55 @@ impl HostPipeline {
         };
         let linked = if let Some(mesh) = mesh
             && picked.iter().all(|stage| !stage.replaced)
+            // Asked first with no console bytes: linking reads them only for a mesh
+            // program whose outputs pass the limit, which most do not (it answers
+            // `Ok(None)` from the translation alone), and theirs may have been let go.
+            && !matches!(larp_shader::emit::link_mesh_pipeline((&[], &picked[0].host), None, quad), Ok(None))
         {
-            let pixel = find("pixel").and_then(|ps| Some((ps.container.as_slice(), &picked.get(1)?.host)));
-            match larp_shader::emit::link_mesh_pipeline((&mesh.container, &picked[0].host), pixel, quad) {
-                Ok(stages) => stages,
-                Err(error) => {
-                    tracing::warn!(%error, ?shaders, "mesh output linking failed; using original stages");
+            // Every pipeline of such a mesh program reads them again: kept from here on.
+            let pixel = find("pixel").and_then(|ps| picked.get(1).map(|t| (ps.original_kept(), &t.host)));
+            let sources = mesh.original_kept().zip(match &pixel {
+                Some((bytes, host)) => bytes.as_deref().map(|bytes| Some((bytes, *host))),
+                None => Some(None),
+            });
+            match sources {
+                Some((mesh, pixel)) => match larp_shader::emit::link_mesh_pipeline((&mesh, &picked[0].host), pixel, quad) {
+                    Ok(stages) => stages,
+                    Err(error) => {
+                        tracing::warn!(%error, ?shaders, "mesh output linking failed; using original stages");
+                        None
+                    }
+                },
+                // (`Shader::original` has said which stage's bytes cannot be had.)
+                None => {
+                    tracing::warn!(?shaders, "mesh output linking failed; using original stages");
                     None
                 }
             }
         } else { None };
+        let linked = match linked {
+            None if trim_outputs()
+                && !quad
+                && picked.iter().all(|stage| !stage.replaced)
+                // (The rectangle stage passes on every output of the first.)
+                && g.is_some_and(|g| g.topology.0 != RECTANGLES) =>
+            {
+                without_unread(&stages, &picked, &bound)
+            }
+            linked => linked,
+        };
+        // Each stage's host code, held here until this pipeline is made: a compute
+        // program's is let go once its pipeline exists, and comes back from the pack
+        // for another (`Translated::code`). Every pointer handed to the host below
+        // points into these, a linked stage or a rectangle stage.
+        let Some(codes) = picked.iter().map(|t| t.code()).collect::<Option<Vec<_>>>() else {
+            return refuse("a stage's host code was let go and the pack does not give it back", shaders);
+        };
         let dxil = |index: usize| {
             match (&linked, index) {
                 (Some((mesh, _)), 0) => mesh.as_slice(),
                 (Some((_, Some(pixel))), 1) => pixel.as_slice(),
-                _ => picked.get(index).map_or(&[][..], |t| t.host.dxil.as_slice()),
+                _ => codes.get(index).map_or(&[][..], |code| &**code),
             }
         };
         let code = |index: usize| {
@@ -1370,8 +1404,8 @@ impl HostPipeline {
                 rect_gs = Some(cached);
             } else {
                 match larp_shader::emit::rect_list_gs(
-                    &vs_t.host.dxil,
-                    ps_t.map(|t| &t.host.dxil[..]),
+                    &codes[0],
+                    codes.get(1).map(|code| &**code),
                 ) {
                     Ok(gs) => {
                         let gs: Arc<[u8]> = Arc::from(gs);
@@ -1861,12 +1895,20 @@ fn rect_gs_cache() -> &'static RectGsCache {
     CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
+/// The rectangle-list geometry stages kept for the run, and their bytes: for
+/// the minute's memory line, beside the translations they are made from.
+pub(crate) fn rect_stages() -> [u64; 2] {
+    let cache = rect_gs_cache().read().unwrap_or_else(|e| e.into_inner());
+    [cache.len() as u64, cache.values().map(|gs| gs.len() as u64).sum()]
+}
+
 /// The bytes of shader code (none for an absent stage).
 fn code_slice<'a>(code: &D3D12_SHADER_BYTECODE) -> &'a [u8] {
     if code.pShaderBytecode.is_null() {
         return &[];
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
+    // SAFETY: a stage's host code as `HostPipeline::new` holds it (`codes`, a linked
+    // stage): alive until that call returns, which is as long as its callers use this.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
 
@@ -1934,6 +1976,64 @@ fn encode_root_signature_key(
         key.extend_from_slice(&s.ShaderVisibility.0.to_le_bytes());
     }
     key
+}
+
+/// `LARP_TRIM_OUTPUTS` (off unless `1`/`on`): the first stage of a pipeline does not write the
+/// attributes its pixel program does not read ([`without_unread`]). It changes the code a
+/// pipeline is made of, and so its blob's name: not one of the warm manifest's runtime knobs, and
+/// part of the warm keys' stamp (`super::library`).
+pub(super) fn trim_outputs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::word("LARP_TRIM_OUTPUTS", &["1", "on", "0", "off"])
+            .is_some_and(|word| matches!(word, "1" | "on"));
+        if on {
+            tracing::info!("pipelines: attributes no pixel program reads are not written (LARP_TRIM_OUTPUTS)");
+        }
+        on
+    })
+}
+
+/// Pipelines [`without_unread`] was asked for, those it made stages for, and its time in ns.
+pub(crate) static TRIMMED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The stages of a graphics pipeline without the attributes its pixel program does not read,
+/// from the shader cache or translated once more for that set. None where every one is read, or
+/// where a stage cannot be had so: the pipeline is then made of its programs' translations.
+fn without_unread(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    picked: &[&Translated],
+    bound: &[Stage],
+) -> Option<larp_shader::emit::LinkedMeshStages> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let began = std::time::Instant::now();
+    let make = || -> Result<Option<larp_shader::emit::LinkedMeshStages>, String> {
+        let (first, pixel) = (&picked[0].host, picked.get(1).map(|t| &t.host));
+        let reads = larp_shader::emit::PixelReads::of(pixel).map_err(|e| e.to_string())?;
+        if !reads.spares(first).map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        let stage = |index: usize| -> Result<Vec<u8>, String> {
+            let container = stages[index].0.original().ok_or("its console bytes cannot be had")?;
+            let linked = crate::shader_cache::host_shader_linked(&container, bound[index].lists, &reads)?;
+            larp_shader::emit::same_bindings(linked, &picked[index].host).map_err(|e| e.to_string())
+        };
+        let first = stage(0)?;
+        // (One that names an attribute without reading it would ask for an output now gone.)
+        let pixel = match pixel {
+            Some(pixel) if reads.spares(pixel).map_err(|e| e.to_string())? => Some(stage(1)?),
+            _ => None,
+        };
+        Ok(Some((first, pixel)))
+    };
+    let made = make().unwrap_or_else(|error| {
+        tracing::warn!(%error, shaders = ?stages.iter().map(|s| s.0).collect::<Vec<_>>(), "unread attributes: the pipeline keeps them");
+        None
+    });
+    TRIMMED[0].fetch_add(1, Relaxed);
+    TRIMMED[1].fetch_add(u64::from(made.is_some()), Relaxed);
+    TRIMMED[2].fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Relaxed);
+    made
 }
 
 /// A stage's translation: its program's quad mask variant, the one that reads
@@ -2094,7 +2194,7 @@ fn bindings_as(
     Some((params, ranges, bound))
 }
 
-fn root_static_cbv_enabled() -> bool {
+pub(super) fn root_static_cbv_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("LARP_ROOT_STATIC_CBV").is_none()
@@ -2150,7 +2250,7 @@ fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
         .sum()
 }
 
-fn root_deny_flags_enabled() -> bool {
+pub(super) fn root_deny_flags_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("LARP_ROOT_DENY_FLAGS").is_none()
@@ -2158,9 +2258,10 @@ fn root_deny_flags_enabled() -> bool {
     })
 }
 
-/// Computes root signature flags. Opt-in `LARP_ROOT_DENY_FLAGS=1` denies unused
-/// graphics shader stages per NVIDIA's D3D12 guidance; default stays unchanged
-/// so existing warm `.pso` disk blobs remain 100% cache-compatible.
+/// Computes root signature flags: unused graphics shader stages are denied per
+/// NVIDIA's D3D12 guidance (on by default; `LARP_ROOT_DENY_FLAGS=0` leaves them
+/// out). The flags are in the serialized root signature and so in a blob's name:
+/// the switch is part of the warm keys' stamp (`super::library`).
 fn compute_root_signature_flags(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
@@ -2702,6 +2803,7 @@ mod direct_tests {
             resource_heap: false,
             omm_meta: OnceLock::new(),
             plan: OnceLock::new(),
+            code: Default::default(),
         };
         let plan = Plan::of(&t);
         assert_eq!(plan.direct, [d]);
@@ -2737,6 +2839,7 @@ mod direct_tests {
                 resource_heap: false,
                 omm_meta: OnceLock::new(),
                 plan: OnceLock::new(),
+                code: Default::default(),
             }));
             cell
         };
@@ -2748,10 +2851,11 @@ mod direct_tests {
                 ambient: None,
                 ambient_light: crate::ambient::LIGHT,
                 cull: false,
-                container: Vec::new(),
+                original: super::super::bytes::Original::held(&[], None),
                 translated: translated(host),
                 quad: OnceLock::new(),
-                builder: OnceLock::new(),
+                builder: false,
+                initializer: false,
                 lists: translated(lists),
             })
         };

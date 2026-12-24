@@ -984,6 +984,18 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((fed.buffer.clone(), start, end - start))
 }
 
+/// The card buffer's width and GPU address, asked of it once (it is made once
+/// and never let go).
+pub(crate) fn card_place() -> Option<(u64, u64)> {
+    static PLACE: OnceLock<(u64, u64)> = OnceLock::new();
+    if let Some(&place) = PLACE.get() {
+        return Some(place);
+    }
+    let (buffer, ..) = card_buffer()?;
+    // SAFETY: a live buffer.
+    Some(*PLACE.get_or_init(|| unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) }))
+}
+
 const OUTSIDE_INLINE: usize = 4;
 
 /// Stack-first storage for the disjoint pieces returned by [`outside`].

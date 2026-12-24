@@ -32,7 +32,10 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
             base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
         )
     } {
-        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Ok(()) => {
+            larp_hle::cpuline::title_fence_counted();
+            tracing::info!("hook: installed title fence wait");
+        }
         Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
     }
 }
@@ -100,6 +103,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    let asleep = std::time::Instant::now();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -110,6 +114,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return fallback();
         }
         if fence_reached(observed, expected) {
+            larp_hle::cpuline::title_fence_slept(asleep.elapsed());
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
@@ -442,6 +447,35 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
         }
         Err(e) => {
             tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod memory_free_tests {
+    use super::*;
+
+    /// Memory of the transient pool is told from the heaps' by the title's own
+    /// two globals, read at each call: before the pool is made there is none.
+    #[test]
+    fn the_transient_pool_is_known_by_its_globals() {
+        let globals = [0x7_1000_0000u64, 0x10_0000];
+        let at = [&globals[0], &globals[1]].map(|g| std::ptr::from_ref(g) as usize);
+        for (memory, inside) in [
+            (0x7_0FFF_FFFF, false),
+            (0x7_1000_0000, true),
+            (0x7_100F_FFFF, true),
+            (0x7_1010_0000, false),
+            (0, false),
+        ] {
+            // SAFETY: two live qwords.
+            assert_eq!(unsafe { in_pool(memory, at) }, inside, "{memory:#x}");
+        }
+        let none = [0u64; 2];
+        // SAFETY: as above, or 0.
+        unsafe {
+            assert!(!in_pool(0x7_1000_0000, [&none[0], &none[1]].map(|g| std::ptr::from_ref(g) as usize)));
+            assert!(!in_pool(0x7_1000_0000, [0, 0]));
         }
     }
 }
@@ -1425,11 +1459,13 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// that simulation's end (`larp_gpu::reflex`); the world's stands are looked
+/// for as it begins (`larp_hle::stands`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();
+    larp_hle::stands::tick();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result
@@ -1449,6 +1485,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
+    crate::subrender::waves::frame_begins();
     original(token)
 }
 
@@ -1540,7 +1577,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            // (Timed for the processor lines, `larp_gpu::cpuline`.)
+            let began = larp_hle::cpuline::on().then(std::time::Instant::now);
+            let held = GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(began) = began {
+                larp_hle::cpuline::parts::table_waited(began.elapsed());
+            }
+            held
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -1655,6 +1698,9 @@ static RING_LOCK: AtomicUsize = AtomicUsize::new(0);
 static TEX_UNLOCK: AtomicUsize = AtomicUsize::new(0);
 static RELEASE_PARTS: AtomicUsize = AtomicUsize::new(0);
 static RING_FILL: AtomicUsize = AtomicUsize::new(0);
+static MEMORY_FREE: AtomicUsize = AtomicUsize::new(0);
+/// Where the title keeps the transient pool's first address and its size.
+static TRANSIENT_POOL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static BUFFER_RELEASE: AtomicUsize = AtomicUsize::new(0);
 /// The functions that make rings whose members are taken, as they were.
 static TAKEN_RINGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
@@ -1843,6 +1889,42 @@ extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
     original(parts)
 }
 
+/// Whether `memory` lies in the pool whose first address and size are at
+/// `globals` (0: not known where).
+///
+/// # Safety
+/// Each of `globals` is 0 or the address of an aligned qword.
+unsafe fn in_pool(memory: u64, globals: [usize; 2]) -> bool {
+    if globals.contains(&0) {
+        return false;
+    }
+    // SAFETY: by the contract.
+    let [base, size] = globals.map(|at| unsafe { (at as *const u64).read_volatile() });
+    memory.wrapping_sub(base) < size
+}
+
+/// In place of `xmem_free_gpu_memory(cpu_kind, memory)`: memory whose buffer
+/// a list written down may still name goes back to its heap once that list is
+/// translated, so that the heap does not hand it out meanwhile
+/// (`LARP_SUBRENDER_HOLD`); all else at once.
+extern "system" fn memory_freed(cpu_kind: u64, memory: u64) -> u64 {
+    // SAFETY: the function as it was, two arguments; no caller reads a result.
+    let original: extern "system" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(MEMORY_FREE.load(Ordering::Acquire)) };
+    // SAFETY: the title's globals, or 0.
+    if unsafe { in_pool(memory, [&TRANSIENT_POOL[0], &TRANSIENT_POOL[1]].map(|at| at.load(Ordering::Relaxed))) } {
+        // (A count and a list of this thread's own context.)
+        return original(cpu_kind, memory);
+    }
+    let free = move || {
+        original(cpu_kind, memory);
+    };
+    if let Err(free) = larp_hle::hold_memory(memory, free) {
+        free();
+    }
+    0
+}
+
 /// Detours the write-combined heap's write windows (`gbuf_ring_lock_write`,
 /// `tex_unlock`) and its buffers' release in the image at `base`, if it is
 /// a build we have them for, and has the replacements of `tex_lock` and
@@ -1944,6 +2026,28 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
                  (write-combined heap, diagnostics)",
                 f.rva
             ),
+        }
+    }
+    // The giving back of a buffer's memory, only if it is to be held for the
+    // lists written down. Without knowing the transient pool it is not placed:
+    // what lies there may not wait.
+    let transient = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.heap_events).map(|t| t.transient);
+    if larp_hle::hold_asked() {
+        let f = &writes.memory_free;
+        let hook = memory_freed as *const () as usize;
+        if let Some(t) = transient {
+            TRANSIENT_POOL[0].store(base + t.pool_base, Ordering::Relaxed);
+            TRANSIENT_POOL[1].store(base + t.pool_size, Ordering::Relaxed);
+            // SAFETY: as above.
+            match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MEMORY_FREE) } {
+                Ok(()) => tracing::debug!("hook: xmem_free_gpu_memory at title+{:#x} (memory held for lists written down)", f.rva),
+                Err(e) => tracing::warn!(
+                    "hook: xmem_free_gpu_memory at title+{:#x} not placed: {e}; LARP_SUBRENDER_HOLD has no effect",
+                    f.rva
+                ),
+            }
+        } else {
+            tracing::warn!("hook: none for this build (transient pool): LARP_SUBRENDER_HOLD has no effect");
         }
     }
     // The release of a buffer on borrowed memory: without it no such
@@ -2092,7 +2196,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
     // SAFETY: this verified build's function is patched before title threads start.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
         Ok(()) => {
-            larp_hle::dlss::reset_hooked(base + mode.reset_request);
+            larp_hle::dlss::reset_hooked(base + mode.reset_request, base + mode.targets_made);
             true
         }
         Err(e) => {
@@ -2205,7 +2309,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             // SAFETY: as above.
             match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
                 Ok(()) => {
-                    larp_hle::dlss::reset_hooked(base + mode.reset_request);
+                    larp_hle::dlss::reset_hooked(base + mode.reset_request, base + mode.targets_made);
                     tracing::debug!(
                         "hook: frame_reset_cb_output_render_size at title+{:#x} (LARP_UPSCALER): the settings' \
                          upscaler and render size taken at the title's frame reset",
@@ -2714,6 +2818,107 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
         Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
         Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
+    }
+}
+
+/// With `LARP_REFL_KEEP_RAYS=1` (off by default): the title cancels no
+/// reflection ray for the angle its surface is seen at
+/// (`larp_game::hooks::RayCancelling`), so a block of pixels with a
+/// reflection has a ray of its own far more often. The title's picture
+/// changes with it, and there are more rays to trace and light: for both runs
+/// of a comparison of what Ray Reconstruction makes of the rays
+/// (`larp_gpu`'s `rrrays`, which also counts them for the log). Its masks can
+/// still cancel some. Call before the title runs.
+pub fn reflection_rays(blake3_hex: &str, base: usize) {
+    if !larp_core::switch::on("LARP_REFL_KEEP_RAYS") {
+        return;
+    }
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.ray_cancelling.as_ref()) else {
+        tracing::warn!("hook: LARP_REFL_KEEP_RAYS does nothing: none for this build; the title cancels reflection rays as it does");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe { keep_reflection_rays(r, base) } {
+        Ok(()) => tracing::info!("hook: the title cancels no reflection ray for its surface's angle (LARP_REFL_KEEP_RAYS)"),
+        Err(e) => tracing::warn!("hook: LARP_REFL_KEEP_RAYS does nothing: {e}; the title cancels reflection rays as it does"),
+    }
+}
+
+/// Writes the pair that keeps every ray over each tier's, or changes nothing:
+/// all that the table names is compared first.
+///
+/// # Safety
+/// What `r` names is mapped at `base`, and nothing runs that reads it.
+unsafe fn keep_reflection_rays(r: &larp_game::hooks::RayCancelling, base: usize) -> Result<(), String> {
+    use larp_game::hooks::RayCancelling;
+    let tiers = || (0..).map(|i| r.at + i * r.stride).zip(r.stock.map(RayCancelling::bytes));
+    let named = r.code.iter().copied().map(|(at, bytes)| (at, bytes.to_vec()));
+    for (at, wanted) in named.chain(tiers().map(|(at, bytes)| (at, bytes.to_vec()))) {
+        // SAFETY: mapped, by the contract.
+        let found = unsafe { std::slice::from_raw_parts((base + at) as *const u8, wanted.len()) };
+        if found != wanted {
+            return Err(format!("title+{at:#x} is {found:02x?}, not {wanted:02x?}"));
+        }
+    }
+    let keep = RayCancelling::bytes(RayCancelling::KEEP);
+    for (i, (at, stock)) in tiers().enumerate() {
+        // SAFETY: as above.
+        if let Err(e) = unsafe { larp_loader::patch(base + at, &stock, &keep) } {
+            for (at, stock) in tiers().take(i) {
+                // SAFETY: as above; the bytes written just now.
+                let _ = unsafe { larp_loader::patch(base + at, &keep, &stock) };
+            }
+            return Err(format!("title+{at:#x}: {e}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod reflection_rays_tests {
+    use super::keep_reflection_rays;
+    use larp_game::hooks::RayCancelling;
+
+    const STOCK: [[f32; 2]; 4] = [[0.5, 1.0], [0.75, 1.0], [0.0, 0.25], [1.0, 1.0]];
+    const TABLE: RayCancelling = RayCancelling { at: 16, stride: 32, stock: STOCK, code: &[(4, &[1, 2, 3])] };
+
+    /// A made-up image: the code, then a row of numbers for each tier.
+    fn image() -> Vec<u8> {
+        let mut image: Vec<u8> = (0..160).map(|i| 200 + i as u8 % 50).collect();
+        image[4..7].copy_from_slice(&[1, 2, 3]);
+        for (i, pair) in STOCK.into_iter().enumerate() {
+            image[16 + i * 32..][..8].copy_from_slice(&RayCancelling::bytes(pair));
+        }
+        image
+    }
+
+    #[test]
+    fn every_tier_keeps_its_rays_and_nothing_else_changes() {
+        let mut changed = image();
+        // SAFETY: the table names bytes of this image, which only this reads.
+        unsafe { keep_reflection_rays(&TABLE, changed.as_mut_ptr() as usize) }.expect("changed");
+        let mut wanted = image();
+        for i in 0..4 {
+            let (a, b) = wanted[16 + i * 32..][..8].split_at_mut(4);
+            a.copy_from_slice(&(-2f32).to_le_bytes());
+            b.copy_from_slice(&(-1f32).to_le_bytes());
+        }
+        assert_eq!(changed, wanted);
+    }
+
+    #[test]
+    fn a_title_with_other_bytes_is_left_as_it_is() {
+        // The code; the first tier; the last, behind three that fit.
+        for at in [5, 16, 16 + 3 * 32 + 7] {
+            let mut other = image();
+            other[at] ^= 1;
+            let before = other.clone();
+            // SAFETY: as above.
+            let said = unsafe { keep_reflection_rays(&TABLE, other.as_mut_ptr() as usize) }.expect_err("refused");
+            assert_eq!(other, before);
+            assert!(said.starts_with("title+0x"), "{said}");
+        }
     }
 }
 

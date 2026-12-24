@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -15,7 +16,7 @@ namespace Liveleek {
     /// SHA-256 must match both the digest GitHub reports for the asset and the release's own
     /// .sha256 file before the helper is started; the helper checks it again before it replaces
     /// a file. Nothing is downloaded until the player says yes.
-    internal static class AutoUpdate {
+    internal static partial class AutoUpdate {
         internal const string Repository="vashle-da-best/liveleek";
         const string Api="https://api.github.com/repos/"+Repository+"/releases/latest";
         static readonly HttpClient Http=MakeClient();
@@ -30,6 +31,8 @@ namespace Liveleek {
         internal sealed class Release {
             public string Version, Notes, Page, ZipUrl, ZipName, ShaUrl, Digest;
             public long Size;
+            /// Marked as a pre-release on GitHub (PreRelease.cs).
+            public bool Pre;
         }
 
         /// The numbered part of a version ("1.3.14.kangaroo" → 1, 3, 14).
@@ -54,44 +57,58 @@ namespace Liveleek {
             return false;
         }
 
-        /// The latest public release, or null with no UPDATE ZIP and digest on it.
+        /// What a tag must look like: digits and dots, then a dot and a name. "1.5.0-rc1" would count as
+        /// 1.5, and whoever took it would never be offered 1.5.0.
+        static readonly Regex Tag=new Regex(@"\A[vV]?[0-9]{1,9}(\.[0-9]{1,9})*(\.[A-Za-z][A-Za-z0-9._-]*)?\z",RegexOptions.CultureInvariant);
+        internal static bool Proper(string tag) { return tag!=null && Tag.IsMatch(tag); }
+
+        /// The latest public release, or null with no UPDATE ZIP and digest on it. The ZIP and its
+        /// checksum file count only under the names and addresses that belong to the tag.
         internal static Release Parse(string json) {
-            using(var doc=JsonDocument.Parse(json)) {
-                var root=doc.RootElement;
-                if(root.TryGetProperty("draft",out var draft) && draft.ValueKind==JsonValueKind.True) return null;
-                string tag=root.TryGetProperty("tag_name",out var t) ? t.GetString() : null;
-                if(String.IsNullOrWhiteSpace(tag) || !root.TryGetProperty("assets",out var assets)) return null;
-                var release=new Release {
-                    Version=tag,
-                    Notes=root.TryGetProperty("body",out var body) ? body.GetString() : "",
-                    Page=root.TryGetProperty("html_url",out var page) ? page.GetString() : ""
-                };
-                foreach(var asset in assets.EnumerateArray()) {
-                    string name=asset.GetProperty("name").GetString()??"";
-                    string url=asset.GetProperty("browser_download_url").GetString()??"";
-                    if(name.EndsWith("-UPDATE.zip",StringComparison.OrdinalIgnoreCase)) {
-                        release.ZipName=name; release.ZipUrl=url;
-                        release.Size=asset.TryGetProperty("size",out var size) ? size.GetInt64() : 0;
-                        string digest=asset.TryGetProperty("digest",out var d) && d.ValueKind==JsonValueKind.String ? d.GetString() : "";
-                        if(digest.StartsWith("sha256:",StringComparison.OrdinalIgnoreCase)) release.Digest=digest.Substring(7).ToLowerInvariant();
-                    } else if(name.EndsWith("-UPDATE.zip.sha256",StringComparison.OrdinalIgnoreCase)) release.ShaUrl=url;
-                }
-                if(!IsGitHub(release.ZipUrl) || !IsGitHub(release.ShaUrl) || !PackageUpdate.ValidChecksum(release.Digest)) return null;
-                return release;
+            using(var doc=JsonDocument.Parse(json)) return Parse(doc.RootElement);
+        }
+        static Release Parse(JsonElement root) {
+            if(root.TryGetProperty("draft",out var draft) && draft.ValueKind==JsonValueKind.True) return null;
+            string tag=root.TryGetProperty("tag_name",out var t) ? t.GetString() : null;
+            if(!Proper(tag) || !root.TryGetProperty("assets",out var assets)) return null;
+            var release=new Release {
+                Version=tag,
+                Notes=root.TryGetProperty("body",out var body) ? body.GetString() : "",
+                Page=root.TryGetProperty("html_url",out var page) ? page.GetString() : "",
+                Pre=Yes(root,"prerelease")
+            };
+            string wanted="Liveleek-Windows-x64-"+tag+"-UPDATE.zip";
+            foreach(var asset in assets.EnumerateArray()) {
+                string name=asset.GetProperty("name").GetString()??"";
+                string url=asset.GetProperty("browser_download_url").GetString()??"";
+                if(String.Equals(name,wanted,StringComparison.OrdinalIgnoreCase)) {
+                    release.ZipName=name; release.ZipUrl=url;
+                    release.Size=asset.TryGetProperty("size",out var size) ? size.GetInt64() : 0;
+                    string digest=asset.TryGetProperty("digest",out var d) && d.ValueKind==JsonValueKind.String ? d.GetString() : "";
+                    if(digest.StartsWith("sha256:",StringComparison.OrdinalIgnoreCase)) release.Digest=digest.Substring(7).ToLowerInvariant();
+                } else if(String.Equals(name,wanted+".sha256",StringComparison.OrdinalIgnoreCase)) release.ShaUrl=url;
             }
+            if(!IsGitHub(release.ZipUrl,tag,wanted) || !IsGitHub(release.ShaUrl,tag,wanted+".sha256") || !PackageUpdate.ValidChecksum(release.Digest)) return null;
+            return release;
         }
 
-        static bool IsGitHub(string url) {
-            return url!=null && url.StartsWith("https://github.com/"+Repository+"/releases/download/",StringComparison.OrdinalIgnoreCase);
+        /// The whole address, so that none can lead out of the repository by "..".
+        static bool IsGitHub(string url,string tag,string name) {
+            return String.Equals(url,"https://github.com/"+Repository+"/releases/download/"+tag+"/"+name,StringComparison.OrdinalIgnoreCase);
         }
 
+        /// Null: there is no full release that can be installed (404: none at all).
         internal static Release Latest(TimeSpan timeout) {
+            if(Now()<RestUntil) throw Resting();
             using(var cancel=new CancellationTokenSource(timeout)) {
                 var request=new HttpRequestMessage(HttpMethod.Get,Api);
                 request.Headers.Accept.ParseAdd("application/vnd.github+json");
-                using(var response=Http.SendAsync(request,cancel.Token).GetAwaiter().GetResult()) {
-                    if(!response.IsSuccessStatusCode) return null;
-                    return Parse(response.Content.ReadAsStringAsync(cancel.Token).GetAwaiter().GetResult());
+                using(var response=Send(request,false,cancel.Token)) {
+                    if(response.StatusCode==System.Net.HttpStatusCode.NotFound) return null;
+                    if(!response.IsSuccessStatusCode) throw Refused(response);
+                    var release=Parse(response.Content.ReadAsStringAsync(cancel.Token).GetAwaiter().GetResult());
+                    // GitHub never answers this with a pre-release. If it did, nobody here asked for one.
+                    return release!=null && release.Pre ? null : release;
                 }
             }
         }
@@ -111,39 +128,74 @@ namespace Liveleek {
             return false;
         }
 
+        /// The version the manifest in an update ZIP names; null without one.
+        internal static string VersionIn(string zip) {
+            using(var archive=System.IO.Compression.ZipFile.OpenRead(zip)) {
+                var entry=archive.GetEntry(PackageUpdate.AnyVersionManifest) ?? archive.GetEntry("update-manifest.json");
+                if(entry==null) return null;
+                using(var reader=new StreamReader(entry.Open())) return new JsonCodec().Deserialize<PackageUpdate.FullManifest>(reader.ReadToEnd())?.TargetVersion;
+            }
+        }
+
+        /// The version that runs. A test puts its own in its place.
+        internal static string Have=BuildIdentity.Version;
+        /// What a test puts its own answers in place of: is the game running, and the message box.
+        internal static Func<bool> Playing=GameRunning;
+        internal static Func<IWin32Window,string,string,MessageBoxButtons,MessageBoxIcon,DialogResult> Box=(owner,text,title,buttons,icon)=>MessageBox.Show(owner,text,title,buttons,icon);
+
         /// At start: a quick look (a few seconds at most, silent on any failure); a newer release
         /// is offered. True when the helper was started and this launcher should exit.
         internal static bool AtStart(Install install,Profile profile) {
-            if(!profile.CheckUpdates || GameRunning()) return false;
+            if(!profile.CheckUpdates || Playing()) return false;
             Release latest;
+            // A profile taken from its backup is one change old: it may say "on" after it was switched off.
+            if(profile.PreReleases && !install.FromBackup) {
+                Listed list;
+                try { list=List(TimeSpan.FromSeconds(4),Have); } catch(Exception) { return false; }
+                latest=Pick(list.Good,Have,profile.SkippedUpdate,profile.SkippedPre);
+                return latest!=null && Offer(null,install,profile,latest,list.HavePre);
+            }
             try { latest=Latest(TimeSpan.FromSeconds(4)); } catch(Exception) { return false; }
-            if(latest==null || !Newer(latest.Version,BuildIdentity.Version)) return false;
+            if(latest==null || !Newer(latest.Version,Have)) return false;
             if(String.Equals(profile.SkippedUpdate,latest.Version,StringComparison.OrdinalIgnoreCase)) return false;
             return Offer(null,install,profile,latest);
         }
 
         /// From Updates → Check for updates: says what it found either way.
         internal static bool CheckNow(IWin32Window owner,Install install,Profile profile) {
-            if(GameRunning()) throw new InvalidOperationException("Close the game before updating Liveleek.");
+            if(Playing()) throw new InvalidOperationException("Close the game before updating Liveleek.");
             Release latest;
+            if(profile.PreReleases) {
+                Listed list;
+                try { list=List(TimeSpan.FromSeconds(15),Have); }
+                catch(NoAnswer) { throw; }
+                catch(Exception e) { throw new InvalidOperationException("Could not reach GitHub to check for updates. "+e.GetBaseException().Message); }
+                latest=Pick(list.Good,Have,null);
+                if(latest!=null) return Offer(owner,install,profile,latest,list.HavePre);
+                Box(owner,NothingNewer(list,Have),"Liveleek update",MessageBoxButtons.OK,MessageBoxIcon.Information);
+                return false;
+            }
             try { latest=Latest(TimeSpan.FromSeconds(15)); }
+            catch(NoAnswer) { throw; }
             catch(Exception e) { throw new InvalidOperationException("Could not reach GitHub to check for updates. "+e.GetBaseException().Message); }
-            if(latest==null || !Newer(latest.Version,BuildIdentity.Version)) {
-                MessageBox.Show(owner,"Liveleek "+Short(BuildIdentity.Version)+" is up to date."+
+            if(latest==null || !Newer(latest.Version,Have)) {
+                Box(owner,"Liveleek "+Short(Have)+" is up to date."+
                     (latest==null ? "" : " The latest release is "+Short(latest.Version)+"."),"Liveleek update",MessageBoxButtons.OK,MessageBoxIcon.Information);
                 return false;
             }
             return Offer(owner,install,profile,latest);
         }
 
-        static bool Offer(IWin32Window owner,Install install,Profile profile,Release latest) {
-            string ask="Liveleek "+Short(latest.Version)+" is available. You have "+Short(BuildIdentity.Version)+".\n\n"+
+        static bool Offer(IWin32Window owner,Install install,Profile profile,Release latest,bool havePre=false) {
+            string ask="Liveleek "+Short(latest.Version)+" is available. You have "+Short(Have)+".\n\n"+
                 "Download and install it now? ("+Math.Max(1,latest.Size>>20)+" MB)\n\n"+
                 "Liveleek closes, updates and opens again. Settings, saves, caches and your DLLs stay.\n\n"+
                 "Yes: update now.   No: skip this version.   Cancel: ask again next time.";
-            var answer=MessageBox.Show(owner,ask,"Liveleek update",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Information);
+            var answer=latest.Pre ? AskPre(owner,latest,havePre) : Box(owner,ask,"Liveleek update",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Information);
             if(answer==DialogResult.No) {
-                profile.SkippedUpdate=latest.Version;
+                // Each kind in its own place: in one place two versions that are out together push each
+                // other out, and the question comes at every start.
+                if(latest.Pre) profile.SkippedPre=latest.Version; else profile.SkippedUpdate=latest.Version;
                 try { install.Save(profile); } catch(Exception) { }
                 return false;
             }
@@ -169,7 +221,7 @@ namespace Liveleek {
             using(var window=new Form { Text="Liveleek update", ClientSize=new Size(520,150),
                 StartPosition=FormStartPosition.CenterScreen, FormBorderStyle=FormBorderStyle.FixedDialog,
                 MaximizeBox=false, MinimizeBox=false, ShowInTaskbar=owner==null, BackColor=Theme.Base, ForeColor=Theme.Text, Font=Theme.Font(10) }) {
-                var status=new Label { Text="Downloading Liveleek "+Short(latest.Version)+"…", Dock=DockStyle.Fill, Padding=new Padding(18,16,18,0) };
+                var status=new Label { Text="Downloading Liveleek "+Named(latest)+"…", Dock=DockStyle.Fill, Padding=new Padding(18,16,18,0) };
                 var bar=new ProgressBar { Dock=DockStyle.Bottom, Height=9, Maximum=1000 };
                 var stop=new Button { Text="Cancel", Dock=DockStyle.Bottom, Height=38, FlatStyle=FlatStyle.Flat, BackColor=Theme.Input, ForeColor=Theme.Text };
                 stop.Click+=(s,e)=>cancel.Cancel();
@@ -200,7 +252,7 @@ namespace Liveleek {
                                     await output.WriteAsync(buffer,0,n,cancel.Token);
                                     done+=n;
                                     if(total>0) bar.Value=(int)Math.Min(1000,done*1000/total);
-                                    status.Text="Downloading Liveleek "+Short(latest.Version)+"… "+(done>>20)+" of "+Math.Max(1,total>>20)+" MB";
+                                    status.Text="Downloading Liveleek "+Named(latest)+"… "+(done>>20)+" of "+Math.Max(1,total>>20)+" MB";
                                 }
                             }
                         }
@@ -208,6 +260,10 @@ namespace Liveleek {
                         string actual=await Task.Run(()=>{ using(var input=File.OpenRead(zip)) return PackageUpdate.Hash(input); });
                         if(!String.Equals(actual,latest.Digest,StringComparison.OrdinalIgnoreCase))
                             throw new InvalidDataException("The downloaded ZIP does not match its published SHA-256. Nothing was installed.");
+                        // The helper installs whatever version is in it.
+                        string inside=await Task.Run(()=>VersionIn(zip));
+                        if(!String.Equals(inside,latest.Version,StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("The ZIP published as Liveleek "+latest.Version+" holds "+(inside==null ? "no Liveleek update" : "version "+inside)+". Nothing was installed.");
                     } catch(OperationCanceledException) {
                         error="";
                     } catch(Exception x) {

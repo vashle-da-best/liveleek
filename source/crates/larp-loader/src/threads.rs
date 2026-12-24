@@ -98,7 +98,12 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
+    // The thread that writes the log is one of them: every exit through the
+    // CRT comes by here, and its last lines say why.
+    larp_core::logging::flush();
     EXITING.store(true, Ordering::SeqCst);
+    // The sampler must not end while it has a thread stopped: that could be this one.
+    crate::sampling::hold().for_good();
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before
     // the other threads end: a thread that ends can hold the heap lock or
@@ -127,7 +132,11 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
-    end_other_threads(&[watchdog]);
+    // The thread that prints crash reports stays: the end code of a title
+    // image may crash. It runs no title code and holds no lock of the title's.
+    end_other_threads(&[watchdog, crate::crash_out::printing_thread()]);
+    crate::crash_out::alone();
+    larp_core::logging::writer_ended();
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
         // tells the entry points the process is ending.

@@ -25,6 +25,7 @@ mod console_insn;
 mod console_insn_rewrite;
 mod crash;
 mod crash_dump;
+mod crash_out;
 mod detour;
 mod hooks;
 pub mod prepare;
@@ -34,6 +35,7 @@ pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+pub mod sampling;
 mod stacks;
 mod threads;
 mod thunks;
@@ -48,7 +50,7 @@ pub use crash::{
 };
 pub use after::call_after;
 pub use console_insn::{patches_clzero, patches_waits};
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use detour::{DetourError, call_site, call_stub, detour, jump_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
@@ -69,3 +71,13 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
+/// For the tests that stop threads, use up processors, write dumps of this
+/// process or judge a child's time: one of them at a time. (Side by side they
+/// disturb each other: a dump reads the memory of threads that are stopped,
+/// and the sampler has one place for the thread it stops.)
+#[cfg(test)]
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}

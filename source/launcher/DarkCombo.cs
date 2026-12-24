@@ -11,9 +11,16 @@ namespace Liveleek {
     internal sealed class DarkCombo : ComboBox {
         bool hover;
         internal void WebCommit() { OnSelectionChangeCommitted(EventArgs.Empty); }
+        /// Set by the web window's hidden logic host (1.3.58): its combos are never shown, and
+        /// an owner-drawn combo's ItemHeight makes WinForms create the native window at once
+        /// (about 5 ms each, and again for every style set after it: 250 ms for the Settings page).
+        internal static bool Headless;
         public DarkCombo() {
+            if(Headless) { MaxDropDownItems=9; BackColor=Theme.Input; ForeColor=Theme.Text; return; }
             DrawMode=DrawMode.OwnerDrawFixed;
-            ItemHeight=30; MaxDropDownItems=9;
+            // Its row height is set in OnHandleCreated: set here, it makes the native window at once, and
+            // again for every property after it.
+            MaxDropDownItems=9;
             BackColor=Theme.Input; ForeColor=Theme.Text;
             FlatStyle=FlatStyle.Flat;
         }
@@ -38,7 +45,7 @@ namespace Liveleek {
                 if(selected) using(var accent=new SolidBrush(Theme.Cyan))
                     e.Graphics.FillRectangle(accent,e.Bounds.Left+2,e.Bounds.Top+6,2,e.Bounds.Height-12);
             }
-            var bounds=e.Bounds; bounds.Inflate(-9,0);
+            var bounds=e.Bounds; bounds.Inflate(-Px(9),0);
             TextRenderer.DrawText(e.Graphics,text,Font,bounds,selected?Theme.Cyan:Enabled?Theme.Text:Theme.Muted,
                 TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
         }
@@ -60,18 +67,34 @@ namespace Liveleek {
             Shape();
             var info=new COMBOBOXINFO { cbSize=Marshal.SizeOf(typeof(COMBOBOXINFO)) };
             if(GetComboBoxInfo(Handle,ref info) && info.hwndList!=IntPtr.Zero) SetWindowTheme(info.hwndList,"DarkMode_Explorer",null);
-            // The edit field's text inset like the list's values (EM_SETMARGINS, left margin).
-            if(info.hwndItem!=IntPtr.Zero && DropDownStyle!=ComboBoxStyle.DropDownList) SendMessage(info.hwndItem,0xD3,(IntPtr)1,(IntPtr)6);
+            if(!Headless && ItemHeight!=Px(30)) ItemHeight=Px(30);
+            PlaceEdit();
             ClearSelection();
         }
         protected override void OnResize(EventArgs e) { base.OnResize(e); Shape(); ClearSelection(); }
+        protected override void OnDpiChangedAfterParent(EventArgs e) { base.OnDpiChangedAfterParent(e); if(!Headless) { ItemHeight=Px(30); PlaceEdit(); } }
+        int Px(int at96) { return (int)Math.Round(at96*Theme.Scale(this)); }
+        /// Windows gives the edit field of an editable combo the whole field and writes at its top left
+        /// edge. Here it is as high as its text, in the middle, and starts where a list's value does.
+        void PlaceEdit() {
+            if(!IsHandleCreated || DropDownStyle==ComboBoxStyle.DropDownList) return;
+            var info=new COMBOBOXINFO { cbSize=Marshal.SizeOf(typeof(COMBOBOXINFO)) };
+            if(!GetComboBoxInfo(Handle,ref info) || info.hwndItem==IntPtr.Zero) return;
+            int height=TextRenderer.MeasureText("Ag",Font).Height, left=Px(10);
+            const uint NoZOrder=0x04, NoActivate=0x10;
+            SetWindowPos(info.hwndItem,IntPtr.Zero,left,(ClientSize.Height-height)/2,Math.Max(1,ClientSize.Width-left-Px(28)),height,NoZOrder|NoActivate);
+        }
         [DllImport("gdi32.dll")] static extern IntPtr CreateRoundRectRgn(int left,int top,int right,int bottom,int w,int h);
         [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr handle);
+        [DllImport("gdi32.dll")] static extern int SetTextColor(IntPtr dc,int color);
+        [DllImport("gdi32.dll")] static extern int SetBkColor(IntPtr dc,int color);
+        [DllImport("gdi32.dll")] static extern int SetDCBrushColor(IntPtr dc,int color);
+        [DllImport("gdi32.dll")] static extern IntPtr GetStockObject(int which);
         [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr hwnd,IntPtr region,bool redraw);
         // The region clips native square corners. Windows owns the region after successful SetWindowRgn.
         void Shape() {
             if(!IsHandleCreated || Width<4 || Height<4) return;
-            var region=CreateRoundRectRgn(0,0,Width,Height,12,12);
+            var region=CreateRoundRectRgn(0,0,Width,Height,Px(12),Px(12));
             if(region!=IntPtr.Zero && SetWindowRgn(Handle,region,true)==0) DeleteObject(region);
         }
         protected override void OnLeave(EventArgs e) { base.OnLeave(e); ClearSelection(); }
@@ -117,8 +140,15 @@ namespace Liveleek {
                 message.Result=IntPtr.Zero;
                 return;
             }
+            // WM_CTLCOLORSTATIC: the edit field of a disabled combo asks for its colours; Windows' own is white.
+            if(message.Msg==0x138 && !Headless) {
+                SetTextColor(message.WParam,ColorTranslator.ToWin32(Theme.Muted)); SetBkColor(message.WParam,ColorTranslator.ToWin32(Theme.Input)); SetDCBrushColor(message.WParam,ColorTranslator.ToWin32(Theme.Input));
+                message.Result=GetStockObject(18); return;   // DC_BRUSH
+            }
             if(message.Msg!=NcPaint) base.WndProc(ref message);
             else message.Result=IntPtr.Zero;
+            // WM_SETFONT, WM_WINDOWPOSCHANGED, CB_SETITEMHEIGHT: Windows has put the edit field back.
+            if(message.Msg==0x30 || message.Msg==0x47 || message.Msg==0x153) PlaceEdit();
             if(message.Msg==Paint || message.Msg==NcPaint) {
                 if(!IsHandleCreated) return;
                 IntPtr dc=GetWindowDC(Handle);
@@ -129,42 +159,42 @@ namespace Liveleek {
             }
         }
         void PaintField(Graphics g,bool printing) {
-            // In window coordinates: the client area starts `offset` into the window.
+            // In window coordinates.
             RECT window;
             if(!IsHandleCreated || !GetWindowRect(Handle,out window)) return;
             var all=new Rectangle(0,0,window.Right-window.Left,window.Bottom-window.Top);
             if(all.Width<4||all.Height<4) return;
-            var client=PointToScreen(Point.Empty);
-            var offset=new Point(client.X-window.Left,client.Y-window.Top);
             bool list=DropDownStyle==ComboBoxStyle.DropDownList;
             if(!list && !printing) {
                 // Leave the edit field to itself.
                 var info=new COMBOBOXINFO { cbSize=Marshal.SizeOf(typeof(COMBOBOXINFO)) };
-                if(GetComboBoxInfo(Handle,ref info)) {
-                    var item=Rectangle.FromLTRB(info.rcItem.Left,info.rcItem.Top,info.rcItem.Right,info.rcItem.Bottom);
-                    item.Offset(offset);
+                // (Where it is, not rcItem, which is where Windows would have it.)
+                if(GetComboBoxInfo(Handle,ref info) && info.hwndItem!=IntPtr.Zero && GetWindowRect(info.hwndItem,out RECT edit)) {
+                    var item=Rectangle.FromLTRB(edit.Left-window.Left,edit.Top-window.Top,edit.Right-window.Left,edit.Bottom-window.Top);
                     g.ExcludeClip(item);
                 }
             }
-            g.SmoothingMode=SmoothingMode.AntiAlias;
+            // Before smoothing is on: smoothed, the fill covers the first row and column by half only,
+            // and the native edge shone through at the top and the left.
             using(var back=new SolidBrush(Theme.Backing(this))) g.FillRectangle(back,all);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
             var field=new Rectangle(1,1,all.Width-3,all.Height-3);
             bool hot=Enabled && (hover||Focused||ContainsFocus||DroppedDown);
-            using(var path=Theme.Round(field,6))
+            using(var path=Theme.Round(field,Px(6)))
             using(var fill=new SolidBrush(Theme.Input))
             using(var edge=new Pen(Focused||ContainsFocus||DroppedDown?Theme.Cyan:hot?Theme.Violet:Theme.Frame)) {
                 g.FillPath(fill,path);
                 g.DrawPath(edge,path);
             }
-            int button=Math.Min(26,all.Height);
+            int button=Math.Min(Px(26),all.Height);
             if(list || printing) {
-                var text=new Rectangle(10,0,Math.Max(0,all.Width-button-12),all.Height);
+                var text=new Rectangle(Px(10),0,Math.Max(0,all.Width-button-Px(12)),all.Height);
                 TextRenderer.DrawText(g,Text,Font,text,Enabled?Theme.Text:Theme.Muted,
                     TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
             }
-            float cx=all.Width-button/2f-2, cy=all.Height/2f;
-            using(var chevron=new Pen(Enabled?(DroppedDown||Focused?Theme.Cyan:Theme.Violet):Theme.Muted,1.8f) { StartCap=LineCap.Round, EndCap=LineCap.Round, LineJoin=LineJoin.Round })
-                g.DrawLines(chevron,new[]{ new PointF(cx-4.5f,cy-2), new PointF(cx,cy+2.5f), new PointF(cx+4.5f,cy-2) });
+            float z=Theme.Scale(this), cx=all.Width-button/2f-2*z, cy=all.Height/2f;
+            using(var chevron=new Pen(Enabled?(DroppedDown||Focused?Theme.Cyan:Theme.Violet):Theme.Muted,1.8f*z) { StartCap=LineCap.Round, EndCap=LineCap.Round, LineJoin=LineJoin.Round })
+                g.DrawLines(chevron,new[]{ new PointF(cx-4.5f*z,cy-2*z), new PointF(cx,cy+2.5f*z), new PointF(cx+4.5f*z,cy-2*z) });
         }
     }
 
@@ -182,6 +212,16 @@ namespace Liveleek {
             Height=inner.PreferredSize.Height+Padding.Vertical+2;
             inner.GotFocus+=(s,e)=>Invalidate();
             inner.LostFocus+=(s,e)=>Invalidate();
+            line=!DarkCombo.Headless && !(inner is TextBox box && box.Multiline) ? inner : null;
+        }
+        readonly Control line;
+        /// One line of text stands in the middle, however high its row is.
+        protected override void OnLayout(LayoutEventArgs e) {
+            if(line!=null) {
+                int top=Math.Max(2,(Height-line.PreferredSize.Height+1)/2);
+                if(Padding.Top!=top) { Padding=new Padding(Padding.Left,top,Padding.Right,2); return; }   // laid out again
+            }
+            base.OnLayout(e);
         }
         protected override void OnPaintBackground(PaintEventArgs e) {
             if(Width<3||Height<3) return;

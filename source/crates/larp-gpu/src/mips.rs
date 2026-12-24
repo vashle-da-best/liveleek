@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::sync::mpsc;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -2418,6 +2418,9 @@ struct TrimInputs {
     started: u64,
     figures: Option<Option<crate::cardmem::Figures>>,
     texheap: Option<[u64; 2]>,
+    /// When by the clock ([`clock_ms`]), where the cache goes at a pace
+    /// ([`Store::pace`]); `None`: at once (`LARP_CACHE_BEFORE_DETAIL=0`).
+    paced: Option<u64>,
 }
 
 impl TrimInputs {
@@ -2428,7 +2431,7 @@ impl TrimInputs {
         let started = crate::host::started();
         let (figures, texheap) = if force || (KEPT_NONEMPTY.load(Relaxed) && LAST_TRIM_FRAME.load(Relaxed) != frame) {
             let figures = crate::cardmem::figures();
-            let texheap = if figures.is_some_and(|f| f.used.saturating_add(f.reserve()) > f.target()) {
+            let texheap = if figures.is_some_and(|f| f.used.saturating_add(f.reserve()) > cache_target(f)) {
                 crate::texheap::bytes()
             } else {
                 None
@@ -2437,7 +2440,8 @@ impl TrimInputs {
         } else {
             (None, None)
         };
-        TrimInputs { frame, finished, started, figures, texheap }
+        let paced = crate::cardmem::cache_before_detail().then(clock_ms);
+        TrimInputs { frame, finished, started, figures, texheap, paced }
     }
 }
 
@@ -2489,6 +2493,12 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// When that look was ([`Store::pace`]), and when a use over the budget last
+    /// asked, and what of that is still to go ([`Store::owed`]).
+    looked_ms: u64,
+    over: (u64, u64),
+    /// When the use went over the budget; 0: it is not.
+    over_since: u64,
     /// The names dropped last ([`Dropped`]).
     dropped: Dropped,
     /// What each content was last asked for at (`cause`), for the counts.
@@ -2667,15 +2677,23 @@ impl Store {
         // Asked only near the target ([`TrimInputs::gather`]); under that the
         // free space would only raise a ceiling nothing presses on.
         let free = inputs.texheap.map_or(0, |[heaps, taken]| heaps.saturating_sub(taken)) + going;
+        let had = self.kept_bytes;
+        let pace = inputs.paced.map_or(u64::MAX, |now_ms| self.pace(now_ms));
         self.limit =
-            kept_ceiling(ceiling_fixed(), f.target(), f.used, f.reserve(), self.kept_bytes, free, kept_cap());
+            kept_ceiling(ceiling_fixed(), cache_target(f), f.used, f.reserve(), self.kept_bytes, free, kept_cap())
+                .max(had.saturating_sub(pace));
         self.trim_to_limit(inputs.frame, inputs.started, evicted);
-        if should_drain_kept_on_overbudget(crate::cardmem::overbudget_reclaim_enabled(), f) {
+        let over = should_drain_kept_on_overbudget(crate::cardmem::overbudget_reclaim_enabled(), f);
+        if let Some(now_ms) = inputs.paced {
+            let owed = self.owed(now_ms, over.then(|| over_asks(f)), spends_cache()).min(OVER_A_LOOK);
+            self.drop_for(owed.saturating_sub(had - self.kept_bytes), inputs.frame, inputs.started, evicted);
+            self.over.1 = self.over.1.saturating_sub(had - self.kept_bytes);
+        } else if over {
             self.drain_all_kept(inputs.frame, inputs.started, evicted);
             self.sync_flags();
             return false;
         }
-        if !ceiling_fixed() && kept_cap().is_none() && f.used.saturating_add(f.reserve()) > f.target() {
+        if !ceiling_fixed() && kept_cap().is_none() && f.used.saturating_add(f.reserve()) > cache_target(f) {
             self.drop_stale(clock_ms(), inputs.frame, inputs.started, evicted);
         }
         let asked = f.trim_asked(crate::cardmem::trim_capped());
@@ -2696,13 +2714,51 @@ impl Store {
         if !in_reach {
             crate::cardmem::add(crate::cardmem::OUT_OF_REACH, 1);
         }
-        let need = goal.saturating_sub(free);
+        // (What the pace leaves of it is asked for again at the next look.)
+        let need = goal.saturating_sub(free).min(pace.saturating_sub(had - self.kept_bytes));
         let (freed, _) = self.drop_for(need, inputs.frame, inputs.started, evicted);
         if freed < need {
             crate::cardmem::add(crate::cardmem::TRIM_SHORT, 1);
         }
         self.sync_flags();
         false
+    }
+
+    /// The most bytes this look at `now_ms` may drop: 1 MB for each
+    /// millisecond since the look before. That is far more than the title
+    /// streams, so the cache still makes room in time; but no single look
+    /// takes 1-2 GB, as the first one over the budget did, and with the small
+    /// margin the one after it (the target then falls by 1.2 GB,
+    /// `crate::cardmem` `leave_small_margin`).
+    fn pace(&mut self, now_ms: u64) -> u64 {
+        let since = now_ms.saturating_sub(std::mem::replace(&mut self.looked_ms, now_ms));
+        since.clamp(PACE_LEAST_MS, PACE_MOST_MS) << 20
+    }
+
+    /// What is still to go for a use over the budget: `ask` ([`over_asks`]),
+    /// asked anew every [`OVER_AGAIN_MS`] while it is over, as the system's
+    /// count follows a drop only some frames later. `None`: it is not over.
+    ///
+    /// `led`: the spender goes first ([`Spender`], woken by the look that found
+    /// the use over). It takes the heaps that go back, which the oldest
+    /// textures seldom empty; so this waits [`OVER_LED_MS`] for it, and is for
+    /// where it finds too few.
+    fn owed(&mut self, now_ms: u64, ask: Option<u64>, led: bool) -> u64 {
+        let (asked, left) = self.over;
+        self.over_since = match (ask, self.over_since) {
+            (None, _) => 0,
+            (Some(_), 0) => now_ms.max(1),
+            (Some(_), since) => since,
+        };
+        if led && ask.is_some() && now_ms < self.over_since + OVER_LED_MS {
+            return 0;
+        }
+        self.over = match ask {
+            None => (asked, 0),
+            Some(ask) if asked == 0 || now_ms >= asked + OVER_AGAIN_MS => (now_ms.max(1), ask),
+            Some(_) => (asked, left),
+        };
+        self.over.1
     }
 
     /// Near the target, kept textures nobody asked for in [`STALE_MS`] go,
@@ -2816,6 +2872,30 @@ impl Store {
 const STALE_MS: u64 = 30_000;
 /// The most stale bytes that go at a look (one a frame).
 const STALE_A_LOOK: u64 = 8 << 20;
+
+/// The bounds of [`Store::pace`]'s time between two looks.
+const PACE_LEAST_MS: u64 = 4;
+const PACE_MOST_MS: u64 = 256;
+/// How long after [`Store::owed`] was asked it is asked again, the most that
+/// goes for it at a look, and how long the spender has the use over the budget
+/// to itself: its first heaps are off the card some 4 frames after.
+const OVER_AGAIN_MS: u64 = 100;
+const OVER_A_LOOK: u64 = 256 << 20;
+const OVER_LED_MS: u64 = 250;
+
+/// What of the kept textures goes for a use over the budget: what it is over
+/// by and the reserve, of that at most 256 MB.
+fn over_asks(f: crate::cardmem::Figures) -> u64 {
+    f.used.saturating_sub(f.budget) + f.reserve().min(256 << 20)
+}
+
+/// The use the kept textures' ceiling holds: the target, or where the cache is
+/// spent from (`crate::cardmem` `spend_line`) if that is lower. (Else the
+/// ceiling lets the use stand past that line, and what the spender gives back
+/// is taken again.)
+fn cache_target(f: crate::cardmem::Figures) -> u64 {
+    if spends_cache() { f.target().min(crate::cardmem::spend_line(f)) } else { f.target() }
+}
 
 /// The free space the trim drops kept textures to (`Store::trim`), with
 /// `free` the heaps' free space, `kept` the kept textures' bytes, `asked` the
@@ -3198,6 +3278,7 @@ mod kept_cap_tests {
             started: 1,
             figures: Some(Some(crate::cardmem::Figures { budget: 1 << 30, system: 1 << 30, used: 256 << 20, small: false })),
             texheap: None,
+            paced: None,
         };
         let mut evicted = Vec::new();
         assert!(!store.trim(&inputs, &mut evicted));
@@ -3217,6 +3298,7 @@ mod kept_cap_tests {
             started: 2,
             figures: Some(Some(crate::cardmem::Figures { budget: 1 << 30, system: 1 << 30, used: 900 << 20, small: false })),
             texheap: Some([100 << 20, 100 << 20]),
+            paced: None,
         };
         let mut evicted = Vec::new();
         assert!(!store.trim(&inputs_pressure, &mut evicted));
@@ -3226,6 +3308,93 @@ mod kept_cap_tests {
         assert_eq!(weaks[2].strong_count(), 1);
         drop(evicted);
         assert_eq!(weaks[2].strong_count(), 0);
+    }
+
+    /// A store of `n` kept textures of 1 MB, kept just now.
+    fn full_store(n: u32) -> super::Store {
+        let mut store = super::Store::default();
+        for index in 0..n {
+            let (name, since) = (super::Name { path: 0x0BE7, index, first: 0 }, u64::from(index) + 1);
+            let hosted = std::sync::Arc::new(crate::texevents::Hosted::for_test(Default::default(), [0; 14]));
+            store.kept.insert(since, name);
+            store.kept_bytes += 1 << 20;
+            let kept_ms = super::clock_ms();
+            let entry = super::Stored { hosted, key: [0; 14], users: 0, since, kept_ms, bytes: 1 << 20, hashes: None, slot: None };
+            store.by_name.insert(name, entry);
+        }
+        store
+    }
+
+    /// Looks 16 ms apart, from frame `from`, at `used` MB of 10,561 with `free`
+    /// MB free in the heaps: the most MB one look dropped, and what is kept
+    /// after each.
+    fn looks(store: &mut super::Store, from: u64, paced: bool, free: u64, used: &[u64]) -> (u64, Vec<u64>) {
+        let (mut most, mut kept) = (0, Vec::new());
+        for (n, used) in (from..).zip(used) {
+            let figures = crate::cardmem::Figures { budget: 10_561 << 20, system: 10_561 << 20, used: used << 20, small: true };
+            let inputs = super::TrimInputs {
+                frame: n,
+                finished: 0,
+                started: 1,
+                figures: Some(Some(figures)),
+                texheap: Some([free << 20, 0]),
+                paced: paced.then_some(10_000 + n * 16),
+            };
+            let (mut evicted, before) = (Vec::new(), store.kept_bytes);
+            // (So that `free` is all the free space there is.)
+            store.going.clear();
+            assert!(!store.trim(&inputs, &mut evicted));
+            most = most.max((before - store.kept_bytes) >> 20);
+            kept.push(store.kept_bytes >> 20);
+        }
+        (most, kept)
+    }
+
+    /// One look over the budget, by 1 MB, took all of the cache at once. Now
+    /// the spender has a quarter of a second to give heaps back; if the use is
+    /// over still, what it is over by and 256 MB goes, asked again every 0.1 s,
+    /// 256 MB a look: all of it in little over a second, but never at once.
+    #[test]
+    fn a_look_over_the_budget_does_not_take_the_whole_cache_at_once() {
+        // Room enough in the heaps that the ceiling and the trim ask nothing.
+        const FREE: u64 = 3_000;
+        let mut old = full_store(1_900);
+        assert_eq!(looks(&mut old, 1, false, FREE, &[10_562]), (1_900, vec![0]));
+        let mut store = full_store(1_900);
+        // Under the budget: nothing goes.
+        assert_eq!(looks(&mut store, 1, true, FREE, &[10_550; 3]), (0, vec![1_900; 3]));
+        // One look over, then back for a second.
+        let mut used = [10_550; 74];
+        used[0] = 10_562;
+        assert_eq!(looks(&mut store, 4, true, FREE, &used), (0, vec![1_900; 74]));
+        // Over for 240 ms, twice: the spender's time.
+        for from in [78, 95] {
+            let mut used = [10_562; 17];
+            used[16] = 10_550;
+            assert_eq!(looks(&mut store, from, true, FREE, &used), (0, vec![1_900; 17]));
+        }
+        // It stays over: 256 MB at the first look past that, 1 MB at the next,
+        // the same again each 0.1 s, until nothing is kept.
+        let (most, kept) = looks(&mut store, 112, true, FREE, &[10_562; 75]);
+        assert_eq!((most, &kept[15..19]), (256, &[1_900, 1_644, 1_643, 1_643][..]));
+        assert_eq!(kept[74], 0, "in 1.2 s: {kept:?}");
+        // Without a spender (the fixed ceiling) at the first look.
+        let mut store = super::Store::default();
+        assert_eq!(store.owed(5_000, Some(9), false), 9);
+        assert_eq!(super::Store::default().owed(5_000, Some(9), true), 0);
+    }
+
+    /// The ceiling falls far below what is kept (the small margin given up: the
+    /// target goes down by 1.2 GB): the cache follows in steps, within 2 s.
+    #[test]
+    fn a_ceiling_that_falls_far_is_followed_in_steps() {
+        let mut old = full_store(1_900);
+        assert!(looks(&mut old, 1, false, 0, &[10_300]).0 > 700);
+        let mut store = full_store(1_900);
+        assert_eq!(looks(&mut store, 1, true, 3_000, &[10_300]).0, 0);
+        let (most, kept) = looks(&mut store, 2, true, 0, &[10_300; 125]);
+        assert_eq!(most, 16);
+        assert!(kept[62] < 1_000 && kept[124] < 100, "{kept:?}");
     }
 
     #[test]
@@ -3345,58 +3514,19 @@ pub(crate) fn moves() -> [u64; 5] {
 /// burst (`BUSY_PRESSED`), and half a second after; how often is counted
 /// ([`STOOD_ASIDE`]).
 pub(crate) fn compact(most: u64, pressed: bool) {
-    use crate::texheap::{strict, where_is};
+    use crate::texheap::where_is;
     /// The most candidates a call tries.
     const TRIES: usize = 32;
-    /// Changes open at once that mean the title is streaming.
-    const BUSY_CHANGES: usize = 4;
-    const BUSY_PRESSED: usize = 64;
-    let busy_changes = if pressed { BUSY_PRESSED } else { BUSY_CHANGES };
-    let quiet = std::time::Duration::from_millis(if pressed { 500 } else { 2_000 });
-    static BUSY_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     /// Where the last pass stopped in its sorted candidates: the next one
     /// starts after it ([`pass`]).
     static CURSOR: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     let sparse = |w: &crate::texheap::Where| w.size > 0 && w.used * 2 <= w.size;
     // 1. Under the lock: kept textures, and the handles that may move.
     let Some((kept, candidates)) = with_mips(|m| {
-        let busy = m.slots.iter()
-            .filter(|slot| slot.record.as_ref().is_some_and(|r| !r.changes.is_empty()))
-            .nth(busy_changes)
-            .is_some();
-        {
-            let mut at = BUSY_AT.lock().unwrap_or_else(|e| e.into_inner());
-            if busy {
-                *at = Some(std::time::Instant::now());
-            }
-            if at.is_some_and(|t| t.elapsed() < quiet) {
-                STOOD_ASIDE.fetch_add(1, Relaxed);
-                return None;
-            }
+        if stands_aside(m, pressed) {
+            return None;
         }
-        let kept: Vec<(u64, Name, Arc<Hosted>)> =
-            m.store.kept.iter().filter_map(|(&since, &name)| Some((since, name, m.store.by_name.get(&name)?.hosted.clone()))).collect();
-        let mut candidates: Vec<(u64, Arc<Hosted>)> = Vec::new();
-        for (index, slot) in m.slots.iter().enumerate() {
-            let Some(r) = &slot.record else { continue };
-            if !r.changes.is_empty() {
-                continue;
-            }
-            if r.loaded.is_some() {
-                continue;
-            }
-            let Some((_, _, old)) = &r.shown else { continue };
-            if !old.ready() {
-                continue;
-            }
-            if let Some(name) = r.shown_name
-                && m.store.by_name.get(&name).is_some_and(|s| s.users != 1 || !Arc::ptr_eq(&s.hosted, old))
-            {
-                continue;
-            }
-            candidates.push((handle_of(index as u32, slot.generation), old.clone()));
-        }
-        Some((kept, candidates))
+        Some((kept_now(m, Arc::clone), movable(m, Arc::clone)))
     }) else {
         return;
     };
@@ -3404,8 +3534,11 @@ pub(crate) fn compact(most: u64, pressed: bool) {
     // Kept textures in under-half-full heaps (whether they go is decided
     // after the moves, step 3).
     let sparse_kept: Vec<(u64, Name, Arc<Hosted>)> =
-        kept.into_iter().filter(|(_, _, h)| h.made().and_then(|t| where_is(t, false)).is_some_and(|w| sparse(&w))).collect();
-    let mut made: Vec<(u64, Arc<Hosted>, Arc<Hosted>, u64, u64)> = Vec::new();
+        kept.into_iter()
+            .filter(|(_, _, _, h)| h.made().and_then(|t| where_is(t, false)).is_some_and(|w| sparse(&w)))
+            .map(|(since, name, _, h)| (since, name, h))
+            .collect();
+    let mut made: Vec<Moved> = Vec::new();
     let mut picks: Vec<((u64, u64), Arc<Hosted>)> = candidates
         .into_iter()
         .filter_map(|(handle, old)| {
@@ -3423,26 +3556,10 @@ pub(crate) fn compact(most: u64, pressed: bool) {
             MOVES[3].fetch_add(1, Relaxed);
             return Tried::Passed;
         }
-        let Some(shape) = with_mips(|m| {
-            let r = record_in(&mut m.slots, handle).ok()?;
-            r.shown.as_ref().filter(|(_, _, h)| Arc::ptr_eq(h, old)).map(|(_, s, _)| s.clone())
-        }) else {
-            return Tried::Passed;
+        let (new, to) = match place_elsewhere(handle, old, (from.heap, from.used), false) {
+            Ok(placed) => placed,
+            Err(tried) => return tried,
         };
-        let Some(new) = Hosted::for_handle(&shape) else { return Tried::Passed };
-        // No room in a heap there is, for this one: the next may be of
-        // another pool, or smaller.
-        let Some(texture) = strict((from.heap, from.used), || new.texture(crate::texevents::Maker::Drain).cloned()) else {
-            // The piece found was in the heap it leaves or one no fuller:
-            // given back before a texture was made in it.
-            if crate::texheap::not_fuller() {
-                MOVES[3].fetch_add(1, Relaxed);
-                return Tried::Passed;
-            }
-            MOVES[2].fetch_add(1, Relaxed);
-            return Tried::NoRoom;
-        };
-        let Some(to) = where_is(&texture, false) else { return Tried::Passed };
         // The heap it went to held more than the one it leaves (before it).
         if to.heap == from.heap || to.used.saturating_sub(to.len) <= from.used {
             MOVES[4].fetch_add(1, Relaxed);
@@ -3462,37 +3579,7 @@ pub(crate) fn compact(most: u64, pressed: bool) {
     with_mips(|m| {
         let frame = crate::frame::current();
         let mut moved_out: HashMap<u64, u64> = HashMap::new();
-        for (handle, old, new, bytes, from_heap) in made {
-            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
-            if !r.changes.is_empty() {
-                continue;
-            }
-            let Some((first, shape, shown)) = r.shown.clone() else { continue };
-            if !Arc::ptr_eq(&shown, &old) {
-                continue;
-            }
-            if let Some(name) = r.shown_name
-                && m.store.by_name.get(&name).is_some_and(|s| s.users != 1 || !Arc::ptr_eq(&s.hosted, &old))
-            {
-                continue;
-            }
-            let Some(texture) = new.made() else { continue };
-            // SAFETY: a plain query of a live texture.
-            let d = unsafe { texture.GetDesc() };
-            let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
-            let subresources: Vec<(u32, u32)> = (0..u32::from(d.MipLevels) * slices).map(|s| (s, s)).collect();
-            exchange(handle, r, first, shape.clone(), new.clone(), vec![Op::Copy { from: old.clone(), into: new.clone(), subresources }]);
-            if let Some(name) = r.shown_name
-                && let Some(s) = m.store.by_name.get_mut(&name)
-                && Arc::ptr_eq(&s.hosted, &old)
-            {
-                s.hosted = new.clone();
-            }
-            r.shown = Some((first, shape, new));
-            *moved_out.entry(from_heap).or_default() += bytes;
-            MOVES[0].fetch_add(1, Relaxed);
-            MOVES[1].fetch_add(bytes, Relaxed);
-        }
+        show_moved(m, made, &mut moved_out);
         // A kept texture is dropped only where that lets its heap go: of the
         // textures still kept, where their heaps stand now (after this
         // pass's new textures were placed, some perhaps in those heaps),
@@ -3515,6 +3602,145 @@ pub(crate) fn compact(most: u64, pressed: bool) {
         }
     });
     drop(evicted);
+}
+
+/// Whether the packer leaves the handles alone now, as the title streams
+/// ([`compact`]).
+fn stands_aside(m: &Mips, pressed: bool) -> bool {
+    /// Changes open at once that mean the title is streaming.
+    const BUSY_CHANGES: usize = 4;
+    const BUSY_PRESSED: usize = 64;
+    let busy_changes = if pressed { BUSY_PRESSED } else { BUSY_CHANGES };
+    let quiet = std::time::Duration::from_millis(if pressed { 500 } else { 2_000 });
+    static BUSY_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let busy = m.slots.iter()
+        .filter(|slot| slot.record.as_ref().is_some_and(|r| !r.changes.is_empty()))
+        .nth(busy_changes)
+        .is_some();
+    let mut at = BUSY_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if busy {
+        *at = Some(std::time::Instant::now());
+    }
+    let aside = at.is_some_and(|t| t.elapsed() < quiet);
+    if aside {
+        STOOD_ASIDE.fetch_add(1, Relaxed);
+    }
+    aside
+}
+
+/// The kept textures, least recently kept first: since when, the name, when
+/// by the clock ([`clock_ms`]), and `of` the texture (itself, or a weak
+/// reference that keeps nothing on the card).
+fn kept_now<T>(m: &Mips, of: impl Fn(&Arc<Hosted>) -> T) -> Vec<(u64, Name, u64, T)> {
+    let store = &m.store;
+    store
+        .kept
+        .iter()
+        .filter_map(|(&since, &name)| store.by_name.get(&name).map(|s| (since, name, s.kept_ms, of(&s.hosted))))
+        .collect()
+}
+
+/// The handles whose texture may be moved: no change open, the texture has
+/// had a drain and is no other handle's too, none of a loaded handle; and
+/// `of` the texture, as [`kept_now`]'s.
+fn movable<T>(m: &Mips, of: impl Fn(&Arc<Hosted>) -> T) -> Vec<(u64, T)> {
+    let mut candidates = Vec::new();
+    for (index, slot) in m.slots.iter().enumerate() {
+        let Some(r) = &slot.record else { continue };
+        if !r.changes.is_empty() || r.loaded.is_some() {
+            continue;
+        }
+        let Some((_, _, old)) = &r.shown else { continue };
+        if !old.ready() {
+            continue;
+        }
+        if let Some(name) = r.shown_name
+            && m.store.by_name.get(&name).is_some_and(|s| s.users != 1 || !Arc::ptr_eq(&s.hosted, old))
+        {
+            continue;
+        }
+        candidates.push((handle_of(index as u32, slot.generation), of(old)));
+    }
+    candidates
+}
+
+/// A texture made for a move: the handle, the texture it leaves, the new
+/// one, its bytes, the heap it leaves.
+type Moved = (u64, Arc<Hosted>, Arc<Hosted>, u64, u64);
+
+/// A texture like `old`, `handle`'s, in a heap there is of the same pool that
+/// holds more than `away` says (the heap it leaves, and bytes), and where it
+/// lies; else what the try came to (counted).
+///
+/// `emptying`: the heap it leaves is to be emptied ([`spend_kept`]).
+fn place_elsewhere(
+    handle: u64,
+    old: &Arc<Hosted>,
+    away: (u64, u64),
+    emptying: bool,
+) -> Result<(Arc<Hosted>, crate::texheap::Where), Tried> {
+    let shape = with_mips(|m| {
+        let r = record_in(&mut m.slots, handle).ok()?;
+        r.shown.as_ref().filter(|(_, _, h)| Arc::ptr_eq(h, old)).map(|(_, s, _)| s.clone())
+    })
+    .ok_or(Tried::Passed)?;
+    let new = Hosted::for_handle(&shape).ok_or(Tried::Passed)?;
+    // No room in a heap there is, for this one: the next may be of
+    // another pool, or smaller.
+    let make = || new.texture(crate::texevents::Maker::Drain).cloned();
+    let made = if emptying { crate::texheap::strict_emptying(away, make) } else { crate::texheap::strict(away, make) };
+    let Some(texture) = made else {
+        // The piece found was in the heap it leaves or one no fuller:
+        // given back before a texture was made in it.
+        if crate::texheap::not_fuller() {
+            MOVES[3].fetch_add(1, Relaxed);
+            return Err(Tried::Passed);
+        }
+        MOVES[2].fetch_add(1, Relaxed);
+        return Err(Tried::NoRoom);
+    };
+    let to = crate::texheap::where_is(&texture, false).ok_or(Tried::Passed)?;
+    Ok((new, to))
+}
+
+/// Shows the textures `made` for moves in place of those they are copies of,
+/// where the handle still shows that one and has no change open: how many;
+/// each heap's bytes that left it are added to `moved_out`.
+fn show_moved(m: &mut Mips, made: Vec<Moved>, moved_out: &mut HashMap<u64, u64>) -> u64 {
+    let mut moves = 0;
+    for (handle, old, new, bytes, from_heap) in made {
+        let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+        if !r.changes.is_empty() {
+            continue;
+        }
+        let Some((first, shape, shown)) = r.shown.clone() else { continue };
+        if !Arc::ptr_eq(&shown, &old) {
+            continue;
+        }
+        if let Some(name) = r.shown_name
+            && m.store.by_name.get(&name).is_some_and(|s| s.users != 1 || !Arc::ptr_eq(&s.hosted, &old))
+        {
+            continue;
+        }
+        let Some(texture) = new.made() else { continue };
+        // SAFETY: a plain query of a live texture.
+        let d = unsafe { texture.GetDesc() };
+        let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
+        let subresources: Vec<(u32, u32)> = (0..u32::from(d.MipLevels) * slices).map(|s| (s, s)).collect();
+        exchange(handle, r, first, shape.clone(), new.clone(), vec![Op::Copy { from: old.clone(), into: new.clone(), subresources }]);
+        if let Some(name) = r.shown_name
+            && let Some(s) = m.store.by_name.get_mut(&name)
+            && Arc::ptr_eq(&s.hosted, &old)
+        {
+            s.hosted = new.clone();
+        }
+        r.shown = Some((first, shape, new));
+        *moved_out.entry(from_heap).or_default() += bytes;
+        moves += 1;
+        MOVES[0].fetch_add(1, Relaxed);
+        MOVES[1].fetch_add(bytes, Relaxed);
+    }
+    moves
 }
 
 /// Passes of [`compact`] not made as the title streamed, since the start.
@@ -3568,6 +3794,792 @@ fn drain_kept_heaps(most: u64) {
     DRAINED[0].fetch_add(heaps.len() as u64, Relaxed);
     drop(evicted);
     drop(kept);
+}
+
+/// What a heap of the pools holds, for [`heaps_by_worth`], in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Holds {
+    size: u64,
+    used: u64,
+    /// Kept textures', and of those what was kept under [`RESTS_MS`] ago.
+    kept: u64,
+    young: u64,
+    /// Textures shown that may be moved ([`movable`]), and their count.
+    live: u64,
+    lives: usize,
+}
+
+/// The most heaps given back, textures moved and bytes copied for them in a
+/// look of [`spend_kept`] (one a second), textures moved out of one heap (at
+/// 22 December 2026's 0.12 MB a texture, 48 would have ruled out most heaps
+/// of 16 MB a third shown), and heaps tried.
+const SPEND_HEAPS: usize = 8;
+const SPEND_MOVES: usize = 192;
+const SPEND_COPIES: u64 = 32 << 20;
+/// ([`moves_a_heap`]: for each 16 MB of a heap's size.)
+const SPEND_MOVES_A_HEAP: usize = 96;
+const SPEND_TRIES: usize = 24;
+/// The most heap bytes asked back in a look, and how far under the line
+/// (`crate::cardmem` `spend_line`) the use is brought, so that it does not
+/// stand on it.
+const SPEND_A_LOOK: u64 = 96 << 20;
+const SPEND_PAST: u64 = 32 << 20;
+/// Between two heaps of a look: until the title's next frame, at least the
+/// first and at most the second.
+const SPEND_PAUSE: std::time::Duration = std::time::Duration::from_millis(16);
+const SPEND_PAUSE_MOST: std::time::Duration = std::time::Duration::from_millis(50);
+/// Over the budget: how far under it the use is brought at once (the rest to
+/// the line goes as within it), and the heap bytes let go before a pause.
+/// [`SPEND_A_LOOK`], [`SPEND_HEAPS`] and [`SPEND_TRIES`] do not hold there.
+const OVER_PAST: u64 = 128 << 20;
+const OVER_A_STEP: u64 = 256 << 20;
+/// Between two looks: past the line; over the budget after heaps were let go
+/// (at least, at most), and where none was to be had (with no cache at all: the
+/// least of the one and this, [`over_wakes`]).
+const SPEND_AGAIN_MS: u64 = 250;
+const SPEND_OVER_MS: [u64; 2] = [16, 50];
+/// The packer's own look, and the spender's where the use is under the line.
+const SPEND_IDLE_MS: u64 = 1_000;
+/// Looks in a row that gave no heap after which the cache cannot give.
+const SPEND_BARREN: u64 = 5;
+
+/// [`SPENT`]'s counts. Since the start, but the ones that say otherwise.
+mod spent {
+    /// Looks, and heaps [`super::spend_kept`] let go: their count, their sizes.
+    pub(super) const LOOKS: usize = 0;
+    pub(super) const LET: usize = 1;
+    pub(super) const LET_BYTES: usize = 2;
+    /// Of those, found empty at a later look: these did go back (but the one
+    /// a pool keeps, `crate::texheap` `trim_spares`); and found with a new
+    /// texture in them.
+    pub(super) const BACK: usize = 3;
+    pub(super) const BACK_BYTES: usize = 4;
+    pub(super) const TAKEN_AGAIN: usize = 5;
+    /// Textures moved out and their bytes.
+    pub(super) const MOVED: usize = 6;
+    pub(super) const MOVED_BYTES: usize = 7;
+    /// Tries that ended with the heap as it was: its textures found no room;
+    /// something came into it meanwhile.
+    pub(super) const NO_ROOM: usize = 8;
+    pub(super) const CAME_IN: usize = 9;
+    /// Empty heaps the pools kept and did not want, given back, their bytes.
+    pub(super) const SPARES: usize = 10;
+    pub(super) const SPARE_BYTES: usize = 11;
+    /// Looks in a row, up to now, that gave nothing.
+    pub(super) const BARREN: usize = 12;
+    /// At the last look: heaps with cache that were no choice, as they hold
+    /// something that cannot move, more than half shown, or too many
+    /// textures shown; and heaps left alone for a failure before.
+    pub(super) const FIXED: usize = 13;
+    pub(super) const HALF_SHOWN: usize = 14;
+    pub(super) const TOO_MANY: usize = 15;
+    pub(super) const WAITING: usize = 16;
+    /// The longest look, in ms.
+    pub(super) const LONGEST_MS: usize = 17;
+    /// Times the use went over the budget, and the longest it stayed, in ms.
+    pub(super) const OVERS: usize = 18;
+    pub(super) const OVER_MS: usize = 19;
+    /// The most heap bytes let go between two pauses.
+    pub(super) const MOST_STEP: usize = 20;
+    pub(super) const COUNTS: usize = 21;
+}
+static SPENT: [AtomicU64; spent::COUNTS] = [const { AtomicU64::new(0) }; spent::COUNTS];
+
+fn spent(what: usize, n: u64) {
+    SPENT[what].fetch_add(n, Relaxed);
+}
+
+/// The heaps that may be given back, best first: those that hold kept
+/// textures and nothing else that cannot be moved, the least content worth
+/// keeping for its size first. That is what is shown (to be copied) and half
+/// of what was kept a moment ago: in the drives of 22 December 2026 about
+/// half of the kept textures 2 s old were asked for again, and one in nine of
+/// those 20 s old. So the older cache goes first, by whole heaps. And how
+/// many with cache are no choice, by why ([`spent::FIXED`] and the next two).
+fn heaps_by_worth(holds: &BTreeMap<u64, Holds>) -> (Vec<u64>, [u64; 3]) {
+    let mut no = [0; 3];
+    let mut fit: Vec<(u64, u64)> = Vec::new();
+    for (&heap, h) in holds.iter().filter(|(_, h)| h.size > 0 && h.kept > 0) {
+        if h.kept + h.live < h.used {
+            no[0] += 1;
+        } else if h.live * 2 > h.size {
+            no[1] += 1;
+        } else if h.lives > moves_a_heap(h.size) {
+            no[2] += 1;
+        } else {
+            fit.push(((h.live + h.young / 2) * 1024 / h.size, heap));
+        }
+    }
+    fit.sort_unstable();
+    (fit.into_iter().map(|(_, heap)| heap).collect(), no)
+}
+
+/// The most textures moved out of one heap of `size` bytes. A card of 14 GB or
+/// more has heaps twice as large ([`crate::texheap`] `block_size`): with one
+/// figure for all, a heap of 32 MB could be a third shown at most where one of
+/// 16 MB can be half. Never more than a look moves.
+fn moves_a_heap(size: u64) -> usize {
+    ((size >> 20) as usize * SPEND_MOVES_A_HEAP / 16).clamp(SPEND_MOVES_A_HEAP, SPEND_MOVES)
+}
+
+/// Heaps [`spend_kept`] could not empty: until when ([`clock_ms`]) each is
+/// left alone, and how often in a row it failed. The order of
+/// [`heaps_by_worth`] hardly changes from look to look, so without this the
+/// same few that cannot go stand in front of all others every second
+/// ([`compact`] has its cursor for that).
+#[derive(Default)]
+struct Balked(HashMap<u64, (u64, u32)>);
+
+impl Balked {
+    /// How long a heap is left alone the first time (room comes and goes in
+    /// seconds), twice as long each time after, [`Balked::DOUBLED`] times.
+    const WAIT_MS: u64 = 5_000;
+    const DOUBLED: u32 = 4;
+
+    fn waits(&self, heap: u64, now_ms: u64) -> bool {
+        self.0.get(&heap).is_some_and(|&(until, _)| now_ms < until)
+    }
+
+    fn failed(&mut self, heap: u64, now_ms: u64) {
+        let times = self.0.get(&heap).map_or(0, |&(_, times)| times);
+        self.0.insert(heap, (now_ms + (Self::WAIT_MS << times.min(Self::DOUBLED)), times + 1));
+    }
+
+    fn emptied(&mut self, heap: u64) {
+        self.0.remove(&heap);
+    }
+
+    /// Forgets the heaps not in `there`: gone.
+    fn only(&mut self, there: &BTreeMap<u64, Holds>) {
+        self.0.retain(|heap, _| there.contains_key(heap));
+    }
+}
+
+/// What a try to empty one heap came to ([`empty_heap`]), with the textures
+/// copied for it and their bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spent {
+    Emptied { moves: usize, bytes: u64 },
+    /// One of its textures found no room; the copies made were thrown away.
+    NoRoom { moves: usize, bytes: u64 },
+    /// Something came into it meanwhile.
+    CameIn { moves: usize, bytes: u64 },
+    /// Not tried: a move of this look went into it.
+    Passed,
+}
+
+/// What a look came to ([`spend_heaps`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Spending {
+    heaps: usize,
+    bytes: u64,
+    tries: usize,
+    waiting: u64,
+    /// The title streamed, so only heaps of cache alone were a choice.
+    aside: bool,
+}
+
+/// One look over the heaps in `order`: tries one after the other until heaps
+/// of `most` bytes are really let go, or a bound of the look is reached. One
+/// that could not be emptied ends nothing and is left alone for a while
+/// (`balked`). `over` the budget: until `most` is let go, however many heaps
+/// that takes, but no more copies; and heaps of cache alone do not wait.
+fn spend_heaps(
+    order: &[u64],
+    holds: &BTreeMap<u64, Holds>,
+    (most, over): (u64, bool),
+    now_ms: u64,
+    balked: &mut Balked,
+    mut try_one: impl FnMut(u64, &Holds) -> Spent,
+) -> Spending {
+    let mut s = Spending::default();
+    let (mut copies, mut moves) = (0, 0);
+    for &heap in order {
+        if s.bytes >= most || !over && (s.heaps == SPEND_HEAPS || s.tries == SPEND_TRIES) {
+            break;
+        }
+        let h = &holds[&heap];
+        if balked.waits(heap, now_ms) && !(over && h.lives == 0) {
+            s.waiting += 1;
+            continue;
+        }
+        if copies + h.live > SPEND_COPIES || moves + h.lives > SPEND_MOVES {
+            continue;
+        }
+        let (moved, bytes) = match try_one(heap, h) {
+            Spent::Passed => continue,
+            Spent::Emptied { moves, bytes } => {
+                balked.emptied(heap);
+                s.heaps += 1;
+                s.bytes += h.size;
+                (moves, bytes)
+            }
+            Spent::NoRoom { moves, bytes } | Spent::CameIn { moves, bytes } => {
+                balked.failed(heap, now_ms);
+                (moves, bytes)
+            }
+        };
+        s.tries += 1;
+        moves += moved;
+        copies += bytes;
+    }
+    s
+}
+
+/// The textures of one heap, for [`empty_heap`]. Weak references: what is
+/// kept or shown goes when the store or its handle lets it go, on
+/// whichever thread, and not when a look is over.
+#[derive(Default)]
+struct Lists {
+    kept: Vec<(u64, Name, Weak<Hosted>)>,
+    /// The handle, the texture, its bytes.
+    shown: Vec<(u64, Weak<Hosted>, u64)>,
+}
+
+/// What [`spend_kept`] asks of the heaps and of the clock; the tests stand
+/// in for them.
+trait Ground {
+    /// By the clock ([`clock_ms`]).
+    fn now_ms(&self) -> u64 {
+        clock_ms()
+    }
+    /// The card's figures, asked anew.
+    fn figures(&self) -> Option<crate::cardmem::Figures> {
+        crate::cardmem::figures_now()
+    }
+    /// The bytes taken in a heap now, 0 once it is empty.
+    fn heap_used(&self, heap: u64) -> u64 {
+        crate::texheap::heap_used(heap)
+    }
+    /// Whether an emptied heap is still there, as the one its pool keeps.
+    fn is_spare(&self, l: &Left) -> bool {
+        l.pool != 0 && crate::texheap::is_spare(l.pool.trailing_zeros(), l.heap)
+    }
+    /// Gives back empty heaps the pools keep (`crate::texheap` `trim_spares`).
+    fn trim_spares(&mut self, which: u32, all: bool) -> (u64, u64) {
+        crate::texheap::trim_spares(which, all)
+    }
+    /// The heaps let go and not seen empty yet.
+    fn left(&mut self) -> &mut Vec<Left>;
+    /// Where a texture lies: a heap of the pools, or one of its own.
+    fn place(&self, hosted: &Arc<Hosted>) -> Option<crate::texheap::Where>;
+    /// `heap` is being emptied, or stays after all.
+    fn leaving(&mut self, heap: u64, on: bool);
+    /// `heap`, of `size` bytes, was let go.
+    fn went(&mut self, heap: u64, size: u64);
+    /// Between two heaps.
+    fn pause(&mut self);
+}
+
+/// The heaps there are: those let go and not seen empty yet, and the pool
+/// of the last one marked (a bit).
+#[derive(Default)]
+struct Pools {
+    left: Vec<Left>,
+    pool: u32,
+}
+
+/// A heap let go: its size, when, its pool (a bit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Left {
+    heap: u64,
+    size: u64,
+    at_ms: u64,
+    pool: u32,
+}
+
+impl Ground for Pools {
+    fn left(&mut self) -> &mut Vec<Left> {
+        &mut self.left
+    }
+
+    fn place(&self, hosted: &Arc<Hosted>) -> Option<crate::texheap::Where> {
+        hosted.made().and_then(|t| crate::texheap::heap_of(t))
+    }
+
+    fn leaving(&mut self, heap: u64, on: bool) {
+        self.pool = crate::texheap::leaving(heap, on).map_or(0, |pool| 1 << pool);
+    }
+
+    fn went(&mut self, heap: u64, size: u64) {
+        self.left.push(Left { heap, size, at_ms: clock_ms(), pool: self.pool });
+    }
+
+    fn pause(&mut self) {
+        let (from, frame) = (std::time::Instant::now(), crate::frame::current());
+        std::thread::sleep(SPEND_PAUSE);
+        while crate::frame::current() == frame && from.elapsed() < SPEND_PAUSE_MOST {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+}
+
+/// How long after which a heap let go that is not empty has something new in
+/// it (its textures go once the card is done with them: some frames).
+const SETTLED_MS: u64 = 2_500;
+
+/// What became of the heaps in `left`, by the bytes `used` in each now: those
+/// empty and those with something new leave it (first and second list), the
+/// others wait for the next look.
+fn settle(left: &mut Vec<Left>, now_ms: u64, used: impl Fn(u64) -> u64) -> [Vec<Left>; 2] {
+    let [mut back, mut again] = [Vec::new(), Vec::new()];
+    left.retain_mut(|l| {
+        if used(l.heap) == 0 {
+            back.push(*l);
+        } else if now_ms >= l.at_ms + SETTLED_MS {
+            again.push(*l);
+        } else {
+            return true;
+        }
+        false
+    });
+    [back, again]
+}
+
+/// Whether the kept textures can still give the card's memory back
+/// ([`spend_kept`]): more is kept than the floor (`crate::cardmem`
+/// `KEPT_SPENT`), and the last looks gave some. With no lock.
+pub(crate) fn kept_can_give() -> bool {
+    can_give(kept_bytes_seen())
+}
+
+fn can_give(kept: u64) -> bool {
+    spends_cache() && kept > crate::cardmem::KEPT_SPENT && SPENT[spent::BARREN].load(Relaxed) < SPEND_BARREN
+}
+
+/// Whether the cache is spent by whole heaps before detail
+/// (`LARP_CACHE_BEFORE_DETAIL`), with or without the packer
+/// (`LARP_TEX_COMPACT`), which a fresh profile does not have. Not under the
+/// fixed ceiling of 1.3.47, which holds the cache small instead.
+pub(crate) fn spends_cache() -> bool {
+    crate::cardmem::cache_before_detail() && !ceiling_fixed()
+}
+
+/// Whether the bytes taken in each heap of the pools are counted
+/// (`crate::texheap::where_is`): for the packer, and to spend the cache.
+pub(crate) fn heaps_counted() -> bool {
+    packer_on() || spends_cache()
+}
+
+/// What each heap holds of the `kept` and the `live` ([`kept_now`],
+/// [`movable`]), and its textures. One texture is held at a time, none after.
+fn survey(
+    kept: Vec<(u64, Name, u64, Weak<Hosted>)>,
+    live: Vec<(u64, Weak<Hosted>)>,
+    now_ms: u64,
+    ground: &impl Ground,
+) -> (BTreeMap<u64, Holds>, HashMap<u64, Lists>) {
+    let mut holds: BTreeMap<u64, Holds> = BTreeMap::new();
+    let mut lists: HashMap<u64, Lists> = HashMap::new();
+    let place = |h: &Weak<Hosted>| h.upgrade().and_then(|h| ground.place(&h));
+    for (since, name, kept_ms, hosted) in kept {
+        let Some(w) = place(&hosted) else { continue };
+        let h = holds.entry(w.heap).or_default();
+        (h.size, h.used) = (w.size, w.used);
+        h.kept += w.len;
+        if now_ms.saturating_sub(kept_ms) < RESTS_MS {
+            h.young += w.len;
+        }
+        lists.entry(w.heap).or_default().kept.push((since, name, hosted));
+    }
+    for (handle, hosted) in live {
+        let Some(w) = place(&hosted) else { continue };
+        let h = holds.entry(w.heap).or_default();
+        (h.size, h.used) = (w.size, w.used);
+        h.live += w.len;
+        h.lives += 1;
+        lists.entry(w.heap).or_default().shown.push((handle, hosted, w.len));
+    }
+    (holds, lists)
+}
+
+/// Moves the shown textures of `heap` to fuller ones (added to `filled`), all
+/// of them or none, then lets its kept ones go. Nothing of it is held after.
+fn empty_heap(heap: u64, held: &Holds, lists: Lists, ground: &mut impl Ground, filled: &mut BTreeSet<u64>) -> Spent {
+    // From here on no move lands in it, nor in those let go before.
+    ground.leaving(heap, true);
+    let mut made: Vec<Moved> = Vec::new();
+    let mut into = Vec::new();
+    let Lists { kept, mut shown } = lists;
+    // The largest first: if one finds no room, little was made for nothing.
+    shown.sort_by_key(|&(_, _, len)| std::cmp::Reverse(len));
+    for (handle, old, len) in shown {
+        // (One that went meanwhile needs no room.)
+        let Some(old) = old.upgrade() else { continue };
+        // (Fuller than what is shown here, not than all of it: the kept go.)
+        match place_elsewhere(handle, &old, (heap, held.live), true) {
+            Ok((new, to)) if to.heap != heap => {
+                into.push(to.heap);
+                made.push((handle, old, new, len, heap));
+            }
+            _ => {
+                ground.leaving(heap, false);
+                return Spent::NoRoom { moves: made.len(), bytes: made.iter().map(|m| m.3).sum() };
+            }
+        }
+    }
+    filled.extend(into);
+    let started = crate::host::started();
+    let mut evicted = Vec::new();
+    let (empties, moves, bytes) = with_mips(|m| {
+        let mut moved_out = HashMap::new();
+        let moves = show_moved(m, made, &mut moved_out);
+        let mut still = Vec::new();
+        let mut pieces = Vec::new();
+        for (since, name, hosted) in &kept {
+            if m.store.kept.get(since) == Some(name)
+                && let Some(s) = m.store.by_name.get(name)
+                && std::ptr::eq(Arc::as_ptr(&s.hosted), hosted.as_ptr())
+                && let Some(w) = ground.place(&s.hosted)
+            {
+                still.push(*since);
+                pieces.push((w.heap, w.len, w.used));
+            }
+        }
+        // (Else something came into it meanwhile: its kept ones stay.)
+        let empties = emptied(&pieces, &moved_out).contains(&heap);
+        if empties {
+            let frame = crate::frame::current();
+            for since in still {
+                m.store.drop_at(since, frame, started, None, &mut evicted);
+            }
+            m.store.sync_flags();
+        }
+        (empties, moves as usize, moved_out.get(&heap).copied().unwrap_or(0))
+    });
+    drop(evicted);
+    if empties {
+        ground.went(heap, held.size);
+        Spent::Emptied { moves, bytes }
+    } else {
+        ground.leaving(heap, false);
+        Spent::CameIn { moves, bytes }
+    }
+}
+
+/// Spends the kept textures by whole heaps until heaps of `most` bytes are on
+/// their way back to the system (`LARP_CACHE_BEFORE_DETAIL`, in place of
+/// [`drain_kept_heaps`]), or `None` where it stood aside.
+///
+/// Why heaps: [`Store::trim`] takes a kept texture's bytes for free space, and
+/// that is all they become. Its ceiling counts the heaps' free space as room
+/// ([`kept_limit_in_budget`]), so what it drops does not lower the use: in a
+/// drive of 22 December 2026 the use stood where that sum puts it, at the
+/// target and the free space past the reserve (10,231 + 414 - 330 MB; the
+/// system said 10,313), with 1,890 MB kept. [`drain_kept_heaps`] does give
+/// heaps back, but nearly every heap has a texture that is shown, or was kept
+/// a moment ago: 21 heaps, 265 MB, in that whole drive.
+///
+/// So a heap's few shown textures are moved to fuller heaps first
+/// ([`compact`]'s way), all of them or none; only then its kept ones go
+/// ([`empty_heap`]). One heap at a time under the handles' lock, a frame
+/// apart, on the packer's thread: Microsoft's memory guidance has heap work
+/// off the render thread. Each heap's textures go to the release thread
+/// before the next heap is looked at. With no heap to be had, the oldest
+/// kept go for room to move into at the next look.
+///
+/// While the title streams ([`stands_aside`]) nothing is moved, but heaps of
+/// cache alone go all the same: that is when the use grows, and to let kept
+/// textures go is what the trim does then too.
+///
+/// `over` the budget those heaps go first: they need no copy, which the card
+/// has to finish before the heap is empty. All that is asked goes in this
+/// look, [`OVER_A_STEP`] between two pauses.
+fn spend_kept((most, over): (u64, bool), balked: &mut Balked, ground: &mut impl Ground) -> Spending {
+    let now_ms = ground.now_ms();
+    let (aside, kept, live) = with_mips(|m| {
+        let aside = stands_aside(m, true);
+        (aside, kept_now(m, Arc::downgrade), if aside { Vec::new() } else { movable(m, Arc::downgrade) })
+    });
+    let (holds, mut lists) = survey(kept, live, now_ms, ground);
+    balked.only(&holds);
+    let (mut order, no) = heaps_by_worth(&holds);
+    if over {
+        order.sort_by_key(|heap| holds[heap].lives > 0);
+    }
+    let mut step = 0;
+    for (what, n) in [spent::FIXED, spent::HALF_SHOWN, spent::TOO_MANY].into_iter().zip(no) {
+        SPENT[what].store(n, Relaxed);
+    }
+    let mut filled = BTreeSet::new();
+    let mut look = spend_heaps(&order, &holds, (most, over), now_ms, balked, |heap, held| {
+        if filled.contains(&heap) {
+            return Spent::Passed;
+        }
+        let came_to = empty_heap(heap, held, lists.remove(&heap).unwrap_or_default(), ground, &mut filled);
+        match came_to {
+            Spent::Emptied { moves, bytes } | Spent::CameIn { moves, bytes } => {
+                spent(spent::MOVED, moves as u64);
+                spent(spent::MOVED_BYTES, bytes);
+                spent(spent::CAME_IN, u64::from(matches!(came_to, Spent::CameIn { .. })));
+            }
+            Spent::NoRoom { .. } => spent(spent::NO_ROOM, 1),
+            Spent::Passed => {}
+        }
+        let went = matches!(came_to, Spent::Emptied { .. });
+        step += if went { held.size } else { 0 };
+        SPENT[spent::MOST_STEP].fetch_max(step, Relaxed);
+        if !(over && went && step + held.size <= OVER_A_STEP) {
+            ground.pause();
+            step = 0;
+        }
+        came_to
+    });
+    look.aside = aside;
+    SPENT[spent::WAITING].store(look.waiting, Relaxed);
+    spent(spent::LET, look.heaps as u64);
+    spent(spent::LET_BYTES, look.bytes);
+    if look.heaps == 0 && !aside {
+        drop_oldest_kept(most.min(STALE_A_LOOK));
+    }
+    look
+}
+
+/// Lets the oldest kept textures go, `most` bytes: what went.
+pub(crate) fn drop_oldest_kept(most: u64) -> u64 {
+    let started = crate::host::started();
+    let mut evicted = Vec::new();
+    let (went, _) = with_mips(|m| {
+        let went = m.store.drop_for(most, crate::frame::current(), started, &mut evicted);
+        m.store.sync_flags();
+        went
+    });
+    drop(evicted);
+    went
+}
+
+/// The packer's memory from look to look of [`spend_kept`].
+#[derive(Default)]
+struct Spender<G = Pools> {
+    balked: Balked,
+    ground: G,
+    growth: Growth,
+    /// Heap bytes that went back since the start.
+    given: u64,
+    /// Heaps that emptied and are their pools' spares: not given back yet.
+    spares: Vec<Left>,
+    /// When the use was first seen over the budget; 0: it is not.
+    over_since: u64,
+}
+
+/// What a look of [`Spender`] came to.
+#[derive(Clone, Copy, Debug)]
+struct Looked {
+    /// The figures after it (asked again if heaps went back here).
+    figures: crate::cardmem::Figures,
+    /// The use is past the line, or grows past it.
+    past: bool,
+    /// Heaps are on their way back.
+    on_the_way: bool,
+    /// The next look, in ms: not before the first even if the use is over the
+    /// budget ([`over_the_budget`]), and at the second in any case.
+    next_ms: [u64; 2],
+}
+
+/// How fast the use grows, but for what the spender gave back of it: what a
+/// look is for has to be asked before it is there. In the drives of 22
+/// December 2026 the use grew by up to 128 MB a second over 5 s, by 61 within
+/// 400 MB of the budget; a look gives back 96 at most, and what it gives is
+/// off the card only some frames later.
+#[derive(Default)]
+struct Growth(VecDeque<(u64, u64)>);
+
+impl Growth {
+    /// Over how long it is measured, and what comes in how long it is said for.
+    const OVER_MS: u64 = 1_000;
+    /// The most that is said: as a load's growth would empty the cache.
+    const MOST: u64 = 256 << 20;
+
+    /// `wanted` bytes at `now_ms` (the use and all given back): what more is
+    /// expected a second later.
+    fn look(&mut self, now_ms: u64, wanted: u64) -> u64 {
+        self.0.push_back((now_ms, wanted));
+        while self.0.get(1).is_some_and(|&(at, _)| at + Self::OVER_MS <= now_ms) {
+            self.0.pop_front();
+        }
+        let (at, was) = self.0[0];
+        // (Under a second it is not scaled up: a step is no rate.)
+        let grown = u128::from(wanted.saturating_sub(was)) * u128::from(Self::OVER_MS);
+        ((grown / u128::from((now_ms - at).max(Self::OVER_MS))) as u64).min(Self::MOST)
+    }
+}
+
+impl<G: Ground> Spender<G> {
+    /// A look at `f`: what became of the heaps let go before, and past
+    /// `crate::cardmem` `spend_line` more of them; over the budget as many as
+    /// the use is over by, at once.
+    fn look(&mut self, mut f: crate::cardmem::Figures) -> Looked {
+        let now_ms = self.ground.now_ms();
+        let mut left = std::mem::take(self.ground.left());
+        let [back, again] = settle(&mut left, now_ms, |heap| self.ground.heap_used(heap));
+        *self.ground.left() = left;
+        let which = back.iter().fold(0, |pools, l| pools | l.pool);
+        let back_bytes = back.iter().map(|l| l.size).sum();
+        // Each heap counts as given back once, when it is off the card: not
+        // while its pool keeps it, nor if something new came into it.
+        self.spares.extend(&back);
+        self.spares.retain(|l| {
+            let stays = self.ground.is_spare(l);
+            self.given += if stays || self.ground.heap_used(l.heap) > 0 { 0 } else { l.size };
+            stays
+        });
+        spent(spent::BACK, back.len() as u64);
+        spent(spent::BACK_BYTES, back_bytes);
+        spent(spent::TAKEN_AGAIN, again.len() as u64);
+        for l in &again {
+            self.ground.leaving(l.heap, false);
+        }
+        let is_over = |f| crate::cardmem::overbudget_reclaim_enabled() && crate::cardmem::is_over_budget(f);
+        if !back.is_empty() {
+            SPENT[spent::BARREN].store(0, Relaxed);
+        } else if !again.is_empty() {
+            spent(spent::BARREN, 1);
+        }
+        if !back.is_empty() || is_over(f) {
+            // Of the heaps that emptied each pool keeps one: it goes too where
+            // the pool has the room of two elsewhere, and over the budget in
+            // any case. The use is read after.
+            let over = is_over(f);
+            let (heaps, bytes) = self.ground.trim_spares(if over { u32::MAX } else { which }, over);
+            spent(spent::SPARES, heaps);
+            spent(spent::SPARE_BYTES, bytes);
+            self.given += bytes;
+            self.spares.retain(|l| self.ground.is_spare(l));
+            // (`f` may be of before the heaps went: it is the frame's.)
+            if heaps > 0 || !back.is_empty() {
+                f = self.ground.figures().unwrap_or(f);
+            }
+        }
+        let over = is_over(f);
+        self.count_over(over, now_ms);
+        let line = crate::cardmem::spend_line(f);
+        let soon = self.growth.look(now_ms, f.used + self.given);
+        let on_the_way: u64 = self.ground.left().iter().map(|l| l.size).sum();
+        if f.used + soon < line {
+            NOTHING_TO_SPEND.store(false, Relaxed);
+            SPENT[spent::BARREN].store(0, Relaxed);
+            return Looked { figures: f, past: false, on_the_way: on_the_way > 0, next_ms: [0, SPEND_IDLE_MS] };
+        }
+        // (What is on its way is not asked for twice.)
+        let ask = if over {
+            (f.used + soon + OVER_PAST - f.budget).saturating_sub(on_the_way)
+        } else {
+            (f.used + soon - line + SPEND_PAST).saturating_sub(on_the_way).min(SPEND_A_LOOK)
+        };
+        let mut next_ms = if over { SPEND_OVER_MS } else { [0, SPEND_AGAIN_MS] };
+        if ask > 0 && kept_bytes_seen() > if over { 0 } else { crate::cardmem::KEPT_SPENT } {
+            let look = spend_kept((ask, over), &mut self.balked, &mut self.ground);
+            spent(spent::LOOKS, 1);
+            if look.heaps == 0 {
+                // (Not counted against the cache while nothing may be moved.)
+                spent(spent::BARREN, u64::from(!look.aside));
+                next_ms = if over { [SPEND_AGAIN_MS; 2] } else { [0, SPEND_IDLE_MS] };
+            }
+            SPENT[spent::LONGEST_MS].fetch_max(self.ground.now_ms().saturating_sub(now_ms), Relaxed);
+        }
+        let on_the_way = !self.ground.left().is_empty();
+        // Over the budget with no cache left and nothing on its way there is
+        // nothing to look for until something is kept ([`over_wakes`]).
+        let nothing = over && !on_the_way && kept_bytes_seen() == 0;
+        NOTHING_TO_SPEND.store(nothing, Relaxed);
+        if nothing {
+            next_ms = [SPEND_OVER_MS[0], SPEND_AGAIN_MS];
+        }
+        Looked { figures: f, past: true, on_the_way, next_ms }
+    }
+
+    /// Counts how often and how long the use is over the budget.
+    fn count_over(&mut self, over: bool, now_ms: u64) {
+        if over && self.over_since == 0 {
+            self.over_since = now_ms.max(1);
+            spent(spent::OVERS, 1);
+        }
+        if self.over_since > 0 {
+            SPENT[spent::OVER_MS].fetch_max(now_ms.saturating_sub(self.over_since), Relaxed);
+        }
+        if !over {
+            self.over_since = 0;
+        }
+    }
+}
+
+/// Whether a look at the card's memory found the use over the budget since the
+/// packer's thread last looked, and what wakes that thread.
+static OVER: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// The last look of [`Spender`] found the use over the budget and nothing that
+/// could go.
+static NOTHING_TO_SPEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a use over the budget wakes the spender: not while there is nothing
+/// for it to let go (it looked about 62 times a second then, each time with the
+/// card's figures asked anew). The use is looked at each frame, so a texture kept
+/// in one frame wakes it at the next one's look.
+fn over_wakes() -> bool {
+    kept_bytes_seen() > 0 || !NOTHING_TO_SPEND.load(Relaxed)
+}
+
+/// The use is over the budget (`crate::cardmem` `look`): the thread that spends
+/// the cache looks at once, not within its second.
+pub(crate) fn over_the_budget() {
+    if spends_cache() && over_wakes() {
+        *OVER.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        OVER.1.notify_one();
+    }
+}
+
+/// Sleeps until [`over_the_budget`], but at least and at most so many ms.
+fn sleep_unless_over([least, most]: [u64; 2]) {
+    let ms = std::time::Duration::from_millis;
+    std::thread::sleep(ms(least));
+    let over = OVER.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut over, _) =
+        OVER.1.wait_timeout_while(over, ms(most.saturating_sub(least)), |over| !*over).unwrap_or_else(|e| e.into_inner());
+    *over = false;
+}
+
+/// The figures of [`Spender`], for a drive's log: every ten seconds in which
+/// it looked or a heap went back.
+fn spend_said(f: crate::cardmem::Figures) {
+    static SAID: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+    let n = SPENT.each_ref().map(|n| n.load(Relaxed));
+    let now = [n[spent::LOOKS], n[spent::BACK]];
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if std::mem::replace(&mut *said, now) == now {
+        return;
+    }
+    let [heaps, taken] = crate::texheap::layer_bytes().unwrap_or_default();
+    tracing::info!(
+        used_mb = f.used >> 20,
+        spent_from_mb = crate::cardmem::spend_line(f) >> 20,
+        target_mb = f.target() >> 20,
+        budget_mb = f.budget >> 20,
+        kept_mb = kept_bytes_seen() >> 20,
+        heaps_mb = heaps >> 20,
+        heaps_free_mb = heaps.saturating_sub(taken) >> 20,
+        looks = n[spent::LOOKS],
+        heaps_let_go = n[spent::LET],
+        let_go_mb = n[spent::LET_BYTES] >> 20,
+        heaps_emptied = n[spent::BACK],
+        emptied_mb = n[spent::BACK_BYTES] >> 20,
+        heaps_taken_again = n[spent::TAKEN_AGAIN],
+        spares_given_back = n[spent::SPARES],
+        spares_mb = n[spent::SPARE_BYTES] >> 20,
+        moved_out = n[spent::MOVED],
+        moved_out_mb = n[spent::MOVED_BYTES] >> 20,
+        no_room = n[spent::NO_ROOM],
+        came_in = n[spent::CAME_IN],
+        barren_looks_now = n[spent::BARREN],
+        left_alone_now = n[spent::WAITING],
+        no_choice_fixed_now = n[spent::FIXED],
+        no_choice_half_shown_now = n[spent::HALF_SHOWN],
+        no_choice_too_many_now = n[spent::TOO_MANY],
+        longest_look_ms = n[spent::LONGEST_MS],
+        most_at_once_mb = n[spent::MOST_STEP] >> 20,
+        times_over_budget = n[spent::OVERS],
+        longest_over_budget_ms = n[spent::OVER_MS],
+        "card memory: cached textures' heaps given back before detail (since the start; LARP_CACHE_BEFORE_DETAIL)"
+    );
 }
 
 /// How long a kept texture is left before its heap may be drained.
@@ -3654,7 +4666,13 @@ fn emptied(kept: &[(u64, u64, u64)], moved_out: &HashMap<u64, u64>) -> BTreeSet<
 
 #[cfg(test)]
 mod packer_tests {
-    use super::{HashMap, Tried, emptied, kept_only_heaps, pass};
+    use super::{
+        Arc, BTreeMap, BTreeSet, Balked, Ground, Growth, HashMap, Holds, Left, Mutex, Name, OVER_A_LOOK, OVER_A_STEP, SETTLED_MS,
+        SPEND_A_LOOK, SPEND_HEAPS, SPEND_IDLE_MS, SPEND_PAST, SPEND_TRIES, Spender, Spending, Spent, Stored, TrimInputs, Tried, Weak,
+        emptied, heaps_by_worth, kept_only_heaps, moves_a_heap, pass, settle, spend_heaps, spend_kept, with_mips,
+    };
+    use crate::texevents::Hosted;
+    use crate::texheap::Where;
 
     #[test]
     fn only_heaps_of_nothing_but_kept_textures_are_drained_the_thinnest_first() {
@@ -3666,6 +4684,833 @@ mod packer_tests {
         assert_eq!(heaps(1), [3]);
         assert_eq!(heaps(65), [1, 3]);
         assert_eq!(heaps(u64::MAX), [1, 3, 4]);
+    }
+
+    fn holds(size: u64, used: u64, kept: u64, young: u64, live: u64, lives: usize) -> Holds {
+        Holds { size, used, kept, young, live, lives }
+    }
+
+    /// The heaps a look gives back where every one can be emptied.
+    fn heaps_to_spend(holds: &BTreeMap<u64, Holds>, most: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        spend_heaps(&heaps_by_worth(holds).0, holds, (most, false), 0, &mut Balked::default(), |heap, h| {
+            out.push(heap);
+            Spent::Emptied { moves: h.lives, bytes: h.live }
+        });
+        out
+    }
+
+    #[test]
+    fn the_heaps_with_the_least_worth_keeping_go_first() {
+        let heaps = BTreeMap::from([
+            // All kept, half of it a moment ago; all kept long ago.
+            (1, holds(64, 60, 60, 32, 0, 0)),
+            (2, holds(64, 60, 60, 0, 0, 0)),
+            // A little shown; more than half shown; something that cannot move.
+            (3, holds(64, 60, 56, 0, 4, 2)),
+            (4, holds(64, 60, 20, 0, 40, 2)),
+            (5, holds(64, 60, 50, 0, 4, 2)),
+            // No cache in it: `compact`'s. Too many shown to move at once.
+            (6, holds(64, 4, 0, 0, 4, 1)),
+            (7, holds(64, 60, 56, 0, 4, 1000)),
+        ]);
+        assert_eq!(heaps_to_spend(&heaps, 0), []);
+        assert_eq!(heaps_to_spend(&heaps, 1), [2]);
+        assert_eq!(heaps_to_spend(&heaps, 65), [2, 3]);
+        assert_eq!(heaps_to_spend(&heaps, u64::MAX), [2, 3, 1]);
+        // A bound on a look however much is asked.
+        let many: BTreeMap<u64, Holds> = (0..100).map(|h| (h, holds(64, 60, 60, 0, 0, 0))).collect();
+        assert_eq!(heaps_to_spend(&many, u64::MAX).len(), SPEND_HEAPS);
+        // Why the others are no choice is counted: fixed, half shown, too many.
+        assert_eq!(heaps_by_worth(&heaps).1, [1, 1, 1]);
+        // 16 MB a third shown in textures of 0.12 MB (1.3.58's drives) is one.
+        let usual = BTreeMap::from([(1, holds(16 << 20, 15 << 20, 9 << 20, 0, 6 << 20, 50))]);
+        assert_eq!(heaps_to_spend(&usual, 1), [1]);
+    }
+
+    /// The three best heaps cannot be emptied, at any look: the fourth goes at
+    /// the first look all the same, and the three are not tried again before
+    /// their time, each time later.
+    #[test]
+    fn heaps_that_cannot_be_emptied_do_not_stand_in_front_of_the_others() {
+        let heaps: BTreeMap<u64, Holds> = (1..=9).map(|h| (h, holds(64, 60, 60, h * 2, 0, 0))).collect();
+        let mut balked = Balked::default();
+        let mut look = |now_ms| {
+            let mut tried = Vec::new();
+            let came = spend_heaps(&heaps_by_worth(&heaps).0, &heaps, (64, false), now_ms, &mut balked, |heap, _| {
+                tried.push(heap);
+                if heap <= 3 { Spent::NoRoom { moves: 47, bytes: 2 } } else { Spent::Emptied { moves: 0, bytes: 0 } }
+            });
+            (came.heaps, tried)
+        };
+        assert_eq!(look(1_000), (1, vec![1, 2, 3, 4]));
+        assert_eq!(look(2_000), (1, vec![4]));
+        assert_eq!(look(5_999), (1, vec![4]));
+        assert_eq!(look(6_000), (1, vec![1, 2, 3, 4]));
+        assert_eq!(look(15_999), (1, vec![4]), "twice as long the second time");
+        assert_eq!(look(16_000), (1, vec![1, 2, 3, 4]));
+        // One that empties is as new; one that is gone is forgotten.
+        assert!(balked.waits(1, 17_000));
+        balked.emptied(1);
+        balked.only(&BTreeMap::from([(3, Holds::default())]));
+        assert!(!balked.waits(1, 17_000) && !balked.waits(2, 17_000) && balked.waits(3, 17_000));
+        // None can be emptied: a look has an end.
+        let many: BTreeMap<u64, Holds> = (0..100).map(|h| (h, holds(64, 60, 60, 0, 0, 0))).collect();
+        let none = |_: u64, _: &Holds| Spent::CameIn { moves: 0, bytes: 0 };
+        let all = spend_heaps(&heaps_by_worth(&many).0, &many, (64, false), 0, &mut Balked::default(), none);
+        assert_eq!(all, Spending { tries: SPEND_TRIES, ..Spending::default() });
+        // Over the budget as many go as are asked for, and heaps of cache alone
+        // do not wait for a failure before.
+        let mut balked = Balked::default();
+        balked.failed(0, 0);
+        let gives = |_: u64, _: &Holds| Spent::Emptied { moves: 0, bytes: 0 };
+        let all = spend_heaps(&heaps_by_worth(&many).0, &many, (64 * 50, true), 0, &mut balked, gives);
+        assert_eq!((all.heaps, all.tries, all.waiting), (50, 50, 0));
+    }
+
+    /// The most moved out of a heap goes by its size: heaps are twice as large
+    /// on a card of 14 GB or more, and half shown is a choice there too.
+    #[test]
+    fn a_larger_heap_may_be_shown_as_much_as_a_small_one() {
+        assert_eq!([8, 16, 32, 64].map(|mb| moves_a_heap(mb * MB)), [96, 96, 192, 192]);
+        // Two fifths shown, in textures of 0.12 MB (1.3.58's drives).
+        for size in [8, 16, 32].map(|mb| mb * MB) {
+            let (live, lives) = (size * 2 / 5, (size * 2 / 5 / (MB * 12 / 100)) as usize);
+            let heap = BTreeMap::from([(1, holds(size, size, size - live, 0, live, lives))]);
+            assert_eq!(heaps_to_spend(&heap, 1), [1], "{} MB, {lives} shown", size / MB);
+        }
+    }
+
+    /// Heaps let go count as given back once they are seen empty, not when
+    /// they were chosen; one with a new texture in it does not.
+    #[test]
+    fn a_heap_let_go_counts_once_it_is_seen_empty() {
+        let l = |heap: u64| Left { heap, size: 64, at_ms: 1_000, pool: 1 << heap };
+        let mut left = vec![l(1), l(2), l(3)];
+        let mut look = |ms: u64, now: [u64; 3]| {
+            settle(&mut left, 1_000 + ms, |heap| now[heap as usize - 1]).map(|of| of.iter().map(|l| l.heap).collect::<Vec<_>>())
+        };
+        // The card is not done with them; the first is; the second never empties.
+        // (By the clock: over the budget there are many looks a second.)
+        assert_eq!(look(16, [5, 5, 5]), [vec![], vec![]]);
+        assert_eq!(look(32, [5, 5, 5]), [vec![], vec![]]);
+        assert_eq!(look(SETTLED_MS - 1, [0, 5, 5]), [vec![1], vec![]]);
+        assert_eq!(look(SETTLED_MS, [9, 5, 0]), [vec![3], vec![2]]);
+        assert!(left.is_empty());
+    }
+
+    /// Kept textures in the one store of the process, in made-up heaps.
+    struct Made {
+        /// Each texture, its heap; 1 MB each, heaps of 16.
+        textures: Vec<(Weak<Hosted>, u64)>,
+        /// Heaps something comes into whenever they are to be emptied.
+        stuck: BTreeSet<u64>,
+        leaving: BTreeSet<u64>,
+        went: Vec<u64>,
+        tried: Vec<u64>,
+        left: Vec<Left>,
+        /// Run at each pause.
+        at_pause: fn(&Made),
+    }
+
+    impl Made {
+        fn alive(&self, heap: u64) -> Vec<usize> {
+            self.textures.iter().filter(|t| t.1 == heap).map(|t| t.0.strong_count()).collect()
+        }
+    }
+
+    impl Ground for Made {
+        fn left(&mut self) -> &mut Vec<Left> {
+            &mut self.left
+        }
+
+        fn place(&self, hosted: &Arc<Hosted>) -> Option<Where> {
+            let heap = self.textures.iter().find(|t| std::ptr::eq(t.0.as_ptr(), Arc::as_ptr(hosted)))?.1;
+            let there = self.alive(heap).iter().filter(|&&n| n > 0).count() as u64;
+            let came_in = u64::from(self.stuck.contains(&heap) && self.leaving.contains(&heap));
+            Some(Where { heap, used: (there + came_in) << 20, size: 16 << 20, len: 1 << 20, fuller: false })
+        }
+
+        fn leaving(&mut self, heap: u64, on: bool) {
+            if on {
+                self.tried.push(heap);
+                self.leaving.insert(heap);
+            } else {
+                self.leaving.remove(&heap);
+            }
+        }
+
+        fn went(&mut self, heap: u64, _: u64) {
+            self.went.push(heap);
+        }
+
+        fn pause(&mut self) {
+            (self.at_pause)(self);
+        }
+    }
+
+    /// `heaps` heaps of 4 kept textures each in the process's store, all as
+    /// good a choice (then the lower number goes first).
+    fn made(heaps: u64, stuck: &[u64], at_pause: fn(&Made)) -> Made {
+        let mut textures = Vec::new();
+        with_mips(|m| {
+            for heap in 1..=heaps {
+                for index in 0..4 {
+                    let hosted = Arc::new(Hosted::for_test(Default::default(), [0; 14]));
+                    textures.push((Arc::downgrade(&hosted), heap));
+                    m.store.tick += 1;
+                    let (since, name) = (m.store.tick, Name { path: 0x5B3E, index: heap as u32 * 100 + index, first: 0 });
+                    m.store.kept.insert(since, name);
+                    m.store.kept_bytes += 1 << 20;
+                    let entry =
+                        Stored { hosted, key: [0; 14], users: 0, since, kept_ms: 0, bytes: 1 << 20, hashes: None, slot: None };
+                    m.store.by_name.insert(name, entry);
+                }
+            }
+        });
+        Made { textures, stuck: stuck.iter().copied().collect(), leaving: BTreeSet::new(), went: vec![], tried: vec![], left: vec![], at_pause }
+    }
+
+    /// The tests that put textures in the process's store, one at a time.
+    static STORE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_look_goes_past_heaps_that_do_not_empty() {
+        let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = made(6, &[1, 2, 3], |_| {});
+        let mut balked = Balked::default();
+        let look = spend_kept((1, false), &mut balked, &mut made);
+        assert_eq!((look.heaps, look.bytes, look.tries), (1, 16 << 20, 4));
+        assert_eq!((&made.tried[..], &made.went[..]), (&[1, 2, 3, 4][..], &[4][..]));
+        assert_eq!(made.leaving, BTreeSet::from([4]), "those that stay take moves again");
+        assert_eq!(made.alive(1), [1; 4], "what is in them stays kept");
+        // The next look, a second later or less: straight to the next.
+        let look = spend_kept((1, false), &mut balked, &mut made);
+        assert_eq!((look.heaps, look.tries, look.waiting), (1, 1, 3));
+        assert_eq!(made.went, [4, 5]);
+        super::drain_kept_now();
+    }
+
+    /// When a heap was let go nothing of it is held before the next is looked
+    /// at, nothing of the others is held by the look at any time, and what
+    /// another thread drops meanwhile goes at once.
+    #[test]
+    fn a_look_lets_each_heap_go_before_the_next_and_holds_no_texture() {
+        let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = made(4, &[], |made| {
+            for heap in 1..=4 {
+                let went = made.went.contains(&heap);
+                let left: Vec<usize> = made.alive(heap).into_iter().filter(|&n| n > 0).collect();
+                assert_eq!(left.is_empty(), went, "heap {heap} of {:?}", made.went);
+                assert!(left.iter().all(|&n| n == 1), "heap {heap} is held by the look: {left:?}");
+            }
+            if made.went.len() == 1 {
+                // Another thread's trim: heap 4's last texture.
+                let mut evicted = Vec::new();
+                with_mips(|m| {
+                    let (&since, _) = m.store.kept.last_key_value().unwrap();
+                    m.store.drop_at(since, 0, 0, None, &mut evicted);
+                });
+                drop(evicted);
+                let last = made.textures.last().unwrap().0.strong_count();
+                assert_eq!(last, 0, "it goes when it is dropped, not after the look");
+            }
+        });
+        let look = spend_kept((u64::MAX, false), &mut Balked::default(), &mut made);
+        assert_eq!((look.heaps, made.went.len()), (4, 4));
+        assert!(made.textures.iter().all(|t| t.0.strong_count() == 0));
+        super::drain_kept_now();
+    }
+
+    const MB: u64 = 1 << 20;
+    /// The frame of [`Card`], in ms, and after how many a texture let go is
+    /// off the card and the system's count follows.
+    const FRAME_MS: u64 = 16;
+    const OFF_AFTER: u64 = 4;
+
+    /// A card with its cache in made-up heaps, for the real [`super::Store::trim`],
+    /// heaps' order and [`Spender`], by a clock of its own: textures of 1 MB in
+    /// the process's store, in heaps of the sizes the pools have on a card of
+    /// that budget. `alone` in ten heaps hold cache alone; each other one has a
+    /// texture that cannot be moved, as while the title streams none can.
+    struct Card {
+        budget: u64,
+        /// What is not in these heaps, in bytes, and what comes to it a second.
+        others: u64,
+        grows: u64,
+        ms: u64,
+        frame: u64,
+        /// By heap: its size, whether anything shown is in it, its textures, and
+        /// the frame at which it went empty.
+        heaps: BTreeMap<u64, (u64, bool, Vec<Weak<Hosted>>, Option<u64>)>,
+        by_texture: HashMap<usize, u64>,
+        left: Vec<Left>,
+        /// The rule before 1.3.58: one look over the budget drops all.
+        old: bool,
+        next_ms: [u64; 2],
+        most_used: u64,
+        over_ms: u64,
+        /// Over the budget at the end; the most heap bytes that emptied in a frame.
+        over: bool,
+        most_step: u64,
+        /// The empty heap each pool keeps within the budget, by its place in
+        /// `sizes` (`BlockVector::Free`), and the heap bytes that left the card.
+        spares: [Option<u64>; 4],
+        sizes: [u64; 4],
+        gone: u64,
+        /// When the spender looked, and whether the title's frames trim.
+        looks: Vec<u64>,
+        trims: bool,
+    }
+
+    impl Card {
+        fn new(budget: u64, cache: u64, alone: u64, old: bool) -> Card {
+            // (`crate::texheap` `pool_blocks`: medium, tiny, large, xlarge.)
+            let sizes = if budget < 14_000 { [16, 8, 16, 32] } else { [32, 16, 32, 64] };
+            let (mut heaps, mut by_texture) = (BTreeMap::new(), HashMap::new());
+            let mut textures = Vec::new();
+            let mut n = 0u64;
+            while (textures.len() as u64) < cache {
+                n += 1;
+                let size = sizes[n as usize % 4];
+                let alone = n * 7 % 10 < alone;
+                let of: Vec<Arc<Hosted>> = (0..size * if alone { 9 } else { 6 } / 10)
+                    .map(|_| Arc::new(Hosted::for_test(Default::default(), [0; 14])))
+                    .collect();
+                for hosted in &of {
+                    by_texture.insert(Arc::as_ptr(hosted) as usize, n);
+                }
+                heaps.insert(n, (size * MB, !alone, of.iter().map(Arc::downgrade).collect(), None));
+                textures.extend(of);
+            }
+            with_mips(|m| {
+                m.store = super::Store::default();
+                // The order they were kept in has nothing to do with their heaps.
+                // (By the real clock for the trim's own age rule, [`super::STALE_MS`].)
+                let kept_ms = super::clock_ms();
+                let count = textures.len();
+                let mut textures: Vec<_> = textures.into_iter().map(Some).collect();
+                for i in 0..count {
+                    let hosted = textures[i * 7919 % count].take().expect("7919 divides no count here");
+                    m.store.tick += 1;
+                    let (since, name) = (m.store.tick, Name { path: 0x5B3F, index: i as u32, first: 0 });
+                    m.store.kept.insert(since, name);
+                    m.store.kept_bytes += MB;
+                    let entry = Stored { hosted, key: [0; 14], users: 0, since, kept_ms, bytes: MB, hashes: None, slot: None };
+                    m.store.by_name.insert(name, entry);
+                }
+                m.store.sync_flags();
+            });
+            let mut card = Card {
+                budget: budget * MB,
+                others: 0,
+                grows: 0,
+                ms: 100_000,
+                frame: 1_000_000,
+                heaps,
+                by_texture,
+                left: vec![],
+                old,
+                next_ms: [0, SPEND_IDLE_MS],
+                most_used: 0,
+                over_ms: 0,
+                over: false,
+                most_step: 0,
+                spares: [None; 4],
+                sizes,
+                gone: 0,
+                looks: vec![],
+                trims: true,
+            };
+            card.others = card.budget;
+            card
+        }
+
+        fn use_is(&mut self, used: u64) {
+            self.others = 0;
+            self.others = used * MB - self.used();
+        }
+
+        fn alive(textures: &[Weak<Hosted>]) -> u64 {
+            textures.iter().filter(|t| t.strong_count() > 0).count() as u64 * MB
+        }
+
+        fn used(&self) -> u64 {
+            self.others + self.heaps.values().map(|h| h.0).sum::<u64>()
+        }
+
+        fn at(&self) -> crate::cardmem::Figures {
+            crate::cardmem::Figures { budget: self.budget, system: self.budget, used: self.used(), small: self.budget < 14_000 * MB }
+        }
+
+        /// The title's next frame, with its trim.
+        fn frame(&mut self) {
+            (self.frame, self.ms) = (self.frame + 1, self.ms + FRAME_MS);
+            self.others += self.grows * FRAME_MS / 1_000;
+            let mut emptied = 0;
+            for h in self.heaps.values_mut() {
+                if !h.1 && h.3.is_none() && Self::alive(&h.2) == 0 {
+                    h.3 = Some(self.frame);
+                    emptied += h.0;
+                }
+            }
+            self.most_step = self.most_step.max(emptied);
+            let within = self.used() <= self.budget;
+            let off: Vec<u64> =
+                self.heaps.iter().filter(|(_, h)| h.3.is_some_and(|at| self.frame >= at + OFF_AFTER)).map(|(&n, _)| n).collect();
+            for n in off {
+                let spare = &mut self.spares[n as usize % 4];
+                if within && spare.is_none() {
+                    *spare = Some(n);
+                } else if *spare != Some(n) {
+                    self.gone += self.heaps.remove(&n).unwrap().0;
+                }
+            }
+            let frame = self.frame;
+            let f = self.at();
+            self.most_used = self.most_used.max(f.used);
+            self.over = f.used > self.budget;
+            self.over_ms += if self.over { FRAME_MS } else { 0 };
+            let heaps: u64 = self.heaps.values().map(|h| h.0).sum();
+            // (A heap with something shown holds a MB of it.)
+            let taken: u64 = self.heaps.values().map(|h| Self::alive(&h.2) + u64::from(h.1) * MB).sum();
+            let inputs = TrimInputs {
+                frame,
+                finished: 0,
+                started: 1,
+                figures: Some(Some(f)),
+                // (What is free as at the start: the ceiling and the trim have
+                // room, and what goes goes by the rules looked at here.)
+                texheap: Some([heaps.max(taken + 3_000 * MB), taken]),
+                paced: (!self.old).then_some(self.ms),
+            };
+            let mut evicted = Vec::new();
+            with_mips(|m| {
+                m.store.going.clear();
+                if self.trims {
+                    m.store.trim(&inputs, &mut evicted);
+                }
+            });
+            drop(evicted);
+        }
+
+        fn kept(&self) -> u64 {
+            with_mips(|m| m.store.kept_bytes) / MB
+        }
+
+        /// A heap whose textures all went out of sight in this frame.
+        fn comes_free(&mut self) {
+            let n = self.heaps.keys().max().unwrap() / 4 * 4 + 4;
+            let of: Vec<Arc<Hosted>> = (0..9).map(|_| Arc::new(Hosted::for_test(Default::default(), [0; 14]))).collect();
+            self.by_texture.extend(of.iter().map(|t| (Arc::as_ptr(t) as usize, n)));
+            self.heaps.insert(n, (self.sizes[0] * MB, false, of.iter().map(Arc::downgrade).collect(), None));
+            with_mips(|m| {
+                for (i, hosted) in of.into_iter().enumerate() {
+                    m.store.tick += 1;
+                    let (since, name) = (m.store.tick, Name { path: 0x5B40, index: i as u32, first: 0 });
+                    m.store.kept.insert(since, name);
+                    m.store.kept_bytes += MB;
+                    let kept_ms = super::clock_ms();
+                    let entry = Stored { hosted, key: [0; 14], users: 0, since, kept_ms, bytes: MB, hashes: None, slot: None };
+                    m.store.by_name.insert(name, entry);
+                }
+                m.store.sync_flags();
+            });
+        }
+    }
+
+    impl Ground for Card {
+        fn now_ms(&self) -> u64 {
+            self.ms
+        }
+
+        fn figures(&self) -> Option<crate::cardmem::Figures> {
+            Some(self.at())
+        }
+
+        fn heap_used(&self, heap: u64) -> u64 {
+            if self.spares.contains(&Some(heap)) { 0 } else { self.heaps.get(&heap).map_or(0, |h| h.0) }
+        }
+
+        fn is_spare(&self, l: &Left) -> bool {
+            self.spares.contains(&Some(l.heap))
+        }
+
+        /// (`shim.cpp` `larp_d3d12ma_trim_spares`, `wants_spare`.)
+        fn trim_spares(&mut self, which: u32, all: bool) -> (u64, u64) {
+            let mut went = (0, 0);
+            for pool in (0..4).filter(|pool| which >> pool & 1 != 0) {
+                let of = self.heaps.iter().filter(|(n, _)| **n as usize % 4 == pool);
+                let free: u64 = of.map(|(_, h)| h.0 - Self::alive(&h.2) - u64::from(h.1) * MB).sum();
+                if (all || free >= 3 * self.sizes[pool] * MB)
+                    && let Some(n) = self.spares[pool].take()
+                {
+                    let size = self.heaps.remove(&n).unwrap().0;
+                    went = (went.0 + 1, went.1 + size);
+                }
+            }
+            self.gone += went.1;
+            went
+        }
+
+        fn left(&mut self) -> &mut Vec<Left> {
+            &mut self.left
+        }
+
+        fn place(&self, hosted: &Arc<Hosted>) -> Option<Where> {
+            let heap = *self.by_texture.get(&(Arc::as_ptr(hosted) as usize))?;
+            let (size, shown, textures, _) = self.heaps.get(&heap)?;
+            Some(Where { heap, used: Self::alive(textures) + u64::from(*shown) * MB, size: *size, len: MB, fuller: false })
+        }
+
+        fn leaving(&mut self, _: u64, _: bool) {}
+
+        fn went(&mut self, heap: u64, size: u64) {
+            self.left.push(Left { heap, size, at_ms: self.ms, pool: 1 << (heap % 4) });
+        }
+
+        fn pause(&mut self) {
+            self.frame();
+        }
+    }
+
+    /// `ms` of `card`, the spender on its thread's times ([`super::packer`]).
+    fn run(card: Card, ms: u64) -> Card {
+        let mut spender = spender(card);
+        go(&mut spender, ms);
+        spender.ground
+    }
+
+    fn spender(ground: Card) -> Spender<Card> {
+        super::NOTHING_TO_SPEND.store(false, super::Relaxed);
+        Spender { ground, balked: Balked::default(), growth: Growth::default(), given: 0, spares: vec![], over_since: 0 }
+    }
+
+    fn go(spender: &mut Spender<Card>, ms: u64) {
+        let until = spender.ground.ms + ms;
+        // (In the middle of its second when it begins.)
+        let mut last = spender.ground.looks.last().copied().unwrap_or(spender.ground.ms - 500);
+        while spender.ground.ms < until {
+            spender.ground.frame();
+            let since = spender.ground.ms - last;
+            let [least, most] = spender.ground.next_ms;
+            if !spender.ground.old && (since >= most || spender.ground.over && super::over_wakes() && since >= least) {
+                let f = spender.ground.at();
+                spender.ground.looks.push(spender.ground.ms);
+                spender.ground.next_ms = spender.look(f).next_ms;
+                last = spender.ground.ms;
+            }
+        }
+    }
+
+    /// A pool keeps one empty heap for its next texture. Such a heap is not
+    /// given back when it empties and again when the pool lets it go: twice, it
+    /// read as growth, and 5 MB past the line cost 368 MB of heaps.
+    #[test]
+    fn a_heap_a_pool_keeps_is_given_back_once() {
+        let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        for budget in [5_200u64, 7_100, 8_900, 10_561, 15_000, 23_000] {
+            for past in [5, 100] {
+                let mut card = Card::new(budget, 1_900, 6, false);
+                card.use_is(crate::cardmem::spend_from(budget * MB) / MB + past);
+                let mut s = spender(card);
+                go(&mut s, 5_000);
+                let g = &s.ground;
+                println!(
+                    "{budget}, {past} past the line: {} MB went back, {} counted, {} kept, {} spares, use {} under the line",
+                    g.gone / MB, s.given / MB, g.kept(), g.spares.iter().flatten().count(),
+                    (crate::cardmem::spend_line(g.at()) as i64 - g.used() as i64) / MB as i64
+                );
+                // What it is past by, 32 under the line, and a heap or two over.
+                let heap = if budget < 14_000 { 32 } else { 64 };
+                assert!(s.given <= g.gone, "{budget}, {past}: no more counted than went");
+                assert!(g.gone / MB <= past + 32 + 2 * heap, "{budget}, {past}: {}", g.gone / MB);
+                assert!(g.used() < crate::cardmem::spend_line(g.at()), "{budget}, {past}");
+            }
+        }
+        super::drain_kept_now();
+    }
+
+    /// A look at the frame's figures, asked for before a heap went, does not ask
+    /// for that heap's bytes again.
+    #[test]
+    fn a_look_goes_by_the_use_after_the_heaps_that_went() {
+        let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut card = Card::new(10_561, 1_900, 6, false);
+        card.use_is(crate::cardmem::spend_from(10_561 * MB) / MB + 5);
+        let (before, kept) = (card.at(), card.kept());
+        card.others -= 48 * MB;
+        card.left.push(Left { heap: u64::MAX, size: 48 * MB, at_ms: card.ms - 100, pool: 1 });
+        let mut s = spender(card);
+        let looked = s.look(before);
+        assert_eq!((looked.past, looked.figures.used), (false, before.used - 48 * MB));
+        assert_eq!((s.ground.kept(), s.ground.left.len(), s.given), (kept, 0, 48 * MB));
+        super::drain_kept_now();
+    }
+
+    /// Over the budget with no cache the spender looks four times a second, not
+    /// at each frame; what comes free then is seen at the next frame, and goes.
+    #[test]
+    fn with_nothing_to_spend_it_looks_seldom_and_sees_at_once_what_comes_free() {
+        let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut card = Card::new(10_561, 200, 6, false);
+        card.use_is(10_561 + 3_000);
+        let mut s = spender(card);
+        // (The little cache there is goes.)
+        go(&mut s, 5_000);
+        assert_eq!((s.ground.kept(), s.ground.left.len(), s.ground.over), (0, 0, true));
+        // First by the spender alone, as if the title made no trim; then with
+        // it: far over the budget that takes what is kept in the same frame.
+        for (trims, after) in [(false, 10_000), (false, 10_016), (false, 10_112), (false, 10_240), (true, 10_000), (true, 10_112)] {
+            s.ground.trims = trims;
+            let (before, gone) = (s.ground.looks.len(), s.ground.gone);
+            go(&mut s, after);
+            let looks = s.ground.looks.len() - before;
+            assert!(looks <= 42, "{looks} looks in {after} ms");
+            assert!(!super::over_wakes());
+            s.ground.comes_free();
+            assert!(super::over_wakes());
+            let came = s.ground.ms;
+            while s.ground.kept() > 0 {
+                go(&mut s, FRAME_MS);
+            }
+            let let_go = s.ground.ms - came;
+            while s.ground.gone == gone {
+                go(&mut s, FRAME_MS);
+            }
+            let off = s.ground.ms - came;
+            println!("trim {trims}: {looks} looks in {after} ms; what came free was let go after {let_go} ms, off the card after {off}");
+            assert!(let_go <= 2 * FRAME_MS && off <= (2 + OFF_AFTER + 1) * FRAME_MS, "{let_go} ms, {off} ms");
+            go(&mut s, 1_000);
+        }
+        super::drain_kept_now();
+    }
+
+    /// The use jumps over the budget (1 MB to 600), on every card: it is back
+    /// under it as soon as with the one drop of the whole cache before 1.3.58,
+    /// but for a frame between two steps; no step gives back more than 256 MB
+    /// where that one gave back all; and most of the cache is left where little
+    /// was asked.
+    #[test]
+    fn a_use_over_the_budget_is_back_under_it_as_soon_as_with_the_one_drop() {
+        let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        for budget in [5_200u64, 7_100, 8_900, 10_561, 15_000, 23_000] {
+            for over in [1, 100, 300, 600] {
+                let of = |old| {
+                    let mut card = Card::new(budget, 1_900, 6, old);
+                    card.use_is(budget + over);
+                    run(card, 5_000)
+                };
+                let old = of(true);
+                let (old_ms, old_step, old_over) = (old.over_ms, old.most_step / MB, old.over);
+                let new = of(false);
+                println!(
+                    "{budget} over by {over}: before {old_ms} ms, {old_step} MB in a frame, 0 kept; now {} ms, {} MB, {} kept, still over {}",
+                    new.over_ms, new.most_step / MB, new.kept(), new.over
+                );
+                assert!(!old_over && !new.over);
+                let steps = (over + 128 + 256).div_ceil(OVER_A_STEP / MB);
+                assert!(new.over_ms <= old_ms + steps * FRAME_MS, "{budget}, {over}");
+                // (A heap more: the trim's own drops may empty one meanwhile.)
+                assert!(new.most_step <= OVER_A_STEP + 64 * MB && old_step > 900, "{budget}, {over}");
+                assert!(over > 100 || new.kept() > 900, "{budget}, {over}: {}", new.kept());
+            }
+        }
+        super::drain_kept_now();
+    }
+
+    /// The fastest growth in the flights of 22 December 2026 (651 MB in 5.1 s,
+    /// far from the budget; 61 MB a second within 400 MB of it), begun at the
+    /// worst moment, just under the line: the budget is not crossed.
+    #[test]
+    fn the_growth_of_the_flights_does_not_cross_the_budget_on_any_card() {
+        let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        for budget in [5_200u64, 7_100, 8_900, 10_561, 15_000, 23_000] {
+            for (grows, lasts) in [(61, 5_100), (128, 5_100), (200, 5_100)] {
+                let mut card = Card::new(budget, 2_400, 6, false);
+                card.use_is(crate::cardmem::spend_from(budget * MB) / MB - 1);
+                card.grows = grows * MB;
+                let mut card = run(card, lasts);
+                card.grows = 0;
+                let card = run(card, 5_000);
+                let room = budget as i64 - (card.most_used / MB) as i64;
+                println!("{budget}, {grows} MB a second: {room} MB of room at the worst, {} kept, {} MB at most in a frame", card.kept(), card.most_step / MB);
+                assert!(room > 0 && card.over_ms == 0, "{budget}, {grows}: {room}");
+                assert!(card.most_step <= OVER_A_STEP);
+            }
+        }
+        super::drain_kept_now();
+    }
+
+    #[test]
+    fn growth_is_what_comes_in_a_second_whatever_was_given_back() {
+        let mut g = Growth::default();
+        assert_eq!(g.look(1_000, 9_000 * MB), 0);
+        // A step within the second is said as it is, not scaled up.
+        assert_eq!(g.look(1_250, 9_030 * MB), 30 * MB);
+        assert_eq!(g.look(2_000, 9_100 * MB), 100 * MB);
+        assert_eq!(g.look(3_000, 9_220 * MB), 120 * MB);
+        assert_eq!(g.look(4_000, 9_220 * MB), 0);
+        assert_eq!(g.look(5_000, 9_000 * MB), 0, "it falls");
+        assert_eq!(g.look(7_000, 9_100 * MB), 50 * MB);
+        assert_eq!(g.look(8_000, 19_100 * MB), Growth::MOST);
+        assert!(OVER_A_LOOK <= OVER_A_STEP);
+    }
+
+    /// What [`drive`] came to, in MB and heaps.
+    #[derive(Debug)]
+    struct Drive {
+        most_stage: u8,
+        last_stage: u8,
+        most_used: u64,
+        kept: u64,
+        given: u64,
+        moved: u64,
+        made: u64,
+    }
+
+    /// A drive with the figures of 22 December 2026 (07:33:34 to 07:33:44: the
+    /// use from 10,224 to 10,366 MB, budget 10,561, target 10,231), in MB: 140
+    /// heaps of 16 of the streamed mips' own, pieces of 1, 36% shown, 52%
+    /// kept, the rest free. 25 textures a second change hands, and the free
+    /// space is held by letting the oldest kept go, as `Store::trim` does. All
+    /// else grows by 15 a second for 20 s, then by one in four seconds.
+    /// `budget` and `begin`, the use at the start: for other cards.
+    fn drive(first: bool, budget: u64, begin: u64) -> Drive {
+        use crate::cardmem::{Detail, Figures, KEPT_SPENT, spend_from};
+        let line = spend_from(budget * MB) / MB;
+        #[derive(Clone, Copy, PartialEq)]
+        enum P {
+            Free,
+            Live,
+            Kept(i64),
+        }
+        type Heaps = Vec<[P; 16]>;
+        let count = |h: &[[P; 16]], want: &dyn Fn(P) -> bool| h.iter().flatten().filter(|p| want(**p)).count() as u64;
+        let kept_in = |h: &[[P; 16]]| count(h, &|p| matches!(p, P::Kept(_)));
+        // Takes the first free piece of a heap not in `but`.
+        let take = |heaps: &mut Heaps, but: &[u64]| {
+            let (at, heap) = heaps.iter_mut().enumerate().find(|(i, h)| !but.contains(&(*i as u64)) && h.contains(&P::Free))?;
+            *heap.iter_mut().find(|p| **p == P::Free)? = P::Live;
+            Some(at)
+        };
+        let mut seed = 7u64;
+        let mut rnd = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut heaps: Heaps = Vec::new();
+        for _ in 0..140 {
+            heaps.push(std::array::from_fn(|_| match rnd(100) {
+                0..36 => P::Live,
+                36..88 => P::Kept(-(rnd(25) as i64)),
+                _ => P::Free,
+            }));
+        }
+        let start = std::time::Instant::now();
+        let mut detail = Detail::default();
+        let mut others = begin - 140 * 16;
+        let mut d = Drive { most_stage: 0, last_stage: 0, most_used: 0, kept: 0, given: 0, moved: 0, made: 0 };
+        for second in 0..180i64 {
+            others += if second < 20 { 15 } else { u64::from(second % 4 == 0) };
+            let used = others + heaps.len() as u64 * 16;
+            let f = Figures { budget: budget * MB, system: budget * MB, used: used * MB, small: true };
+            let kept = kept_in(&heaps) * MB;
+            let now = start + std::time::Duration::from_secs(second as u64);
+            d.last_stage = detail.look(now, f, kept, first.then_some(kept > KEPT_SPENT), false);
+            d.most_stage = d.most_stage.max(d.last_stage);
+            d.most_used = d.most_used.max(used);
+            if first && used >= line {
+                let held: BTreeMap<u64, Holds> = (0u64..)
+                    .zip(&heaps)
+                    .map(|(i, h)| {
+                        let h = std::slice::from_ref(h);
+                        let live = count(h, &|p| p == P::Live);
+                        let young = count(h, &|p| matches!(p, P::Kept(at) if second - at < 10));
+                        let kept = kept_in(h);
+                        (i, holds(16 * MB, (live + kept) * MB, kept * MB, young * MB, live * MB, live as usize))
+                    })
+                    .collect();
+                let mut out = heaps_to_spend(&held, ((used - line) * MB + SPEND_PAST).min(SPEND_A_LOOK));
+                for heap in &out {
+                    for _ in 0..held[heap].lives {
+                        take(&mut heaps, &out).expect("room to move into");
+                        d.moved += 1;
+                    }
+                    d.given += 1;
+                }
+                out.sort_unstable();
+                for heap in out.into_iter().rev() {
+                    heaps.remove(heap as usize);
+                }
+            }
+            for _ in 0..25 {
+                let shown = count(&heaps, &|p| p == P::Live) as usize;
+                let nth = rnd(shown);
+                *heaps.iter_mut().flatten().filter(|p| **p == P::Live).nth(nth).unwrap() = P::Kept(second);
+                if take(&mut heaps, &[]).is_none() {
+                    heaps.push([P::Free; 16]);
+                    d.made += 1;
+                    take(&mut heaps, &[]).unwrap();
+                }
+            }
+            while count(&heaps, &|p| p == P::Free) < 250 {
+                let oldest = heaps.iter_mut().flatten().filter(|p| matches!(p, P::Kept(_))).min_by_key(|p| match p {
+                    P::Kept(at) => *at,
+                    _ => i64::MAX,
+                });
+                let Some(oldest) = oldest else { break };
+                *oldest = P::Free;
+            }
+        }
+        d.kept = kept_in(&heaps);
+        d
+    }
+
+    #[test]
+    fn the_logged_drive_keeps_its_detail_and_most_of_its_cache() {
+        // The rule before: detail goes and stays gone, much of a GB kept.
+        let old = drive(false, 10_561, 10_224);
+        println!("before: {old:?}");
+        assert!(old.most_stage == 2 && old.last_stage == 2 && old.kept > 900, "{old:?}");
+        let new = drive(true, 10_561, 10_224);
+        println!("cache first: {new:?}");
+        assert_eq!((new.most_stage, new.last_stage), (0, 0), "{new:?}");
+        assert!(new.most_used < 10_305, "never near the budget: {new:?}");
+        assert!(new.kept > 500, "{new:?}");
+        // What the others grew by and little more: no heap back for nothing,
+        // none made again, and less copied than given back.
+        assert!((18..=30).contains(&new.given) && new.made == 0, "{new:?}");
+        assert!(new.moved < new.given * 16 / 2, "{new:?}");
+    }
+
+    /// The same on other cards, from just under each one's small margin
+    /// (`LARP_VRAM_MARGIN_MB=small`): with a budget under 8 GB that is near the
+    /// budget already, and the cache went only from past it.
+    #[test]
+    fn with_the_small_margin_no_card_loses_detail_while_it_has_cache() {
+        for budget in [5_200u64, 7_100, 8_900, 15_000, 23_000] {
+            let begin = budget - (budget / 32).max(160) - 8;
+            let old = drive(false, budget, begin);
+            let new = drive(true, budget, begin);
+            println!("{budget}: before {old:?}, cache first {new:?}");
+            assert!(old.most_stage > 0 || budget > 8_900, "{budget}: {old:?}");
+            assert_eq!((new.most_stage, new.last_stage), (0, 0), "{budget}: {new:?}");
+            assert!(new.kept > 400, "{budget}: {new:?}");
+        }
+    }
+
+    /// With no variable set there is no packer, and the cache can give all the
+    /// same: the heaps are counted for it.
+    #[test]
+    fn the_cache_can_give_without_the_packer() {
+        if ["LARP_TEX_COMPACT", "LARP_CACHE_BEFORE_DETAIL", "LARP_KEPT_CEILING"].iter().any(|v| std::env::var_os(v).is_some()) {
+            return;
+        }
+        let _one = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        super::SPENT[super::spent::BARREN].store(0, super::Relaxed);
+        assert!(!super::packer_on() && super::heaps_counted());
+        assert!(super::can_give(200 << 20) && !super::can_give(100 << 20));
     }
 
     #[test]
@@ -3762,18 +5607,40 @@ pub(crate) fn packer_on() -> bool {
 /// leaves, each pool's heaps of their own size)
 /// once a second near the card's budget target while those heaps have enough
 /// unused space to consolidate. Opt-in until measured on more cards:
-/// `LARP_TEX_COMPACT=1`.
+/// `LARP_TEX_COMPACT=1`. The same thread spends the cache ([`Spender`]), with
+/// or without that ([`spends_cache`]).
 pub(crate) fn packer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if !packer_on() {
+        if !heaps_counted() {
             return;
         }
-        tracing::info!("texture packer: on, pooled textures placed best fit (LARP_TEX_COMPACT=1)");
-        let spawned = std::thread::Builder::new().name("larp texture packer".into()).spawn(|| {
+        let packs = packer_on();
+        if packs {
+            tracing::info!("texture packer: on, pooled textures placed best fit (LARP_TEX_COMPACT=1)");
+        } else {
+            tracing::info!("texture packer: off; its thread only spends the cache before detail (LARP_CACHE_BEFORE_DETAIL)");
+        }
+        let spawned = std::thread::Builder::new().name("larp texture packer".into()).spawn(move || {
             let mut said = ([0u64; 5], 0u64);
+            let mut spender = Spender::<Pools>::default();
+            let mut next_ms = [0, SPEND_IDLE_MS];
             for second in 1u64.. {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                // Within the second the spender alone, if the use is past its
+                // line, or over the budget at any time.
+                let from = std::time::Instant::now();
+                while let Some(left) = SPEND_IDLE_MS.checked_sub(from.elapsed().as_millis() as u64).filter(|&ms| ms > 0) {
+                    sleep_unless_over(next_ms.map(|ms| ms.min(left)));
+                    if from.elapsed().as_millis() as u64 >= SPEND_IDLE_MS {
+                        break;
+                    }
+                    if spends_cache()
+                        && let Some(figures) = crate::cardmem::figures_now()
+                        && figures.budget > 0
+                    {
+                        next_ms = spender.look(figures).next_ms;
+                    }
+                }
                 // As in Vodka's packer, check pressure before sampling heaps. 1.3.48: also
                 // under the target, once the heaps' free space passes the budget's reserve
                 // by a heap ([`packs_under_target`]): in the 1.3.47 drive the use never
@@ -3781,6 +5648,19 @@ pub(crate) fn packer() {
                 if let Some(figures) = crate::cardmem::figures()
                     && figures.budget > 0
                 {
+                    // 1.3.58: near the budget the cache is spent by whole heaps
+                    // before the texture pressure looks at detail.
+                    let first = spends_cache();
+                    let (figures, spending, on_the_way) = if first {
+                        let looked = spender.look(figures);
+                        next_ms = looked.next_ms;
+                        (looked.figures, looked.past, looked.on_the_way)
+                    } else {
+                        (figures, false, false)
+                    };
+                    if first && second % 10 == 0 {
+                        spend_said(figures);
+                    }
                     let at_target = figures.used >= figures.target();
                     let over = crate::cardmem::overbudget_reclaim_enabled() && crate::cardmem::is_over_budget(figures);
                     let (min_free, move_cap) = if over {
@@ -3790,11 +5670,17 @@ pub(crate) fn packer() {
                     } else {
                         (packs_under_target(figures.reserve()), 32 << 20)
                     };
-                    if crate::texheap::layer_bytes().is_some_and(|[heaps, taken]| heaps.saturating_sub(taken) > min_free) {
+                    if packs
+                        && !on_the_way
+                        && crate::texheap::layer_bytes().is_some_and(|[heaps, taken]| heaps.saturating_sub(taken) > min_free)
+                    {
                         // Over the target: first the heaps only the cache holds,
                         // as many as the use is past it.
-                        if at_target && !ceiling_fixed() {
-                            drain_kept_heaps(figures.used - figures.target());
+                        if at_target && !spending && !ceiling_fixed() {
+                            // (Not at once what lies between the target and the
+                            // line, over a GB where the small margin was given up.)
+                            let most = if first { SPEND_A_LOOK } else { u64::MAX };
+                            drain_kept_heaps((figures.used - figures.target()).min(most));
                         }
                         compact(move_cap, at_target);
                     }
@@ -3833,7 +5719,8 @@ fn packs_under_target(reserve: u64) -> u64 {
     reserve.saturating_add(crate::texheap::BLOCK)
 }
 
-/// Drops all unused kept mip textures immediately (used under over-budget pressure).
+/// Drops all unused kept mip textures immediately (at the title's frame reset, and past the
+/// budget: `crate::host` `reclaim_over_budget`).
 pub(crate) fn drain_kept_now() -> u64 {
     let frame = crate::frame::current();
     let started = crate::host::started();
@@ -5114,7 +7001,11 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let read = crate::host::host()
         .zip(hosted.made())
         .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
-    add(WAIT_US, began.elapsed().as_micros() as u64);
+    let waited = began.elapsed();
+    add(WAIT_US, waited.as_micros() as u64);
+    if crate::cpuline::on() {
+        crate::cpuline::parts::card_read(waited);
+    }
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
         return None;

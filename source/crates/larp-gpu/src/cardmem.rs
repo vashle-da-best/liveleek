@@ -128,6 +128,23 @@ pub fn ask(budget: Option<u64>) {
              (LARP_TRIM_V2=0, v1 trim)"
         );
     }
+    tracing::info!(
+        on = cache_before_detail(),
+        "card memory: near the budget the kept textures' heaps go back before texture detail is lowered \
+         (LARP_CACHE_BEFORE_DETAIL)"
+    );
+}
+
+/// Whether the kept textures, a cache, are spent before visible detail
+/// ([`Detail`], `crate::mips` `spend_kept`): `LARP_CACHE_BEFORE_DETAIL`, read
+/// once; off by default, the rule of before 1.3.58, until flights have shown
+/// it to be better (`1`/`on`/`true`/`yes` enables). The tests run with it.
+pub(crate) fn cache_before_detail() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var_os("LARP_CACHE_BEFORE_DETAIL");
+        parse_opt_in_switch(value.as_deref()) || cfg!(test) && value.is_none()
+    })
 }
 
 /// Whether the kept textures' trim asks for at most the reserve while within
@@ -197,7 +214,7 @@ pub(crate) fn overbudget_fg_recreate_enabled() -> bool {
 }
 
 /// An opt-in switch: on only for `1`, `on`, `true` or `yes` (trimmed, any case).
-fn parse_opt_in_switch(value: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn parse_opt_in_switch(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
         v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
     })
@@ -537,6 +554,14 @@ fn refresh_look(
     });
 }
 
+/// The use at the last look, 0 without one ([`last_used`]).
+static LAST_USED: AtomicU64 = AtomicU64::new(0);
+
+/// The card's memory in use at the last look any code made: asks nothing.
+pub(crate) fn last_used() -> u64 {
+    LAST_USED.load(Relaxed)
+}
+
 fn look_is_held(look: &Look, frame: u64) -> bool {
     look.at.is_some_and(|at| look.frame == frame && at.elapsed() < HELD)
 }
@@ -597,8 +622,12 @@ fn look() -> (Option<Figures>, u64) {
         (figures, heaps)
     });
     add(LOOKS, 1);
+    LAST_USED.store(l.figures.map_or(0, |f| f.used), Relaxed);
     if let Some(f) = l.figures {
         leave_small_margin(f);
+        if is_over_budget(f) && overbudget_reclaim_enabled() {
+            crate::mips::over_the_budget();
+        }
     }
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
@@ -619,6 +648,40 @@ fn look() -> (Option<Figures>, u64) {
 pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
+
+/// [`figures`] asked of the system now, not this frame's: after heaps went
+/// back to it.
+pub(crate) fn figures_now() -> Option<Figures> {
+    {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        write_revision(&LOOK_REVISION, || l.at = None);
+    }
+    figures()
+}
+
+/// The use from which the cache is spent by whole heaps (`crate::mips`
+/// `spend_kept`): [`SPEND_AHEAD`] under where [`near_budget`] begins, whatever
+/// the target is.
+///
+/// With a margin of 900 or 1,536 MB "near" is 0.6-1.3 GB past the target:
+/// in the fast drives of 22 December 2026 with those margins the use never
+/// came near and detail never went, so there heaps given back from the
+/// target on would cost copies and cache for nothing. With the small margin
+/// of a card with a budget under 8 GB the target lies past "near" (5,037 MB
+/// against 4,944 of 5,200): there the cache has to go before the target.
+pub(crate) fn spend_line(f: Figures) -> u64 {
+    spend_from(f.budget)
+}
+
+pub(crate) fn spend_from(budget: u64) -> u64 {
+    budget.saturating_sub(BUDGET_SAFETY + SPEND_AHEAD)
+}
+
+/// How far ahead of "near the budget" the cache begins to go: more than a
+/// look gives back at most (`crate::mips` `SPEND_A_LOOK`, 96 MB), so
+/// that a look is made before detail is asked about. Where the use grows it
+/// begins sooner, by what comes in a second (`crate::mips` `Growth`).
+const SPEND_AHEAD: u64 = 128 << 20;
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
@@ -715,6 +778,76 @@ fn auto_pressure_covers_12_gb_nvidia_cards() {
     assert_eq!(effective_pressure(PressureMode::On, false, false), Some(PressureMode::On));
 }
 
+/// What `LARP_VRAM_RESERVE_MB` asks Windows to keep of the card's memory for
+/// the title while it is in front ([`reservation`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// All that Windows lets a program reserve (unset, `auto`).
+    Auto,
+    /// Nothing, as before 1.3.58 (`0`, `off`).
+    Nothing,
+    /// At most this many MiB.
+    Mb(u64),
+}
+
+fn parse_keep(value: Option<&str>) -> Keep {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => Keep::Nothing,
+        Some(v) => v.parse().map_or(Keep::Auto, Keep::Mb),
+        None => Keep::Auto,
+    }
+}
+
+pub(crate) fn keep() -> Keep {
+    static KEEP: std::sync::OnceLock<Keep> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| parse_keep(std::env::var("LARP_VRAM_RESERVE_MB").ok().as_deref()))
+}
+
+/// The reservation to set with Windows, in bytes, or `None` to leave what
+/// is set: `available` is what Windows says the program may reserve and
+/// `reserved` what it has reserved (`DXGI_QUERY_VIDEO_MEMORY_INFO`).
+///
+/// Microsoft's "Residency" page: "Applications are encouraged to make a
+/// reservation" of the memory they cannot go without; it "never increases
+/// the budget higher than it would normally be", and "helps the OS kernel
+/// quickly minimize the impact of large memory pressure situations". Until
+/// 1.3.58 the layer reserved nothing, beside other programs that held 2 GB
+/// of the card (22 December 2026). A title at this size cannot run on what
+/// Windows lets it reserve, so all of that is asked for; it is only raised,
+/// never taken back, in a run.
+pub(crate) fn reservation(keep: Keep, available: u64, reserved: u64) -> Option<u64> {
+    let target = match keep {
+        Keep::Nothing => return None,
+        Keep::Auto => available,
+        Keep::Mb(mb) => mb.saturating_mul(1 << 20).min(available),
+    };
+    (target > reserved).then_some(target)
+}
+
+#[test]
+fn the_reservation_is_what_windows_allows_and_only_rises() {
+    const MB: u64 = 1 << 20;
+    assert_eq!(parse_keep(None), Keep::Auto);
+    assert_eq!(parse_keep(Some("auto")), Keep::Auto);
+    assert_eq!(parse_keep(Some(" 0 ")), Keep::Nothing);
+    assert_eq!(parse_keep(Some("off")), Keep::Nothing);
+    assert_eq!(parse_keep(Some("4096")), Keep::Mb(4096));
+    // All that may be reserved, once.
+    assert_eq!(reservation(Keep::Auto, 6000 * MB, 0), Some(6000 * MB));
+    assert_eq!(reservation(Keep::Auto, 6000 * MB, 6000 * MB), None);
+    // In the background Windows allows less: what is set is left.
+    assert_eq!(reservation(Keep::Auto, 2000 * MB, 6000 * MB), None);
+    // Windows counting what is left to reserve instead of the whole: no
+    // second, smaller reservation follows the first.
+    assert_eq!(reservation(Keep::Auto, 0, 6000 * MB), None);
+    // A number is a ceiling under what Windows allows.
+    assert_eq!(reservation(Keep::Mb(4096), 6000 * MB, 0), Some(4096 * MB));
+    assert_eq!(reservation(Keep::Mb(8192), 6000 * MB, 0), Some(6000 * MB));
+    assert_eq!(reservation(Keep::Mb(u64::MAX), 6000 * MB, 0), Some(6000 * MB));
+    assert_eq!(reservation(Keep::Nothing, 6000 * MB, 0), None);
+    assert_eq!(reservation(Keep::Auto, 0, 0), None);
+}
+
 fn pressure_mode() -> PressureMode {
     static MODE: std::sync::OnceLock<PressureMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
@@ -749,24 +882,27 @@ const CARD_ESCALATE: Duration = Duration::from_secs(10);
 const CARD_EXIT: Duration = Duration::from_secs(30);
 /// Over the target with the kept textures used up this long: stage 1.
 const CARD_NEAR: Duration = Duration::from_secs(3);
+/// [`CARD_EXIT`] while the cache has room to give ([`CacheGate`]).
+const CARD_EXIT_ROOMY: Duration = Duration::from_secs(5);
 /// The kept textures' bytes at or under which they count as used up.
-const KEPT_SPENT: u64 = 128 << 20;
+pub(crate) const KEPT_SPENT: u64 = 128 << 20;
 
 impl CardPressure {
     #[cfg(test)]
     fn observe(&mut self, now: Instant, over_budget: bool, under_target: bool) {
-        self.observe_near(now, over_budget, under_target, false);
+        self.observe_near(now, over_budget, under_target, false, CARD_EXIT);
     }
 
     /// [`CardPressure::observe`] with `spent`: over the target with the kept
-    /// textures used up, which takes stage 0 to 1 after [`CARD_NEAR`].
-    fn observe_near(&mut self, now: Instant, over_budget: bool, under_target: bool, spent: bool) {
+    /// textures used up, which takes stage 0 to 1 after [`CARD_NEAR`]; and
+    /// how long under the target takes a stage back (`exit`).
+    fn observe_near(&mut self, now: Instant, over_budget: bool, under_target: bool, spent: bool, exit: Duration) {
         let (rising, delay) = if over_budget && self.stage < 2 {
             (true, if self.stage == 0 { CARD_ENTER } else { CARD_ESCALATE })
         } else if spent && self.stage == 0 {
             (true, CARD_NEAR)
         } else if under_target && self.stage > 0 {
-            (false, CARD_EXIT)
+            (false, exit)
         } else {
             self.rising = None;
             self.since = None;
@@ -878,13 +1014,21 @@ struct Squeeze {
 const SQUEEZE_ENTER: Duration = Duration::from_secs(5);
 const SQUEEZE_STEP: Duration = Duration::from_secs(15);
 const SQUEEZE_EXIT: Duration = Duration::from_secs(45);
+/// [`SQUEEZE_EXIT`] while the cache has room to give ([`CacheGate`]).
+const SQUEEZE_EXIT_ROOMY: Duration = Duration::from_secs(10);
 
 impl Squeeze {
+    #[cfg(test)]
     fn observe(&mut self, now: Instant, pressed: bool, under_target: bool, most: u8) {
+        self.observe_exit(now, pressed, under_target, most, SQUEEZE_EXIT);
+    }
+
+    /// `exit`: how long under the target takes a level back.
+    fn observe_exit(&mut self, now: Instant, pressed: bool, under_target: bool, most: u8, exit: Duration) {
         let (rising, delay) = if pressed && self.level < most {
             (true, if self.level == 0 { SQUEEZE_ENTER } else { SQUEEZE_STEP })
         } else if under_target && self.level > 0 {
-            (false, SQUEEZE_EXIT)
+            (false, exit)
         } else {
             self.rising = None;
             self.since = None;
@@ -899,6 +1043,91 @@ impl Squeeze {
             self.level = if rising { self.level + 1 } else { self.level - 1 };
             self.since = Some(now);
         }
+    }
+}
+
+/// How long the use may stay near the budget with the cache giving: past it
+/// what the cache gives does not hold the use, and detail goes too.
+const CACHE_HOLDS: Duration = Duration::from_secs(10);
+/// The kept textures' bytes from which detail comes back at the short waits:
+/// four times [`KEPT_SPENT`], so what comes back is paid from the cache and
+/// does not take it straight to where detail goes again.
+const CACHE_ROOMY: u64 = 4 * KEPT_SPENT;
+/// How long after the cache did not hold the use the long waits stand, the
+/// first time; each time detail came back and the use then beat the cache
+/// again, twice as long as before, up to [`CACHE_DOUBTED_MOST`]. (Else
+/// detail comes and goes every 75 s for as long as a place asks too much:
+/// 10 s near, 60 of doubt, 5 to come back.)
+const CACHE_DOUBTED: Duration = Duration::from_secs(60);
+const CACHE_DOUBTED_MOST: Duration = Duration::from_secs(16 * 60);
+
+/// The cache goes before detail (1.3.58, [`cache_before_detail`]).
+///
+/// On 11 fast drives of 11 stage 1, often 2, came on with the use at
+/// 10,317-10,387 MB of a budget of 10,539-10,570, while 1.8-2.2 GB of the
+/// streamed textures were kept ones nothing showed: [`CardPressure`] asked
+/// only how near the budget the use was. Microsoft ("Residency") has a
+/// program under pressure destroy unused objects, and names heaps as the
+/// unit of residency; a texture the player sees is not unused.
+#[derive(Default)]
+struct CacheGate {
+    near_since: Option<Instant>,
+    /// When the cache last did not hold the use.
+    failed: Option<Instant>,
+    /// How long that is held against it; `None`: [`CACHE_DOUBTED`].
+    doubt: Option<Duration>,
+}
+
+impl CacheGate {
+    /// From whether the use is `near` the budget, `over` it or `under` the
+    /// target, the `kept` bytes and whether the cache can give (`gives`,
+    /// `crate::mips::kept_can_give`): whether detail is to go, whether it may
+    /// come back, and whether at the short waits.
+    fn look(&mut self, now: Instant, near: bool, over: bool, under: bool, kept: u64, gives: bool) -> (bool, bool, bool) {
+        self.near_since = near.then(|| self.near_since.unwrap_or(now));
+        let held = self.near_since.is_some_and(|at| now.saturating_duration_since(at) >= CACHE_HOLDS);
+        let press = over || (near && (!gives || held));
+        let mut doubt = self.doubt.unwrap_or(CACHE_DOUBTED);
+        let since = self.failed.map(|at| now.saturating_duration_since(at));
+        if press {
+            // Trusted again and failed again: longer this time, unless it held
+            // for as long as it had been doubted.
+            if let Some(since) = since.filter(|&s| s >= doubt) {
+                doubt = if since < doubt * 2 + CACHE_HOLDS { (doubt * 2).min(CACHE_DOUBTED_MOST) } else { CACHE_DOUBTED };
+            }
+            (self.failed, self.doubt) = (Some(now), Some(doubt));
+        }
+        let trusted = !press && since.is_none_or(|since| since >= doubt);
+        let roomy = trusted && !near && gives && kept >= CACHE_ROOMY;
+        (press, under || roomy, roomy)
+    }
+}
+
+/// The texture pressure's stage and the squeeze's level, by the card's use.
+#[derive(Default)]
+pub(crate) struct Detail {
+    card: CardPressure,
+    squeeze: Squeeze,
+    gate: CacheGate,
+}
+
+impl Detail {
+    /// The stage at figures `f` with `kept` bytes of kept textures; `cache`:
+    /// whether they can give, `None` for the rule that does not ask
+    /// (`LARP_CACHE_BEFORE_DETAIL=0`).
+    pub(crate) fn look(&mut self, now: Instant, f: Figures, kept: u64, cache: Option<bool>, squeeze: bool) -> u8 {
+        let (near, under) = (near_budget(f), f.used <= f.target());
+        let spent = !under && kept <= KEPT_SPENT;
+        let (press, clear, quick) = match cache {
+            Some(gives) => self.gate.look(now, near, is_over_budget(f), under, kept, gives),
+            None => (near, under, false),
+        };
+        let [card_exit, squeeze_exit] = if quick { [CARD_EXIT_ROOMY, SQUEEZE_EXIT_ROOMY] } else { [CARD_EXIT, SQUEEZE_EXIT] };
+        self.card.observe_near(now, press, clear, spent, card_exit);
+        if squeeze {
+            self.squeeze.observe_exit(now, self.card.stage >= 2 && press, clear, crate::pager::SQUEEZE_MOST, squeeze_exit);
+        }
+        self.card.stage
     }
 }
 
@@ -925,23 +1154,15 @@ pub(crate) fn stream_pressure_tick() {
         return;
     };
     let stage = if mode == PressureMode::On {
-        static CARD: std::sync::LazyLock<Mutex<CardPressure>> =
-            std::sync::LazyLock::new(|| Mutex::new(CardPressure::default()));
-        let Ok(mut card) = CARD.try_lock() else { return };
-        let spent = f.used > f.target() && crate::mips::kept_bytes_seen() <= KEPT_SPENT;
-        let now = Instant::now();
-        card.observe_near(now, near_budget(f), f.used <= f.target(), spent);
-        if squeeze_on() {
-            static SQUEEZE: std::sync::LazyLock<Mutex<Squeeze>> = std::sync::LazyLock::new(|| Mutex::new(Squeeze::default()));
-            if let Ok(mut sq) = SQUEEZE.try_lock() {
-                let before = sq.level;
-                sq.observe(now, card.stage >= 2 && near_budget(f), f.used <= f.target(), crate::pager::SQUEEZE_MOST);
-                if sq.level != before {
-                    crate::pager::squeeze(sq.level, f);
-                }
-            }
+        static DETAIL: std::sync::LazyLock<Mutex<Detail>> = std::sync::LazyLock::new(|| Mutex::new(Detail::default()));
+        let Ok(mut detail) = DETAIL.try_lock() else { return };
+        let before = detail.squeeze.level;
+        let cache = cache_before_detail().then(crate::mips::kept_can_give);
+        let stage = detail.look(Instant::now(), f, crate::mips::kept_bytes_seen(), cache, squeeze_on());
+        if detail.squeeze.level != before {
+            crate::pager::squeeze(detail.squeeze.level, f);
         }
-        card.stage
+        stage
     } else {
         static PRESSURE: std::sync::LazyLock<Mutex<StreamPressure>> =
             std::sync::LazyLock::new(|| Mutex::new(StreamPressure::default()));
@@ -955,6 +1176,8 @@ pub(crate) fn stream_pressure_tick() {
             used_mb = f.used >> 20,
             budget_mb = f.budget >> 20,
             target_mb = f.target() >> 20,
+            kept_mb = crate::mips::kept_bytes_seen() >> 20,
+            cache_can_give = crate::mips::kept_can_give(),
             "card memory: texture detail under memory pressure (stage 1: middle distances one level coarser; 2: nearest too)"
         );
     }
@@ -1062,30 +1285,146 @@ mod stream_pressure_tests {
         let t = Instant::now();
         let mut c = CardPressure::default();
         // Over the target with kept textures left: nothing.
-        c.observe_near(t, false, false, false);
-        c.observe_near(t + CARD_NEAR * 4, false, false, false);
+        c.observe_near(t, false, false, false, CARD_EXIT);
+        c.observe_near(t + CARD_NEAR * 4, false, false, false, CARD_EXIT);
         assert_eq!(c.stage, 0);
         // Spent: stage 1 after CARD_NEAR, held there (stage 2 needs the budget).
         let s = t + CARD_NEAR * 5;
-        c.observe_near(s, false, false, true);
-        c.observe_near(s + CARD_NEAR / 2, false, false, true);
+        c.observe_near(s, false, false, true, CARD_EXIT);
+        c.observe_near(s + CARD_NEAR / 2, false, false, true, CARD_EXIT);
         assert_eq!(c.stage, 0);
-        c.observe_near(s + CARD_NEAR, false, false, true);
+        c.observe_near(s + CARD_NEAR, false, false, true, CARD_EXIT);
         assert_eq!(c.stage, 1);
-        c.observe_near(s + CARD_NEAR * 20, false, false, true);
+        c.observe_near(s + CARD_NEAR * 20, false, false, true, CARD_EXIT);
         assert_eq!(c.stage, 1);
         // Over the budget from there: stage 2 after CARD_ESCALATE.
         let o = s + CARD_NEAR * 21;
-        c.observe_near(o, true, false, true);
-        c.observe_near(o + CARD_ESCALATE, true, false, true);
+        c.observe_near(o, true, false, true, CARD_EXIT);
+        c.observe_near(o + CARD_ESCALATE, true, false, true, CARD_EXIT);
         assert_eq!(c.stage, 2);
         // Back under the target: one stage a CARD_EXIT.
         let u = o + CARD_ESCALATE * 2;
-        c.observe_near(u, false, true, false);
-        c.observe_near(u + CARD_EXIT, false, true, false);
+        c.observe_near(u, false, true, false, CARD_EXIT);
+        c.observe_near(u + CARD_EXIT, false, true, false, CARD_EXIT);
         assert_eq!(c.stage, 1);
-        c.observe_near(u + CARD_EXIT * 2, false, true, false);
+        c.observe_near(u + CARD_EXIT * 2, false, true, false, CARD_EXIT);
         assert_eq!(c.stage, 0);
+    }
+
+    /// The drives' budget, in MB, where "near" starts at 10,306. (With no
+    /// variable and no host the target is a sixteenth under it: 9,901.)
+    fn drive(used: u64) -> Figures {
+        Figures { budget: 10_561 << 20, system: 10_561 << 20, used: used << 20, small: true }
+    }
+
+    #[test]
+    fn detail_waits_for_the_cache_and_not_for_ever() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        assert!(near_budget(drive(10_317)) && !near_budget(drive(10_300)));
+        let kept = 1890 << 20;
+        // The rule before: 1.9 GB kept, and stage 1 after a second.
+        let mut old = Detail::default();
+        old.look(t, drive(10_317), kept, None, true);
+        assert_eq!(old.look(t + s(1), drive(10_317), kept, None, true), 1);
+        // The cache gives and the use falls in time: nothing.
+        let mut d = Detail::default();
+        for at in 0..9 {
+            assert_eq!(d.look(t + s(at), drive(10_387), kept, Some(true), true), 0, "{at} s");
+        }
+        assert_eq!(d.look(t + s(9), drive(10_230), kept, Some(true), true), 0);
+        // It gives, but the use does not come down: detail goes after all.
+        for at in 20..=30 {
+            assert_eq!(d.look(t + s(at), drive(10_387), kept, Some(true), true), 0, "{at} s");
+        }
+        assert_eq!(d.look(t + s(31), drive(10_387), kept, Some(true), true), 1);
+        // It cannot give, or the use is over the budget: as before.
+        for (used, gives) in [(10_387, false), (10_600, true)] {
+            let mut d = Detail::default();
+            d.look(t, drive(used), kept, Some(gives), true);
+            assert_eq!(d.look(t + s(1), drive(used), kept, Some(gives), true), 1);
+            assert_eq!(d.look(t + s(10), drive(used), kept, Some(gives), true), 1);
+            assert_eq!(d.look(t + s(11), drive(used), kept, Some(gives), true), 2);
+        }
+    }
+
+    #[test]
+    fn detail_comes_back_soon_with_a_full_cache_but_does_not_flap() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let pressed = || {
+            let mut d = Detail::default();
+            d.look(t, drive(10_600), 0, Some(false), true);
+            assert_eq!(d.look(t + s(1), drive(10_600), 0, Some(false), true), 1);
+            d
+        };
+        // Just after: the long wait, and only under the target.
+        let mut d = pressed();
+        d.look(t + s(2), drive(9_900), 1 << 30, Some(true), true);
+        assert_eq!(d.look(t + s(31), drive(9_900), 1 << 30, Some(true), true), 1);
+        assert_eq!(d.look(t + s(32), drive(9_900), 1 << 30, Some(true), true), 0);
+        // Between the target and near the budget the rule before held it for
+        // good; with a cache that can pay, back 5 s after the minute of doubt.
+        let mut d = pressed();
+        for at in 2..66 {
+            assert_eq!(d.look(t + s(at), drive(10_260), 1 << 30, Some(true), true), 1, "{at} s");
+        }
+        assert_eq!(d.look(t + s(66), drive(10_260), 1 << 30, Some(true), true), 0);
+        // A cache not grown back does not bring it.
+        let mut d = pressed();
+        d.look(t + s(100), drive(10_260), 300 << 20, Some(true), true);
+        assert_eq!(d.look(t + s(200), drive(10_260), 300 << 20, Some(true), true), 1);
+    }
+
+    /// A place that asks for more than the cache can give for ten minutes:
+    /// detail that comes back is taken again 15 s later. It may come back
+    /// three times, not every 75 s; and after a long calm it is as at first.
+    #[test]
+    fn detail_does_not_come_and_go_all_the_time_where_the_cache_cannot_hold_the_use() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut d = Detail::default();
+        let (mut stage, mut returns, mut full_since) = (0, 0, Some(0));
+        for at in 0..600 {
+            // With full detail 10 s later near the budget, else clear of it.
+            let near = full_since.is_some_and(|from| at >= from + 5);
+            let now = d.look(t + s(at), drive(if near { 10_387 } else { 10_260 }), 1 << 30, Some(true), true);
+            if now == 0 && stage > 0 {
+                returns += 1;
+                full_since = Some(at);
+            } else if now > 0 {
+                full_since = None;
+            }
+            stage = now;
+        }
+        assert!((1..=3).contains(&returns), "{returns} times back in 10 minutes");
+        // An hour later: the first wait again.
+        for at in 0..30 {
+            d.look(t + s(4200 + at), drive(10_387), 1 << 30, Some(true), true);
+        }
+        let back = (4231..4400).find(|&at| d.look(t + s(at), drive(10_260), 1 << 30, Some(true), true) == 0);
+        assert!(back.is_some_and(|at| at < 4300), "{back:?}");
+    }
+
+    /// Where the cache begins to go, by card: always before "near the budget",
+    /// by more than a look gives; and with the small margin of a card of 6 or
+    /// 8 GB, where "near" comes before the target, that is under the target.
+    #[test]
+    fn the_cache_goes_before_near_the_budget_on_every_card() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(spend_from(mb(10_561)), mb(10_177));
+        for budget in [5_200, 7_100, 8_900, 10_561, 15_000, 23_000].map(mb) {
+            let from = spend_from(budget);
+            let f = |used: u64| Figures { budget, system: budget, used, small: true };
+            assert!(!near_budget(f(from + mb(96))), "a look's most before near: {}", budget >> 20);
+            assert!(near_budget(f(from + SPEND_AHEAD + 1)), "{}", budget >> 20);
+        }
+        for budget in [5_200, 7_100].map(mb) {
+            let target = budget - small_margin_for(budget);
+            assert!(near_budget(Figures { budget, system: budget, used: target, small: true }));
+            assert!(spend_from(budget) < target);
+        }
+        assert_eq!(spend_from(0), 0);
     }
 
     #[test]

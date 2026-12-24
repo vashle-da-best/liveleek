@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -70,6 +70,103 @@ fn library_on() -> bool {
         }
         on
     })
+}
+
+/// `LARP_PIPELINE_LIBRARY_COMPACT`: `0` or `off` keeps a library file as it
+/// is however many of its pipelines no run names any more ([`rebuild_due`]).
+fn compact_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| library_switch(std::env::var("LARP_PIPELINE_LIBRARY_COMPACT").ok().as_deref()))
+}
+
+/// `LARP_PIPELINE_LIBRARY_REOPEN`: `0` or `off` keeps the library object a
+/// run began with, and with it every pipeline stored in it since
+/// ([`Domain::reopen`]).
+fn reopen_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| library_switch(std::env::var("LARP_PIPELINE_LIBRARY_REOPEN").ok().as_deref()))
+}
+
+/// A library file of fewer pipelines than this is never rebuilt.
+#[cfg(not(test))]
+const COMPACT_MIN: usize = 4096;
+#[cfg(test)]
+const COMPACT_MIN: usize = 16;
+/// Pipelines no run names allowed past twice the named ones before a rebuild.
+#[cfg(not(test))]
+const COMPACT_SLACK: usize = 2048;
+#[cfg(test)]
+const COMPACT_SLACK: usize = 4;
+/// Stored pipelines after which a flush opens the library again.
+#[cfg(not(test))]
+const REOPEN_MIN: u64 = 1024;
+#[cfg(test)]
+const REOPEN_MIN: u64 = 8;
+/// Stored pipelines after which a flush is asked for while many are made.
+#[cfg(not(test))]
+const REOPEN_EVERY: u64 = 16384;
+#[cfg(test)]
+const REOPEN_EVERY: u64 = u64::MAX;
+/// No flush is asked for while many are made past this file size: each one
+/// writes the whole library.
+const BULK_FLUSH_MAX_FILE: u64 = 2 << 30;
+
+/// Whether a library file holds so many pipelines no run names any more
+/// that it is built again from the named ones: `stored` in the file against
+/// the `named` ones of the last whole warm-up. A D3D12 pipeline library has
+/// no call that removes a pipeline and `StorePipeline` does not overwrite
+/// (Microsoft's `ID3D12PipelineLibrary` reference), so the one way to drop
+/// them is a new library. Measured on 1.3.55: 524,486 stored, 87,545 named,
+/// a 9.07 GB file that took 23 s to open and 16 s to write at each exit.
+pub(super) fn rebuild_due(stored: usize, named: usize) -> bool {
+    stored >= COMPACT_MIN && stored > named.saturating_mul(2).saturating_add(COMPACT_SLACK)
+}
+
+/// Set once the start's warm-up has named every pipeline it knows
+/// ([`warm_up_over`]).
+static WARM_OVER: AtomicBool = AtomicBool::new(false);
+
+/// How many graphics pipelines the warm-up knows of are left to be made later
+/// (`LARP_WARM=used`, `super::make::warm`): neither named nor made yet. They
+/// count as named where a file is marked for a rebuild ([`Domain::mark_if_stale`]),
+/// and a rebuild keeps its source until there are none ([`Domain::source_path`]).
+static DEFERRED_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Stored since the library was opened, from which a flush opens it again once a
+/// world can be near: that holds the gate through the write and the opening,
+/// 4.5 to 4.9 s for a file of 2 GB on 23 December 2026 against 1.2 to 1.5 s for
+/// the serialization alone, and no pipeline is loaded or stored meanwhile. The
+/// price of leaving it is their memory, some 360 MB at 44 KB each.
+const REOPEN_NEAR_WORLD: u64 = 8 * REOPEN_MIN;
+
+/// Whether a flush opens the library again ([`Domain::reopen`]).
+fn reopens(stored_since: u64, world_near: bool) -> bool {
+    stored_since >= if world_near { REOPEN_NEAR_WORLD } else { REOPEN_MIN }
+}
+
+/// Opens a library file, for a second again while another program (a scanner,
+/// a backup) has it to itself.
+fn open_patiently(path: &Path) -> io::Result<MappedFile> {
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    let mut tries = 10;
+    loop {
+        match MappedFile::open(path) {
+            Err(e) if tries > 0 && matches!(e.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)) => {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            opened => return opened,
+        }
+    }
+}
+
+/// Whether D3D12 refused a library for what it is (another driver, card or
+/// runtime, or no library at all), and not for want of memory or the like,
+/// which the next start may have.
+fn refused_for_good(code: HRESULT) -> bool {
+    [D3D12_ERROR_DRIVER_VERSION_MISMATCH, D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_INVALID_REDIST, E_INVALIDARG]
+        .contains(&code)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,24 +490,63 @@ pub(super) fn compute_warm_stamp(
     Some(*h.finalize().as_bytes())
 }
 
+/// What the layer itself reads that gives pipelines blobs of other names, and whether it is
+/// away from its default now. Without it in the stamp, a start that turns `LARP_TRIM_OUTPUTS` on
+/// passed over the warm ones as made (80,707 on 24 December 2026) and they were made in play.
+const NAMED_BY: [(&str, fn() -> bool); 4] = [
+    ("LARP_TRIM_OUTPUTS", super::host::trim_outputs),
+    ("LARP_ROOT_STATIC_CBV", || !super::host::root_static_cbv_enabled()),
+    ("LARP_ROOT_DENY_FLAGS", || !super::host::root_deny_flags_enabled()),
+    // No switch: this start had a static sampler refused, and names every blob with one for
+    // itself. The keys of earlier starts are of other names then.
+    ("this run's sampler places", super::samplers::all_run_own),
+];
+
+/// `translator` with `name` in it if that is `changed` from its default; a default leaves the
+/// stamp as it was.
+pub(super) fn stamp_with(name: &str, translator: [u8; 32], changed: bool) -> [u8; 32] {
+    if !changed {
+        return translator;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(name.as_bytes());
+    h.update(&translator);
+    *h.finalize().as_bytes()
+}
+
+/// The layer's own sources a blob's name follows from; `super::blobs::name` itself is not among
+/// them (change `VICPLIB1-WARM-STAMP-v1` with it).
+fn naming_sources() -> impl Iterator<Item = &'static str> {
+    [
+        include_str!("host.rs"),
+        include_str!("make.rs"),
+        include_str!("samplers.rs"),
+        include_str!("../shader_replace.rs"),
+    ]
+    .into_iter()
+    // The rectangles' geometry stage: made by the translator's crate, outside its translations.
+    .chain(larp_shader::aux_sources().iter().filter(|(name, _)| *name == "emit/rect.rs").map(|(_, source)| *source))
+}
+
 fn current_warm_stamp(device: Option<&ID3D12Device>) -> Option<[u8; 32]> {
     let host = HostStamp::from_global_or_device(device)?;
     static PIPELINES: OnceLock<[u8; 32]> = OnceLock::new();
     let translator = PIPELINES.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
         hash.update(&super::pack::translator_stamp());
-        for source in [include_str!("host.rs"), include_str!("make.rs")] {
+        for source in naming_sources() {
             super::pack::hash_source(&mut hash, source);
         }
         *hash.finalize().as_bytes()
     });
+    let translator = NAMED_BY.iter().fold(*translator, |stamp, (name, changed)| stamp_with(name, stamp, changed()));
     let replace = crate::shader_replace::fingerprint();
     let leave_out = std::env::var("LARP_LEAVE_OUT").unwrap_or_default();
     let amd_glass_prepass =
         std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
     let skip_pipelines = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
     compute_warm_stamp(
-        Some(*translator),
+        Some(translator),
         replace,
         host,
         &leave_out,
@@ -593,6 +729,11 @@ impl Serialization {
 struct LoadedMapping {
     mapping: MappedFile,
     d3d_end: usize,
+    /// The file is a rebuild's source, not the run's library ([`rebuild_due`]).
+    rebuild: bool,
+    /// The source of a rebuild an earlier run began and did not end
+    /// ([`Domain::source_path`]); this file is the library so far.
+    source: Option<Box<LoadedMapping>>,
 }
 
 impl LoadedMapping {
@@ -605,12 +746,18 @@ enum PrewarmState {
     Unloaded,
     NoFile,
     NeedsRebuild,
+    /// There is a file and it cannot be read now: the run goes without a
+    /// library (each pipeline by its own file) and leaves it to the next one.
+    Unreadable,
     Mapped(LoadedMapping),
 }
 
 struct LiveLibrary {
     lib1: Option<ID3D12PipelineLibrary1>,
     lib: ID3D12PipelineLibrary,
+    /// The library's device: a flush opens the library again from the file
+    /// it wrote ([`Domain::reopen`]).
+    device1: ID3D12Device1,
     // Declared last so `lib1` and `lib` are released BEFORE `_mapping` unmaps.
     _mapping: Option<MappedFile>,
 }
@@ -635,7 +782,26 @@ pub(super) struct Domain {
     has_warm_keys: AtomicBool,
     dirty: AtomicBool,
     prewarm: Mutex<PrewarmState>,
-    live: OnceLock<Option<LiveLibrary>>,
+    /// The run's library. Replaced under `serialize_gate` held for writing
+    /// ([`Domain::reopen`]); read with the gate held ([`Domain::live`]).
+    live: RwLock<Option<Arc<LiveLibrary>>>,
+    opened: OnceLock<()>,
+    /// A rebuild's source: the library of the file found, read only. Its
+    /// pipelines move into `live` as the run names them, and what no one
+    /// named is left behind when `live` is written ([`rebuild_due`]).
+    source: RwLock<Option<Arc<LiveLibrary>>>,
+    source_names: RwLock<HashSet<[u8; 16]>>,
+    rebuilding: AtomicBool,
+    /// The rebuild's source is still the library's own file, which no flush
+    /// has replaced.
+    source_in_place: AtomicBool,
+    /// The stored pipelines this run named (not kept during a rebuild,
+    /// where `stored_names` is that set).
+    touched: Mutex<HashSet<[u8; 16]>>,
+    /// Pipelines stored since `live` was made or last opened again.
+    stored_since_open: AtomicU64,
+    /// The bytes of the file `live` is mapped from (0: none).
+    mapped_len: AtomicU64,
     write_lock: Mutex<()>,
     write_seq: AtomicU64,
     pending_deletes: Mutex<Vec<PathBuf>>,
@@ -644,7 +810,8 @@ pub(super) struct Domain {
 impl Drop for Domain {
     fn drop(&mut self) {
         // Drop live COM objects and their file mapping before removing `.old` files.
-        let _ = self.live.take();
+        *self.live.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.source.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         *self.prewarm.get_mut().unwrap_or_else(|e| e.into_inner()) = PrewarmState::Unloaded;
         let deletes = std::mem::take(
             self.pending_deletes
@@ -679,7 +846,15 @@ impl Domain {
             has_warm_keys: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             prewarm: Mutex::new(PrewarmState::Unloaded),
-            live: OnceLock::new(),
+            live: RwLock::new(None),
+            opened: OnceLock::new(),
+            source: RwLock::new(None),
+            source_names: RwLock::new(HashSet::new()),
+            rebuilding: AtomicBool::new(false),
+            source_in_place: AtomicBool::new(false),
+            touched: Mutex::new(HashSet::new()),
+            stored_since_open: AtomicU64::new(0),
+            mapped_len: AtomicU64::new(0),
             write_lock: Mutex::new(()),
             write_seq: AtomicU64::new(0),
             pending_deletes: Mutex::new(Vec::new()),
@@ -714,10 +889,41 @@ impl Domain {
         };
         cleanup_stale_temps(dir, self.file_name);
         let path = dir.join(self.file_name);
-        let mapping = match MappedFile::open(&path) {
+        let source_path = self.source_path(dir);
+        if source_path.exists() {
+            if !path.exists() {
+                // A run ended between the two renames of a rebuild's first flush.
+                let _ = std::fs::rename(&source_path, &path);
+            } else if !self.marker(dir).exists() {
+                // The rebuild it was kept for is whole.
+                let _ = std::fs::remove_file(&source_path);
+            }
+        }
+        // A rebuild's library so far that is damaged: its source still has what
+        // it was made from.
+        let put_source_back = || {
+            source_path.exists()
+                && std::fs::remove_file(&path).is_ok()
+                && std::fs::rename(&source_path, &path).is_ok()
+        };
+        let mapping = match open_patiently(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *prewarm = PrewarmState::NoFile;
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!(
+                    domain = self.kind_name,
+                    path = %path.display(),
+                    error = %e,
+                    "pipeline library: failed to map existing file, rebuilding"
+                );
+                if put_source_back() {
+                    self.load_file_into_prewarm(prewarm, device);
+                    return;
+                }
+                *prewarm = PrewarmState::NeedsRebuild;
                 return;
             }
             Err(e) => {
@@ -725,9 +931,9 @@ impl Domain {
                     domain = self.kind_name,
                     path = %path.display(),
                     error = %e,
-                    "pipeline library: failed to map existing file, rebuilding"
+                    "pipeline library: the file cannot be opened now; this run goes without it and leaves it as it is"
                 );
-                *prewarm = PrewarmState::NeedsRebuild;
+                *prewarm = PrewarmState::Unreadable;
                 return;
             }
         };
@@ -741,21 +947,58 @@ impl Domain {
                     "pipeline library: corrupt or truncated file, rebuilding"
                 );
                 drop(mapping);
+                if put_source_back() {
+                    self.load_file_into_prewarm(prewarm, device);
+                    return;
+                }
                 *prewarm = PrewarmState::NeedsRebuild;
                 return;
             }
         };
-        {
-            let mut stored = self.stored_names.write().unwrap_or_else(|e| e.into_inner());
-            stored.clear();
-            stored.extend(decoded.stored_names.iter().copied());
-        }
         let warm_stamp = self.effective_warm_stamp(device);
+        let source = self.load_source(dir, &source_path);
+        // A rebuild is asked for by the last run's mark alone
+        // ([`Domain::mark_if_stale`]). The file's own counts do not tell: its
+        // warm keys are those of the pipelines the last run named, which with
+        // `LARP_WARM=used` can be the drawn ones only (some 6,800 of 90,000 after
+        // a change of the stamp), and a rebuild from them loses the rest. None
+        // begins beside a source that could not be opened this time: it would
+        // take its place.
+        let rebuild = source.is_none()
+            && !source_path.exists()
+            && compact_on()
+            && decoded.stored_names.len() >= COMPACT_MIN
+            && self.marker(dir).exists();
+        self.rebuilding.store(rebuild || source.is_some(), Ordering::Release);
+        self.source_in_place.store(rebuild, Ordering::Release);
+        {
+            // During a rebuild the file's names are the source's: the run's
+            // own library starts empty. (One that goes on has both files, and
+            // the source's names from [`Domain::load_source`].)
+            let mut names = if rebuild { &self.source_names } else { &self.stored_names }
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            names.clear();
+            names.extend(decoded.stored_names.iter().copied());
+        }
+        if rebuild {
+            self.stored_names.write().unwrap_or_else(|e| e.into_inner()).clear();
+            tracing::info!(
+                domain = self.kind_name,
+                stored = decoded.stored_names.len(),
+                named_last = decoded.warm_keys.len(),
+                bytes = mapping.len,
+                "pipeline library: rebuilding from the pipelines this run names; the rest are left behind (LARP_PIPELINE_LIBRARY_COMPACT=0 keeps the file as it is)"
+            );
+        }
         if self.is_graphics {
             let mut warm = self.warm_keys.write().unwrap_or_else(|e| e.into_inner());
             warm.clear();
             if let Some(expected_stamp) = warm_stamp {
-                if decoded.header.warm_stamp == expected_stamp {
+                // A rebuild's warm-up must name every pipeline, so none counts
+                // as warm on disk.
+                if rebuild {
+                } else if decoded.header.warm_stamp == expected_stamp {
                     warm.extend(decoded.warm_keys.iter().copied());
                 } else if !decoded.warm_keys.is_empty() {
                     tracing::info!(
@@ -770,16 +1013,172 @@ impl Domain {
                 .store(!warm.is_empty(), Ordering::Release);
         }
         let d3d_end = HEADER_SIZE + decoded.d3d_blob.len();
-        *prewarm = PrewarmState::Mapped(LoadedMapping { mapping, d3d_end });
+        *prewarm = PrewarmState::Mapped(LoadedMapping { mapping, d3d_end, rebuild, source: source.map(Box::new) });
+    }
+
+    /// The source of a rebuild that an earlier run began and left with
+    /// pipelines not moved yet: mapped, and its names taken.
+    fn load_source(&self, dir: &Path, path: &Path) -> Option<LoadedMapping> {
+        self.source_names.write().unwrap_or_else(|e| e.into_inner()).clear();
+        if !path.exists() || !self.marker(dir).exists() {
+            return None;
+        }
+        let opened = open_patiently(path);
+        if let Err(error) = &opened
+            && error.kind() != io::ErrorKind::InvalidData
+        {
+            tracing::warn!(domain = self.kind_name, %error,
+                "pipeline library: a rebuild's old file cannot be opened now; it stays for the next start");
+            return None;
+        }
+        let read = || -> Result<(LoadedMapping, usize), String> {
+            let mapping = opened.map_err(|e| e.to_string())?;
+            let decoded = decode_library(mapping.as_slice())?;
+            let d3d_end = HEADER_SIZE + decoded.d3d_blob.len();
+            let mut names = self.source_names.write().unwrap_or_else(|e| e.into_inner());
+            names.extend(decoded.stored_names.iter().copied());
+            let count = names.len();
+            Ok((LoadedMapping { mapping, d3d_end, rebuild: true, source: None }, count))
+        };
+        match read() {
+            Ok((source, stored)) => {
+                tracing::info!(
+                    domain = self.kind_name, stored, bytes = source.mapping.len,
+                    "pipeline library: the rebuild of an earlier run goes on; its old file is read until every pipeline left for later has moved"
+                );
+                Some(source)
+            }
+            Err(error) => {
+                tracing::warn!(domain = self.kind_name, %error, "pipeline library: a rebuild's old file is not readable, going on without it");
+                self.drop_source_file(dir);
+                None
+            }
+        }
+    }
+
+    /// Where a rebuild's source is kept once the library has taken its
+    /// place with pipelines still to move ([`DEFERRED_LEFT`]). Read again at
+    /// the next start while the mark is there, deleted without it.
+    fn source_path(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("{}.source", self.file_name))
+    }
+
+    /// The rebuild is whole, or its source of no use: the mark goes first, so
+    /// that a run that ends in between finds a source without one.
+    fn drop_source_file(&self, dir: &Path) {
+        let _ = std::fs::remove_file(self.marker(dir));
+        let path = self.source_path(dir);
+        if path.exists() && std::fs::remove_file(&path).is_err() {
+            let mut pending = self.pending_deletes.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.contains(&path) {
+                pending.push(path);
+            }
+        }
+    }
+
+    /// How many graphics pipelines the warm-up knows of are still to be made
+    /// ([`DEFERRED_LEFT`]). Compute is never left for later.
+    fn deferred_left(&self) -> usize {
+        if self.is_graphics { usize::try_from(DEFERRED_LEFT.load(Ordering::SeqCst)).unwrap_or(usize::MAX) } else { 0 }
+    }
+
+    /// Whether this run rebuilds the file and has not named every pipeline yet,
+    /// so that the rebuild's source may still have some no one else has.
+    fn rebuild_unfinished(&self) -> bool {
+        self.rebuilding.load(Ordering::Acquire) && (!WARM_OVER.load(Ordering::Acquire) || self.deferred_left() != 0)
+    }
+
+    /// The warm-up is over, or those left for later are all made: ends a
+    /// rebuild with none left (also one that went on and had nothing more to
+    /// move, which no flush would write), or marks the file for one.
+    fn all_named(&self) {
+        if !self.rebuilding.load(Ordering::Acquire) {
+            self.mark_if_stale();
+        } else if self.deferred_left() == 0 {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// The file whose presence asks the next run for a rebuild.
+    fn marker(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("{}.compact", self.file_name))
+    }
+
+    /// The run's library. Callers hold `serialize_gate`, so that the one
+    /// they have is the one a flush serializes or replaces.
+    fn live(&self) -> Option<Arc<LiveLibrary>> {
+        self.live.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn source(&self) -> Option<Arc<LiveLibrary>> {
+        self.source.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn in_source(&self, name_id: &[u8; 16]) -> bool {
+        self.rebuilding.load(Ordering::Acquire)
+            && self.source_names.read().unwrap_or_else(|e| e.into_inner()).contains(name_id)
+    }
+
+    /// A stored pipeline this run named: what the next rebuild keeps.
+    fn note_touched(&self, name_id: &[u8; 16]) {
+        if !self.rebuilding.load(Ordering::Acquire) {
+            self.touched.lock().unwrap_or_else(|e| e.into_inner()).insert(*name_id);
+        }
+    }
+
+    /// Once the warm-up has named every pipeline it knows: when the file
+    /// holds far more than those, the next run rebuilds it. Those left for
+    /// later count as named (not named yet is not named by no one), and the
+    /// rebuild keeps its source until they are, so none is lost by it.
+    fn mark_if_stale(&self) {
+        let Some(dir) = &self.dir else { return };
+        if !compact_on()
+            || self.rebuilding.load(Ordering::Acquire)
+            || self.opened.get().is_none()
+            || self.marker(dir).exists()
+        {
+            return;
+        }
+        let stored = self.stored_names.read().unwrap_or_else(|e| e.into_inner()).len();
+        // A graphics pipeline warm on disk is passed over before the library
+        // is asked (`blobs::warm_graphics_on_disk`), so the warm keys count
+        // the named ones there.
+        let named = self
+            .touched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+            .max(self.warm_keys.read().unwrap_or_else(|e| e.into_inner()).len());
+        let left_for_later = self.deferred_left();
+        if !rebuild_due(stored, named.saturating_add(left_for_later)) {
+            return;
+        }
+        match std::fs::write(self.marker(dir), b"") {
+            Ok(()) => tracing::info!(
+                domain = self.kind_name, stored, named, left_for_later,
+                "pipeline library: far more pipelines stored than this run knows of; the next start rebuilds the file from the named ones"
+            ),
+            Err(error) => tracing::warn!(domain = self.kind_name, %error,
+                "pipeline library: the rebuild mark was not written"),
+        }
     }
 
     fn is_warm_key(&self, key: &[u8; 16]) -> bool {
         if !self.is_graphics || self.dir.is_none() {
             return false;
         }
-        if self.live.get().is_none() {
-            let mut prewarm = self.prewarm.lock().unwrap_or_else(|e| e.into_inner());
-            self.load_file_into_prewarm(&mut prewarm, None);
+        if self.opened.get().is_none() {
+            if self.fixed_warm_stamp.is_none()
+                && let Some(host) = crate::host::host_if_initialized()
+            {
+                // Opened before a key is answered for: D3D12 may refuse the file
+                // (another runtime), and what was passed over by then would be
+                // made in play. One thread opens, the others wait for it.
+                self.open(&host.device);
+            } else {
+                let mut prewarm = self.prewarm.lock().unwrap_or_else(|e| e.into_inner());
+                self.load_file_into_prewarm(&mut prewarm, None);
+            }
         }
         if !self.has_warm_keys.load(Ordering::Acquire) {
             return false;
@@ -790,83 +1189,164 @@ impl Domain {
             .contains(key)
     }
 
-    fn open(&self, device: &ID3D12Device) -> Option<&LiveLibrary> {
-        self.dir.as_ref()?;
-        self.live
-            .get_or_init(|| {
-                let device1 = match device.cast::<ID3D12Device1>() {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::warn!(
+    /// Makes the run's library once; whether there is one.
+    fn open(&self, device: &ID3D12Device) -> bool {
+        if self.dir.is_none() {
+            return false;
+        }
+        self.opened.get_or_init(|| {
+            let (live, source) = self.open_first(device);
+            self.mapped_len.store(
+                live.as_ref().and_then(|l| l._mapping.as_ref()).map_or(0, |m| m.len as u64),
+                Ordering::Relaxed,
+            );
+            *self.source.write().unwrap_or_else(|e| e.into_inner()) = source.map(Arc::new);
+            *self.live.write().unwrap_or_else(|e| e.into_inner()) = live.map(Arc::new);
+        });
+        self.live.read().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// The run's library and, for a rebuild, its source.
+    fn open_first(&self, device: &ID3D12Device) -> (Option<LiveLibrary>, Option<LiveLibrary>) {
+        let device1 = match device.cast::<ID3D12Device1>() {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(
+                    domain = self.kind_name,
+                    error = %e,
+                    "pipeline library: ID3D12Device1 unavailable, falling back to blobs"
+                );
+                return (None, None);
+            }
+        };
+        let prewarm_state = {
+            let mut prewarm = self.prewarm.lock().unwrap_or_else(|e| e.into_inner());
+            self.load_file_into_prewarm(&mut prewarm, Some(device));
+            std::mem::replace(&mut *prewarm, PrewarmState::NoFile)
+        };
+        match prewarm_state {
+            PrewarmState::Mapped(mut loaded) => {
+                let kept_source = loaded.source.take();
+                let began = Instant::now();
+                // SAFETY: the mapping outlives the library made from it.
+                let res = unsafe {
+                    device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob())
+                };
+                match res {
+                    Ok(lib) => {
+                        let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
+                        let rebuild = loaded.rebuild;
+                        let stored_count = if rebuild { &self.source_names } else { &self.stored_names }
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .len();
+                        let warm_count = self
+                            .warm_keys
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .len();
+                        tracing::info!(
                             domain = self.kind_name,
-                            error = %e,
-                            "pipeline library: ID3D12Device1 unavailable, falling back to blobs"
+                            stored_count,
+                            warm_count,
+                            has_lib1 = lib1.is_some(),
+                            rebuild,
+                            open_ms = began.elapsed().as_millis() as u64,
+                            "pipeline library: opened"
                         );
-                        return None;
-                    }
-                };
-                let prewarm_state = {
-                    let mut prewarm = self.prewarm.lock().unwrap_or_else(|e| e.into_inner());
-                    self.load_file_into_prewarm(&mut prewarm, Some(device));
-                    std::mem::replace(&mut *prewarm, PrewarmState::NoFile)
-                };
-                match prewarm_state {
-                    PrewarmState::Mapped(loaded) => {
-                        let res = unsafe {
-                            device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob())
+                        let opened = LiveLibrary {
+                            lib1,
+                            lib,
+                            device1: device1.clone(),
+                            _mapping: Some(loaded.mapping),
                         };
-                        match res {
-                            Ok(lib) => {
-                                let lib1 = lib.cast::<ID3D12PipelineLibrary1>().ok();
-                                let stored_count = self
-                                    .stored_names
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .len();
-                                let warm_count = self
-                                    .warm_keys
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .len();
-                                tracing::info!(
-                                    domain = self.kind_name,
-                                    stored_count,
-                                    warm_count,
-                                    has_lib1 = lib1.is_some(),
-                                    "pipeline library: opened"
-                                );
-                                Some(LiveLibrary {
-                                    lib1,
-                                    lib,
-                                    _mapping: Some(loaded.mapping),
-                                })
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    domain = self.kind_name,
-                                    reason = describe_open_error(e.code()),
-                                    error = %e,
-                                    "pipeline library: CreatePipelineLibrary refused blob, rebuilding clean library"
-                                );
-                                // Drop old mapping before creating a fresh empty library.
-                                drop(loaded);
-                                self.clear_indexes();
+                        if !rebuild {
+                            return (Some(opened), self.open_source(&device1, kept_source));
+                        }
+                        match Self::create_empty(&device1, self.kind_name) {
+                            Some(live) => {
                                 self.dirty.store(true, Ordering::Release);
-                                Self::create_empty(&device1, self.kind_name)
+                                (Some(live), Some(opened))
+                            }
+                            None => {
+                                // No library to rebuild into: the file as it is.
+                                self.rebuilding.store(false, Ordering::Release);
+                                let names = std::mem::take(
+                                    &mut *self.source_names.write().unwrap_or_else(|e| e.into_inner()),
+                                );
+                                *self.stored_names.write().unwrap_or_else(|e| e.into_inner()) = names;
+                                (Some(opened), None)
                             }
                         }
                     }
-                    PrewarmState::NeedsRebuild => {
+                    Err(e) if !refused_for_good(e.code()) => {
+                        tracing::warn!(
+                            domain = self.kind_name,
+                            error = %e,
+                            "pipeline library: CreatePipelineLibrary failed; this run goes without the file and leaves it as it is"
+                        );
+                        self.rebuilding.store(false, Ordering::Release);
+                        self.source_names.write().unwrap_or_else(|e| e.into_inner()).clear();
+                        self.clear_indexes();
+                        (None, None)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            domain = self.kind_name,
+                            reason = describe_open_error(e.code()),
+                            error = %e,
+                            "pipeline library: CreatePipelineLibrary refused blob, rebuilding clean library"
+                        );
+                        // Drop old mapping before creating a fresh empty library.
+                        drop(loaded);
+                        self.source_in_place.store(false, Ordering::Release);
                         self.clear_indexes();
                         self.dirty.store(true, Ordering::Release);
-                        Self::create_empty(&device1, self.kind_name)
-                    }
-                    PrewarmState::NoFile | PrewarmState::Unloaded => {
-                        Self::create_empty(&device1, self.kind_name)
+                        let source = self.open_source(&device1, kept_source);
+                        if source.is_none() {
+                            self.rebuilding.store(false, Ordering::Release);
+                            self.source_names.write().unwrap_or_else(|e| e.into_inner()).clear();
+                        }
+                        (Self::create_empty(&device1, self.kind_name), source)
                     }
                 }
-            })
-            .as_ref()
+            }
+            PrewarmState::NeedsRebuild => {
+                self.clear_indexes();
+                self.dirty.store(true, Ordering::Release);
+                (Self::create_empty(&device1, self.kind_name), None)
+            }
+            PrewarmState::Unreadable => (None, None),
+            PrewarmState::NoFile | PrewarmState::Unloaded => {
+                (Self::create_empty(&device1, self.kind_name), None)
+            }
+        }
+    }
+
+    /// Opens the source of a rebuild that goes on ([`Domain::load_source`]).
+    fn open_source(&self, device1: &ID3D12Device1, source: Option<Box<LoadedMapping>>) -> Option<LiveLibrary> {
+        let loaded = source?;
+        // SAFETY: the mapping outlives the library made from it.
+        match unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(loaded.d3d_blob()) } {
+            Ok(lib) => Some(LiveLibrary {
+                lib1: lib.cast::<ID3D12PipelineLibrary1>().ok(),
+                lib,
+                device1: device1.clone(),
+                _mapping: Some(loaded.mapping),
+            }),
+            Err(error) => {
+                let for_good = refused_for_good(error.code());
+                tracing::warn!(domain = self.kind_name, %error, for_good,
+                    "pipeline library: a rebuild's old file was refused, going on without it (kept for the next start unless for good)");
+                drop(loaded);
+                self.rebuilding.store(false, Ordering::Release);
+                self.source_names.write().unwrap_or_else(|e| e.into_inner()).clear();
+                if for_good && let Some(dir) = &self.dir {
+                    self.drop_source_file(dir);
+                }
+                None
+            }
+        }
     }
 
     fn create_empty(device1: &ID3D12Device1, kind_name: &'static str) -> Option<LiveLibrary> {
@@ -882,6 +1362,7 @@ impl Domain {
                 Some(LiveLibrary {
                     lib1,
                     lib,
+                    device1: device1.clone(),
                     _mapping: None,
                 })
             }
@@ -919,7 +1400,21 @@ impl Domain {
         let mut stored = self.stored_names.write().unwrap_or_else(|e| e.into_inner());
         if stored.insert(name_id) {
             self.dirty.store(true, Ordering::Release);
+            self.stored_since_open.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// After a store: while pipelines are made by the thousand, a flush is
+    /// asked for every [`REOPEN_EVERY`] of them, which lets the stored ones
+    /// go ([`Domain::reopen`]).
+    fn after_store(&self) {
+        if !reopen_on()
+            || self.stored_since_open.load(Ordering::Relaxed) < REOPEN_EVERY
+            || self.mapped_len.load(Ordering::Relaxed) >= BULK_FLUSH_MAX_FILE
+        {
+            return;
+        }
+        flush_soon();
     }
 
     fn record_warm_key(&self, key: [u8; 16]) {
@@ -947,21 +1442,33 @@ impl Domain {
 
     fn flush_with_headroom(&self, headroom: impl FnOnce() -> Option<u64>) {
         let Some(dir) = &self.dir else { return };
-        if !self.is_dirty() {
+        if !self.is_dirty() || self.opened.get().is_none() {
             return;
         }
-        let Some(Some(live)) = self.live.get() else {
-            return;
-        };
 
         let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_dirty() {
             return;
         }
+        // Many pipelines stored since the library was opened: it is opened
+        // again from the file written, with the gate held throughout so that
+        // the file holds every pipeline the library does.
+        let bulk = reopen_on() && reopens(self.stored_since_open.load(Ordering::Relaxed), super::make::world_near());
+        // A rebuild with pipelines still to be named, in its warm-up or left
+        // for later, keeps its source and its mark: what is made is saved as it
+        // is without a rebuild, and a run that ends anywhere leaves both files
+        // for the next one to go on with ([`Domain::source_path`]).
+        let unfinished = self.rebuild_unfinished();
+        let place = if unfinished && self.source_in_place.load(Ordering::Acquire) {
+            Place::KeepOld
+        } else {
+            Place::Whole
+        };
+        let gate_wait = Instant::now();
+        let mut gate = Some(self.serialize_gate.write().unwrap_or_else(|e| e.into_inner()));
+        let Some(live) = self.live() else { return };
 
-        let result = self.write_atomic(dir, |file| {
-            let gate_wait = Instant::now();
-            let _gate = self.serialize_gate.write().unwrap_or_else(|e| e.into_inner());
+        let result = self.write_atomic_to(dir, place, |file| {
             let gate_held = Instant::now();
             // SAFETY: exclusive serialize_gate prevents concurrent StorePipeline.
             let size = unsafe { live.lib.GetSerializedSize() };
@@ -988,28 +1495,50 @@ impl Domain {
                 .unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
             let stamp = self.effective_warm_stamp(None);
             self.dirty.store(false, Ordering::Release);
-            drop(_gate);
+            if !bulk {
+                drop(gate.take());
+            }
             tracing::info!(
                 domain = self.kind_name, bytes = size, serialize_ms,
                 gate_wait_ms = gate_held.duration_since(gate_wait).as_millis() as u64,
                 gate_held_ms = gate_held.elapsed().as_millis() as u64,
+                stored = stored.len(), reopening = bulk,
                 "pipeline library: serialization timings"
             );
             let index = library_index(backing.bytes_mut(), &stored, &warm, stamp);
-            match backing {
+            let bytes = match backing {
                 Serialization::File(mapped) => {
                     mapped.flush()?;
                     drop(mapped);
                     index.write(file, None)
                 }
                 Serialization::Memory(bytes) => index.write(file, Some(&bytes)),
-            }
+            }?;
+            Ok((bytes, size))
         });
 
         match result {
-            Ok(bytes) => tracing::info!(
-                domain = self.kind_name, bytes, "pipeline library: flushed"
-            ),
+            Ok(((bytes, d3d_len), path)) => {
+                tracing::info!(
+                    domain = self.kind_name, bytes, rebuild_goes_on = unfinished, "pipeline library: flushed"
+                );
+                if self.rebuilding.load(Ordering::Acquire) {
+                    self.source_in_place.store(false, Ordering::Release);
+                    if !unfinished {
+                        self.drop_source_file(dir);
+                    } else if !self.rebuild_unfinished() {
+                        // The last one was made during the write, which cleared
+                        // what [`Domain::all_named`] had set: the next flush ends it.
+                        self.dirty.store(true, Ordering::Release);
+                    }
+                }
+                if bulk && gate.is_some() {
+                    self.reopen(&live, &path, d3d_len);
+                }
+                drop(live);
+                drop(gate);
+                self.delete_pending();
+            }
             Err(error) => {
                 self.dirty.store(true, Ordering::Release);
                 tracing::warn!(domain = self.kind_name, %error,
@@ -1018,11 +1547,100 @@ impl Domain {
         }
     }
 
+    /// Opens the run's library again from the file a flush just wrote, in
+    /// place of the one that was serialized. `serialize_gate` is held for
+    /// writing by the caller, so no one else holds the old library and the
+    /// file has all of it.
+    ///
+    /// A library holds every pipeline stored in it: 1,500 pipelines made,
+    /// stored and let go by their maker kept 65.6 MB committed on an RTX
+    /// 5070, and letting the library go gave 32.5 MB of it back
+    /// (`probe_what_a_library_keeps_alive`). A library made from its
+    /// serialized bytes holds none (+0.7 MB): Microsoft's
+    /// `CreatePipelineLibrary` reference has that the bytes are not copied,
+    /// and its pipelines are made when loaded. After a start that made
+    /// 74,955 pipelines the run kept 4 to 6 GB more committed than a start
+    /// that found them stored.
+    fn reopen(&self, old: &Arc<LiveLibrary>, path: &Path, d3d_len: usize) {
+        let began = Instant::now();
+        let mapping = match MappedFile::open(path) {
+            Ok(m) if m.len >= HEADER_SIZE + d3d_len => m,
+            Ok(_) => {
+                tracing::warn!(domain = self.kind_name, "pipeline library: the file written is short, the library is kept as it is");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(domain = self.kind_name, %error, "pipeline library: the file written was not mapped, the library is kept as it is");
+                return;
+            }
+        };
+        let blob = &mapping.as_slice()[HEADER_SIZE..HEADER_SIZE + d3d_len];
+        // SAFETY: the mapping outlives the library made from it.
+        let lib = match unsafe { old.device1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(blob) } {
+            Ok(lib) => lib,
+            Err(error) => {
+                tracing::warn!(domain = self.kind_name, %error, "pipeline library: the file written was not opened, the library is kept as it is");
+                return;
+            }
+        };
+        let commit_before = crate::host::private_bytes();
+        let mapped_len = mapping.len as u64;
+        let next = Arc::new(LiveLibrary {
+            lib1: lib.cast::<ID3D12PipelineLibrary1>().ok(),
+            lib,
+            device1: old.device1.clone(),
+            _mapping: Some(mapping),
+        });
+        let previous = self.live.write().unwrap_or_else(|e| e.into_inner()).replace(next);
+        let let_go = self.stored_since_open.swap(0, Ordering::Relaxed);
+        self.mapped_len.store(mapped_len, Ordering::Relaxed);
+        // The caller's `old` is the last other holder; the library goes when
+        // the caller drops it, right after this.
+        drop(previous);
+        tracing::info!(
+            domain = self.kind_name,
+            stored_since = let_go,
+            bytes = mapped_len,
+            reopen_ms = began.elapsed().as_millis() as u64,
+            commit_mb = commit_before >> 20,
+            "pipeline library: opened again from the file written; the pipelines stored since are let go"
+        );
+    }
+
+    /// Files a flush left because they were still mapped: tried again.
+    fn delete_pending(&self) {
+        let mut pending = self.pending_deletes.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|path| std::fs::remove_file(path).is_err() && path.exists());
+    }
+
+    /// At the end of the run: the libraries and their mappings go, so that
+    /// the files a rebuild or a flush replaced are deleted now and not at
+    /// the next start.
+    fn close(&self) {
+        let gate = self.serialize_gate.write().unwrap_or_else(|e| e.into_inner());
+        *self.live.write().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.source.write().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(gate);
+        self.delete_pending();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn write_atomic<T>(
         &self,
         dir: &Path,
         write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
+        self.write_atomic_to(dir, Place::Whole, write).map(|(result, _)| result)
+    }
+
+    /// Writes a file whole and puts it at its [`Place`]. The path it ends at
+    /// is returned.
+    fn write_atomic_to<T>(
+        &self,
+        dir: &Path,
+        place: Place,
+        write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<T>,
+    ) -> std::io::Result<(T, PathBuf)> {
         std::fs::create_dir_all(dir)?;
         let seq = self.write_seq.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -1045,6 +1663,21 @@ impl Domain {
                 return Err(error);
             }
         };
+        if place == Place::KeepOld {
+            // The old file is moved to its own name or nothing is replaced: it
+            // has pipelines the new one lacks.
+            let kept = self.source_path(dir);
+            if let Err(error) = std::fs::rename(&plib, &kept) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
+            if let Err(error) = std::fs::rename(&tmp, &plib) {
+                let _ = std::fs::rename(&kept, &plib);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
+            return Ok((result, plib));
+        }
 
         // Move any live `.plib` out of the way before swapping `.tmp` into place.
         // If `default_old` is still memory-mapped by this process from an earlier
@@ -1081,8 +1714,18 @@ impl Domain {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(old);
         }
-        Ok(result)
+        Ok((result, plib))
     }
+}
+
+/// Where [`Domain::write_atomic_to`] puts the file it wrote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// In the library's place; the old file is deleted.
+    Whole,
+    /// In the library's place; the old file is a rebuild's source with
+    /// pipelines no one has moved, and stays ([`Domain::source_path`]).
+    KeepOld,
 }
 
 fn cleanup_stale_temps(dir: &Path, file_name: &str) {
@@ -1149,6 +1792,16 @@ impl LibraryBackend {
         self.compute.flush();
         self.graphics.flush();
     }
+
+    fn warm_up_over(&self) {
+        self.compute.all_named();
+        self.graphics.all_named();
+    }
+
+    fn close(&self) {
+        self.compute.close();
+        self.graphics.close();
+    }
 }
 
 static BACKEND: OnceLock<Option<LibraryBackend>> = OnceLock::new();
@@ -1177,6 +1830,44 @@ pub(crate) fn any_dirty() -> bool {
 pub(crate) fn flush() {
     if let Some(Some(b)) = BACKEND.get() {
         b.flush();
+    }
+}
+
+/// The start's warm-up has named every pipeline it knows: from here a
+/// rebuild with none left for later may end (else [`deferred_over`] ends it),
+/// and a file that holds far more than is known is marked for the next start.
+pub(crate) fn warm_up_over() {
+    if WARM_OVER.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(Some(b)) = BACKEND.get() {
+        b.warm_up_over();
+    }
+}
+
+/// How many pipelines the warm-up knows of are left to be made later
+/// (`super::make::warm`).
+pub(crate) fn deferred(left: u64) {
+    DEFERRED_LEFT.store(left, Ordering::SeqCst);
+}
+
+/// Every pipeline left for later is made, after `deferred(0)`: the graphics
+/// file may be marked now, or a rebuild ends. (Before the warm-up is over that
+/// is [`warm_up_over`]'s to do.)
+pub(crate) fn deferred_over() {
+    if !WARM_OVER.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(Some(b)) = BACKEND.get() {
+        b.graphics.all_named();
+        flush_soon();
+    }
+}
+
+/// At the end of the run, after the last flush.
+pub(crate) fn close() {
+    if let Some(Some(b)) = BACKEND.get() {
+        b.close();
     }
 }
 
@@ -1284,19 +1975,26 @@ pub(super) fn execute_with_library(
         | LibraryLoad::Graphics(dev, _)
         | LibraryLoad::Stream(dev, _) => *dev,
     };
-    let Some(live) = domain.open(device) else {
+    if !domain.open(device) {
         return Ok(LibraryOutcome::Fallback);
-    };
+    }
 
     let _gate = domain
         .serialize_gate
         .read()
         .unwrap_or_else(|e| e.into_inner());
+    // Taken with the gate held: a flush replaces the library with the gate
+    // held for writing ([`Domain::reopen`]).
+    let Some(live) = domain.live() else {
+        return Ok(LibraryOutcome::Fallback);
+    };
+    let live = &*live;
 
     if warming && kind != "compute" && domain.has_stored(&name_id) {
         if let Some(pk) = pending_key {
             domain.record_warm_key(pk);
         }
+        domain.note_touched(&name_id);
         return Ok(LibraryOutcome::PassedOver);
     }
 
@@ -1310,30 +2008,14 @@ pub(super) fn execute_with_library(
         let began = Instant::now();
         let loaded = {
             let _call = super::blobs::call("load", name);
-            match load {
-                LibraryLoad::Compute(_, desc) => unsafe {
-                    live.lib
-                        .LoadComputePipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), *desc)
-                },
-                LibraryLoad::Graphics(_, desc) => unsafe {
-                    live.lib.LoadGraphicsPipeline::<_, ID3D12PipelineState>(
-                        PCWSTR(name_w.as_ptr()),
-                        *desc,
-                    )
-                },
-                LibraryLoad::Stream(_, desc) => match &live.lib1 {
-                    Some(lib1) => unsafe {
-                        lib1.LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), desc)
-                    },
-                    None => Err(windows::core::Error::from(E_NOINTERFACE)),
-                },
-            }
+            load_from(live, &name_w, load)
         };
         match loaded {
             Ok(pso) => {
                 if let Some(pk) = pending_key {
                     domain.record_warm_key(pk);
                 }
+                domain.note_touched(&name_id);
                 return Ok(LibraryOutcome::LoadedFromLibrary {
                     pso,
                     elapsed: began.elapsed(),
@@ -1353,6 +2035,36 @@ pub(super) fn execute_with_library(
         }
     } else if matches!(load, LibraryLoad::Stream(..)) && live.lib1.is_none() {
         return Ok(LibraryOutcome::Fallback);
+    }
+
+    // A rebuild: a pipeline of the file found moves into the run's library
+    // the first time it is named.
+    if domain.in_source(&name_id)
+        && let Some(source) = domain.source()
+    {
+        let began = Instant::now();
+        let loaded = {
+            let _call = super::blobs::call("load", name);
+            load_from(&source, &name_w, load)
+        };
+        match loaded {
+            Ok(pso) => {
+                let stored = store_pipeline(&live.lib, &name_id, &name_w, &pso, domain);
+                if stored && let Some(pk) = pending_key {
+                    domain.record_warm_key(pk);
+                }
+                return Ok(LibraryOutcome::LoadedFromLibrary {
+                    pso,
+                    elapsed: began.elapsed(),
+                });
+            }
+            Err(e) => tracing::debug!(
+                domain = domain.kind_name,
+                name,
+                error = %e,
+                "pipeline library: the rebuild's source did not load it, recreating"
+            ),
+        }
     }
 
     let (refused_code, note, damaged_blob, absent_blob) = match read_legacy_blob() {
@@ -1406,6 +2118,33 @@ pub(super) fn execute_with_library(
     })
 }
 
+/// Loads the named pipeline from one library.
+fn load_from(
+    library: &LiveLibrary,
+    name_w: &[u16; 33],
+    load: &LibraryLoad<'_>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    match load {
+        // SAFETY (all three): a NUL-terminated name and the caller's live description.
+        LibraryLoad::Compute(_, desc) => unsafe {
+            library
+                .lib
+                .LoadComputePipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), *desc)
+        },
+        LibraryLoad::Graphics(_, desc) => unsafe {
+            library
+                .lib
+                .LoadGraphicsPipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), *desc)
+        },
+        LibraryLoad::Stream(_, desc) => match &library.lib1 {
+            Some(lib1) => unsafe {
+                lib1.LoadPipeline::<_, ID3D12PipelineState>(PCWSTR(name_w.as_ptr()), desc)
+            },
+            None => Err(windows::core::Error::from(E_NOINTERFACE)),
+        },
+    }
+}
+
 fn store_pipeline(
     lib: &ID3D12PipelineLibrary,
     name_id: &[u8; 16],
@@ -1417,6 +2156,8 @@ fn store_pipeline(
     match unsafe { lib.StorePipeline(PCWSTR(name_w.as_ptr()), pso) } {
         Ok(()) => {
             domain.record_stored(*name_id);
+            domain.note_touched(name_id);
+            domain.after_store();
             true
         }
         Err(e) if e.code() == HRESULT::from(ERROR_ALREADY_EXISTS) => {

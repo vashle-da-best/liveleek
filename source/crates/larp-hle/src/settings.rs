@@ -85,6 +85,12 @@ impl Opt {
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
+    /// The number the title runs with: ours, else its own as its blocks held
+    /// it (not known before its first apply).
+    fn in_force(&self) -> Option<f64> {
+        self.written().or(self.title)
+    }
+
     fn written_for(&self, no_rt: bool) -> Option<f64> {
         self.written().or_else(|| {
             no_rt
@@ -677,13 +683,20 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// The frame-rate cap the title runs with, whoever set it: `LARP_FRAME_RATE`,
+/// `settings.ini`, or the title's own setting. 0 is its "no limit"; `None`
+/// while its own is not known yet.
+pub fn running_frame_rate() -> Option<f64> {
+    state().as_ref()?.opts.iter().find(|o| o.def.key == "frame_rate")?.in_force()
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             match save(&path, &text) {
-                Ok(()) => println!(
+                Ok(()) => larp_core::say!(
                     "settings       {} written with its defaults",
                     path.display()
                 ),
@@ -776,7 +789,7 @@ pub fn load(path: PathBuf) {
                 .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
-    println!(
+    larp_core::say!(
         "settings       {}: {}{}",
         path.display(),
         if set.is_empty() {
@@ -805,7 +818,7 @@ pub fn load(path: PathBuf) {
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
-        println!("resolution     the title's output size this run: {given}");
+        larp_core::say!("resolution     the title's output size this run: {given}");
     }
     *state() = Some(State {
         path,
@@ -1152,7 +1165,7 @@ pub unsafe fn applying(block: *mut u8) {
                     ));
                 }
                 if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
-                    println!(
+                    larp_core::say!(
                         "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
                     );
                 }
@@ -1160,7 +1173,7 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     if first {
-        println!(
+        larp_core::say!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {
                 "nothing of ours in it".to_owned()
@@ -1266,7 +1279,7 @@ pub unsafe fn asking(manager: usize) {
     };
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
-    println!(
+    larp_core::say!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),
         given.join(", "),
@@ -1326,6 +1339,20 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    /// The variable, then the file's value, then what the title held itself.
+    #[test]
+    fn the_frame_rate_in_force_is_known_whoever_set_it() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("the frame-rate setting exists");
+        let mut opt = Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+        assert_eq!(opt.in_force(), None);
+        opt.title = Some(30.0);
+        assert_eq!(opt.in_force(), Some(30.0));
+        opt.running = def.choices.iter().position(|c| c.text == "40");
+        assert_eq!(opt.in_force(), Some(40.0));
+        opt.env = Some(("uncap".to_owned(), 0.0));
+        assert_eq!(opt.in_force(), Some(0.0));
     }
 
     #[test]

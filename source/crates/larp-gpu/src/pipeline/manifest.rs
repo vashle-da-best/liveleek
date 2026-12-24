@@ -49,10 +49,38 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 36] = [
+const RUNTIME_ONLY: [&str; 97] = [
+    // How the card's time is measured, and when and how frame generation's
+    // pictures are made and shown: none of the title's pipelines.
+    "LARP_CARD_TIMES_RESOLVE",
+    "LARP_CARD_TIMES_ALL",
+    "LARP_FG_WHEN",
+    "LARP_FG_LATEST",
+    "LARP_FG_PRIORITY",
+    "LARP_FG_FIRST",
+    "LARP_FG_ONE_PASS",
     "LARP_PRELOAD",
+    "LARP_SUBRENDER_WORKERS",
+    // Which queue the title gives its compute work: the same shaders.
+    "LARP_ASYNC_COMPUTE",
+    "LARP_ONE_QUEUE",
+    // Which of a wave's recording tasks is taken first: the same work.
+    "LARP_SUBRENDER_LPT",
+    // Which thread translates the lighting's lists: the same calls.
+    "LARP_SUBRENDER_SPLIT",
+    // How a bind finds the same views and constants with less work.
+    "LARP_DIRECT_TABLE",
+    "LARP_LIST_AHEAD",
+    "LARP_LIST_WALK",
+    // In how many host lists they go: the same calls.
+    "LARP_SUBRENDER_JOIN",
+    // When the title's memory goes back to its heap, and how many threads
+    // translate the lighting's lists: the same calls.
+    "LARP_SUBRENDER_HOLD",
+    "LARP_SUBRENDER_HELPERS",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
+    "LARP_DRAWN_STARTER",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
@@ -62,6 +90,7 @@ const RUNTIME_ONLY: [&str; 36] = [
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_PSO_EVICT_SECS",
     "LARP_MAX_LIVE_PSOS",
+    "LARP_SHADER_BYTES",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_PERF_TRACE",
@@ -74,9 +103,13 @@ const RUNTIME_ONLY: [&str; 36] = [
     "LARP_RT_OMM_FORMAT",
     "LARP_RT_OMM_LEVEL",
     "LARP_RT_OMM_STREAM_HDR",
+    // Where the opacity bake's view of texture coordinates starts: the bake's input, no title pipeline.
+    "LARP_RT_OMM_UV_VIEW",
     "LARP_RT_TRIM_LIVE",
     "LARP_GPU_DETILE_SCRATCH_CAP",
     "LARP_CARD_TIMES",
+    // Draws compared with their neighbours: a count.
+    "LARP_DRAW_COUNT",
     "LARP_CARD_HEAP_MB",
     "LARP_COMMITTED_RT_PLACED_TEST",
     "LARP_TRACY_FINE",
@@ -86,6 +119,65 @@ const RUNTIME_ONLY: [&str; 36] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_GAMERTAG",
+    "LARP_TITLE_MIP_BIAS",
+    "LARP_MIP_BIAS",
+    "LARP_ANISO",
+    "LARP_CLOSE_MESSAGE",
+    "LARP_OWN_WINDOW_CLOSE",
+    "LARP_PRECISE_SLEEP",
+    "LARP_INPUT_POLL_MS",
+    // Which thread readies NGX, and so when: nothing a pipeline is made of.
+    "LARP_DLSS_INIT",
+    // What the layer's own pass writes for Ray Reconstruction.
+    "LARP_RR_GUIDES",
+    // And pictures of that, for a check flight.
+    "LARP_RR_GUIDES_SAVE",
+    "LARP_CPU_LINE",
+    // The sampling profiler.
+    "LARP_SAMPLE",
+    // Where the driver's background threads run, or whether they do.
+    "LARP_D3D12_BACKGROUND",
+    "LARP_HITCH_LOG",
+    // When finished pictures are shown, and which screen is asked about.
+    "LARP_FG_EVEN",
+    // What frame generation is given of the title's motion vectors: a pass of
+    // the layer's own (`crate::dlssfg`).
+    "LARP_FG_VECTORS",
+    "LARP_FRAME_CAP",
+    "LARP_SCREEN",
+    "LARP_PREP_ZONES",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_DSTORAGE_RAM_CACHE_MB",
+    "LARP_DSTORAGE_PRIORITY",
+    "LARP_DSTORAGE_MERGE",
+    // What Ray Reconstruction is given: passes of the layer's own
+    // (`crate::rrrays`).
+    "LARP_RR_RAW_REFLECTIONS",
+    "LARP_RR_RAW_STRENGTH",
+    "LARP_RR_RAW_SAVE",
+    // Which reflection rays the title cancels: numbers in its data
+    // (`apps/larp` `hooks.rs` `reflection_rays`).
+    "LARP_REFL_KEEP_RAYS",
+    // A benchmark run and what the launcher sets differently for one: the
+    // same pipelines, so it goes by the ordinary run's manifest and leaves
+    // that good for the next one. The modules a mod profile stands in for
+    // are hashed for themselves ([`Parts`]).
+    "LARP_BENCHMARK",
+    "LARP_DATA_DIR",
+    "LARP_CONTROLS_INI",
+    "LARP_NO_MODS",
+    "LARP_MOD_PROFILE",
+    "LARP_SKIP_INTRO",
+    // Whether cached textures go before detail: card memory, not pipelines.
+    "LARP_CACHE_BEFORE_DETAIL",
+    // Whether idle memory is let go at presents too.
+    "LARP_SWEEP_IN_PLAY",
+    // How free space for buffers is searched, the priority of a thread of the
+    // title, and a count in the log.
+    "LARP_PIECES_SEARCH",
+    "LARP_PLACING_TURN",
+    "LARP_STANDS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -643,6 +735,50 @@ mod tests {
             ("LARP_STACKS", "10,60"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
+            // Where shader bytes wait, not what is translated or made (`super::bytes`).
+            ("LARP_SHADER_BYTES", "keep"),
+            ("LARP_CPU_LINE", "0"),
+            ("LARP_SAMPLE", "1"),
+            ("LARP_ASYNC_COMPUTE", "0"),
+            ("LARP_SUBRENDER_LPT", "1"),
+            ("LARP_SUBRENDER_LPT", "2"),
+            ("LARP_SUBRENDER_LPT", "3"),
+            ("LARP_SUBRENDER_SPLIT", "1"),
+            ("LARP_DIRECT_TABLE", "0"),
+            ("LARP_LIST_AHEAD", "0"),
+            ("LARP_LIST_WALK", "0"),
+            ("LARP_SUBRENDER_JOIN", "1"),
+            ("LARP_SUBRENDER_HOLD", "1"),
+            ("LARP_SUBRENDER_HELPERS", "2"),
+            ("LARP_D3D12_BACKGROUND", "1"),
+            ("LARP_HITCH_LOG", "1"),
+            ("LARP_FG_EVEN", "1"),
+            ("LARP_CARD_TIMES_RESOLVE", "list"),
+            ("LARP_CARD_TIMES_ALL", "1"),
+            ("LARP_FG_WHEN", "raster"),
+            ("LARP_FG_LATEST", "3"),
+            ("LARP_FG_PRIORITY", "high"),
+            ("LARP_FG_FIRST", "1"),
+            ("LARP_FG_ONE_PASS", "1"),
+            ("LARP_FG_VECTORS", "fix"),
+            ("LARP_FRAME_CAP", "120"),
+            ("LARP_SCREEN", "\\\\.\\DISPLAY2"),
+            ("LARP_PREP_ZONES", "0"),
+            ("LARP_DSTORAGE_WORKERS", "4"),
+            ("LARP_DSTORAGE_RAM_CACHE_MB", "4096"),
+            ("LARP_DSTORAGE_PRIORITY", "0"),
+            ("LARP_DSTORAGE_MERGE", "0"),
+            ("LARP_BENCHMARK", "C:\\Liveleek\\benchmark\\run-1"),
+            ("LARP_DATA_DIR", "C:\\Liveleek\\benchmark\\run-1\\title"),
+            ("LARP_CONTROLS_INI", "C:\\Liveleek\\benchmark\\run-1\\title\\controls.ini"),
+            ("LARP_NO_MODS", "1"),
+            ("LARP_MOD_PROFILE", "C:\\Liveleek\\mods\\one"),
+            ("LARP_SKIP_INTRO", "1"),
+            ("LARP_CACHE_BEFORE_DETAIL", "0"),
+            ("LARP_SWEEP_IN_PLAY", "0"),
+            ("LARP_PIECES_SEARCH", "sort"),
+            ("LARP_PLACING_TURN", "1"),
+            ("LARP_STANDS", "0"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }

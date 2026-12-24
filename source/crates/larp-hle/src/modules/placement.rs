@@ -385,6 +385,13 @@ pub fn start() {
     }
 }
 
+/// The threads sorted by what they do (`LARP_RECORD_SIDE`, on unless turned
+/// off), for the sampling profiler: id, name of the class, and a title
+/// thread's entry in the title (else 0).
+pub fn sorted_threads() -> Vec<(u32, &'static str, usize)> {
+    recordside::sorted()
+}
+
 fn selected() -> Masks {
     static SELECTED: OnceLock<Masks> = OnceLock::new();
     *SELECTED.get_or_init(|| match mode() {
@@ -912,6 +919,9 @@ pub extern "system" fn SetThreadGroupAffinity(
 /// mapped level ([`recordside`]).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     if !recordside::on() {
+        if let Some(done) = crate::placing::title_sets(thread, priority) {
+            return done;
+        }
         return host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority);
     }
     recordside::title_priority(thread, priority)

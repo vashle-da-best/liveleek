@@ -10,7 +10,7 @@ namespace Liveleek {
     /// What the Mods page does and shows: the catalog, the library and the profiles together.
     /// Anything that downloads or unpacks runs one at a time on a worker; the page asks for
     /// View() and never waits.
-    internal sealed class ModManager {
+    internal sealed partial class ModManager {
         internal readonly ModStore Store;
         internal readonly ModCatalog Catalog;
         readonly Install install;
@@ -244,7 +244,7 @@ namespace Liveleek {
         }
         internal void Open(string id) {
             var mod=Catalog.Find(id);
-            lock(gate) { open=id; openProblem=null; openReadme=null; openReleases=null; openLoading=mod!=null; }
+            lock(gate) { open=id; openProblem=null; openReadme=null; openReleases=null; openLoading=mod!=null; configs=null; configPlace=configText=configProblem=null; }
             if(mod==null) return;
             Task.Run(()=>{
                 string problem=null, readme=""; List<ModRelease> releases=null;
@@ -253,7 +253,7 @@ namespace Liveleek {
                 lock(gate) if(open==id) { openLoading=false; openProblem=problem; openReleases=releases; openReadme=readme; }
             });
         }
-        internal void Close() { lock(gate) { open=null; code=null; shareText=null; } }
+        internal void Close() { lock(gate) { open=null; code=null; shareText=null; configs=null; configPlace=configText=configProblem=null; } }
         internal void Stop() { lock(gate) jobStop?.Cancel(); }
 
         internal static bool FitsHere(CatalogMod mod) { return mod.Forge=="reshade" || mod.Branch!=null || mod.Id==ModLayout.Vise || mod.WorksOn("cnf") || mod.WorksOn("vodka"); }
@@ -274,7 +274,7 @@ namespace Liveleek {
         }
 
         internal object View() {
-            var s=settings(); var profiles=Store.Profiles(); var p=profiles.FirstOrDefault(x=>x.Id==s.ModProfile);
+            var s=settings(); var profiles=Store.Profiles(out bool whole); var p=profiles.FirstOrDefault(x=>x.Id==s.ModProfile);
             ModStore.Plan now=null;
             if(p!=null) {
                 string key=p.Id+"|"+String.Join(",",p.Mods.Select(x=>x.Id+x.Version+x.Enabled));
@@ -299,7 +299,7 @@ namespace Liveleek {
             object detail=showing==null ? null : Detail(showing,p);
             var problems=p==null ? new List<(string File,string Mod,string Problem)>() : Store.LoadProblems(p.Id);
             lock(gate) return new {
-                enabled=s.ModsEnabled, profile=p==null?null:p.Id,
+                enabled=s.ModsEnabled, profile=p==null?null:p.Id, unread=!whole,
                 profiles=profiles.Select(x=>new { id=x.Id, name=x.Name, count=x.Mods.Count, on=x.Mods.Count(m=>m.Enabled) }).ToArray(),
                 installed=p==null ? new object[0] : p.Mods.Select(m=>{ var c=Catalog.Find(m.Id); return (object)new { id=m.Id, name=m.Name, version=m.Version, on=m.Enabled, auto=m.Auto, previous=m.Previous, update=UpdateFor(c,m.Version),
                     listed=c!=null, about=c==null?"":c.Description, picture=c!=null && (c.Image.Length>0||c.Avatar.Length>0), absent=now!=null && now.Absent.Any(a=>a.Id==m.Id),
@@ -323,6 +323,7 @@ namespace Liveleek {
             return new {
                 card=mod!=null ? Card(mod,p) : new { id, name=have==null?id:have.Name, by="", about="No longer listed on PortWatch.", category="", version=have?.Version, on=have!=null && have.Enabled, works=new object[0], fits=true },
                 lead=mod==null || mod.Lead==mod.Description ? "" : mod.Lead, licence=mod?.Licence, stars=mod?.Stars, archived=mod!=null && mod.Archived, page=mod?.Page, loading, problem, readme, profile=p?.Name, previous=have?.Previous, auto=have!=null && have.Auto,
+                config=have==null ? null : ConfigView(id,p),
                 needs=got==null ? new string[0] : got.Needs.Select(NameOf).ToArray(), files=got==null ? 0 : got.Files.Count, left=got==null ? new List<string>() : got.LeftOut.Take(8).ToList(),
                 sha=got==null ? new object[0] : got.Assets.Select(x=>(object)new { name=x.Name, sha256=x.Sha256, size=ModStore.Size(x.Size) }).ToArray(),
                 releases=releases==null ? null : releases.Take(30).Select(x=>new { tag=x.Tag, at=x.At, pre=x.Pre, notes=x.Notes.Length>6000?x.Notes.Substring(0,6000)+"…":x.Notes, size=x.Assets.Sum(a=>a.Size)>0?ModStore.Size(x.Assets.Max(a=>a.Size)):"" }).ToArray()

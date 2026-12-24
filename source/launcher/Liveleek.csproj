@@ -14,10 +14,14 @@
     <EmbeddedResource Include="Resources/game.tsv" LogicalName="Liveleek.Game" />
     <EmbeddedResource Include="Resources/environment.tsv" LogicalName="Liveleek.Environment" />
     <EmbeddedResource Include="Resources/mod-recipes.json" LogicalName="Liveleek.ModRecipes" />
+    <EmbeddedResource Include="Resources/advice.json" LogicalName="Liveleek.Advice" />
     <EmbeddedResource Include="Resources/Liveleek.ico" LogicalName="Liveleek.Icon" />
     <EmbeddedResource Include="Resources/HeaderLogo.png" LogicalName="Liveleek.HeaderLogo" />
     <EmbeddedResource Include="Resources/Background.jpg" LogicalName="Liveleek.Background" />
     <EmbeddedResource Include="Resources/Skyline.webp" LogicalName="Liveleek.Skyline" />
+    <EmbeddedResource Include="Resources/SkylineClassic.jpg" LogicalName="Liveleek.SkylineClassic" />
     <EmbeddedResource Include="Web/index.html" LogicalName="Liveleek.Web" />
+    <EmbeddedResource Include="Web/logo.png" LogicalName="Liveleek.WebLogo" />
+    <EmbeddedResource Include="Web/wordmark.png" LogicalName="Liveleek.WebWordmark" />
   </ItemGroup>
 </Project>

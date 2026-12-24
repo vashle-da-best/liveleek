@@ -59,6 +59,7 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
             let (dll, symbol) = (&site.dll, &site.symbol);
             let text = format!("larp: unimplemented import {dll}!{symbol} called");
             crate::log_crash(&text);
+            larp_core::logging::flush();
             // SAFETY: plain Win32 calls without preconditions.
             unsafe {
                 if IsDebuggerPresent() != 0 {
