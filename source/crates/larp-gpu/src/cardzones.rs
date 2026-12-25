@@ -111,6 +111,9 @@
 /// What the graphics queue runs beside frame generation.
 mod beside;
 pub(crate) use beside::Clock;
+/// Changes between drawing and compute, and the barrier calls.
+mod switches;
+pub(crate) use switches::{CopyWhy, Wait, copied, skipped, waited, zeroed};
 
 use crate::host::HostList;
 use std::borrow::Cow;
@@ -184,6 +187,13 @@ pub(crate) fn called(what: Call) {
         CALLED[what as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
+
+/// The clears and copies that leave zeros where the title's discard would
+/// (`crate::barriers`, `zero_textures`), and what follows them up to the
+/// title's next work.
+pub(crate) const ZEROS: &str = "layer: zeros for shared textures, cleared";
+pub(crate) const ZEROS_COPIED: &str = "layer: zeros for shared textures, copied";
+pub(crate) const AFTER_ZEROS: &str = "the title's work behind the zeros";
 
 /// The mark behind the layer's answer to the title's upscaler dispatch
 /// ([`own`]; `crate::dlss`, `crate::fsr`): what the title records from
@@ -372,6 +382,7 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if !on() {
         return;
     }
+    switches::worked(&list.list);
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
@@ -932,6 +943,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     if times() {
         sum(queue, &m.marks, t);
         beside::landed(queue, &m.marks, t);
+        switches::landed(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -1284,6 +1296,13 @@ pub(crate) fn report() {
         if unsent.is_empty() { "none".to_owned() } else { unsent.join("; ") },
     );
     beside::report(frames);
+    switches::report(
+        frames,
+        crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(crate::queues::GRAPHICS))
+            .map(|(_, hz)| hz)
+            .filter(|&hz| hz != 0),
+    );
     let guides = crate::rrguide::counted().unwrap_or("no Ray Reconstruction guides made".to_owned());
     tracing::info!(
         "the card's time of the title's own cleanup of its ray tracing (LARP_CARD_TIMES), each however small, as ms a \

@@ -17789,6 +17789,7 @@ impl HostList {
     /// list's copies on the card read, [`meet`]), those bytes are what the
     /// shaders wrote without the wait; title writes to them reach the copy
     /// first, through its refresh.
+    #[track_caller]
     pub(crate) fn card_constants(&self, shadow: &crate::shadow::Shadow, address: u64, len: u64) -> Option<u64> {
         let (buffer, at) = self.card_constants_at(shadow, address, len)?;
         // SAFETY: a live buffer.
@@ -17798,6 +17799,7 @@ impl HostList {
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
     /// bytes) the copy is at: what a raw view of the bytes is made from (a
     /// table's constants, `crate::draw`).
+    #[track_caller]
     pub(crate) fn card_constants_at(
         &self,
         shadow: &crate::shadow::Shadow,

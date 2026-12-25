@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -47,6 +48,11 @@ opus-pure = "0.2.4"
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
+
+# opus-pure 0.2.4 with our AVX2 kernels, which give the same samples to the last bit; see
+# third_party/opus-pure/LIVELEEK.md.
+[patch.crates-io]
+opus-pure = { path = "third_party/opus-pure" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

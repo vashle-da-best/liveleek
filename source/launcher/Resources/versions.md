@@ -1,3 +1,9 @@
+# 1.3.60.ribbit | 2026-12-25
+Faster in the city: about 13% more frames downtown on our test PC, and nowhere slower.
+- The graphics card copied small blocks of data hundreds of times a frame before reading them, for no reason. That was our mistake, in every version since 1.3.27, and it is fixed.
+- On our test PC downtown went from 27.0 to 30.6 fps, a wet street from 28.4 to 31.0 and a fast drive from 25.4 to 26.3. Elsewhere the gain is smaller. Frames made by frame generation are not counted.
+- Decoding sound takes less work on processors with AVX2, and sounds exactly the same.
+
 # 1.3.59.ribbit | 2026-12-25
 A small update, mostly for the launcher and Setup.
 - The launcher sent its whole page to its own window over and over. After a search for saves that included every save found, and it could take gigabytes in a few hours. It now sends only what changed.

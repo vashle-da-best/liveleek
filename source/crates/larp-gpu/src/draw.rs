@@ -2193,6 +2193,18 @@ fn table_constants(
                 );
             }
         }
+        crate::cardzones::copied(|| crate::cardzones::CopyWhy {
+            list: list.id(),
+            address,
+            size,
+            low: (gpu % 256) as u32,
+            short: u64::from(size).next_multiple_of(256).saturating_sub(shadow.room(address)),
+            short_of_size: shadow.room(address) < u64::from(size),
+            flights: which == 0,
+            piece: shadow.pieces_buffer(),
+            object: shadow.object().is_some(),
+            copy: shadow.span(),
+        });
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::Copied(buffer, at))
     };
     if crate::host::late()
@@ -5215,6 +5227,7 @@ impl State {
                 // can never overrun the end of the shadow buffer.
                 let room = shadow.room(v.address).min(u64::from(v.size));
                 if room == 0 {
+                    crate::cardzones::skipped(0);
                     whole = false;
                     continue;
                 }
@@ -5255,6 +5268,7 @@ impl State {
             // can never overrun the end of the shadow buffer.
             let room = shadow.room(v.address).min(u64::from(v.size));
             if room == 0 {
+                crate::cardzones::skipped(1);
                 return false;
             }
             shadow.refresh(list, v.address, room, Ask::sized(Who::Index, room));

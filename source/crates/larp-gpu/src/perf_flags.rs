@@ -107,6 +107,15 @@ pub(crate) fn direct_table() -> bool {
     env_bool(&ON, "LARP_DIRECT_TABLE", "a table's answers for its direct constants")
 }
 
+/// `LARP_PIECE_ROOM` (on unless `0`/`off`): a buffer of pieces says how wide it
+/// is (`crate::shadow::Shadow::pieces`), so what lies in it is read there.
+/// `0`: it says 0 bytes, as before 1.3.60.
+#[inline]
+pub(crate) fn piece_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PIECE_ROOM", "the width of a buffer of pieces")
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: [`direct_table`]'s answer on this thread, if set.

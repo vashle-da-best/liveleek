@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 102] = [
+const RUNTIME_ONLY: [&str; 105] = [
     // How the card's time is measured, and when and how frame generation's
     // pictures are made and shown: none of the title's pipelines.
     "LARP_CARD_TIMES_RESOLVE",
@@ -69,6 +69,7 @@ const RUNTIME_ONLY: [&str; 102] = [
     // Which thread translates the lighting's lists: the same calls.
     "LARP_SUBRENDER_SPLIT",
     // How a bind finds the same views and constants with less work.
+    "LARP_PIECE_ROOM",
     "LARP_DIRECT_TABLE",
     "LARP_LIST_AHEAD",
     "LARP_LIST_WALK",
@@ -184,6 +185,9 @@ const RUNTIME_ONLY: [&str; 102] = [
     "LARP_PIECES_SEARCH",
     "LARP_PLACING_TURN",
     "LARP_STANDS",
+    // Which code decodes the sound.
+    "LARP_OPUS_SIMD",
+    "LARP_XMA_IMDCT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

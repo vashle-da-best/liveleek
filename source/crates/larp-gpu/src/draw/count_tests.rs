@@ -412,6 +412,19 @@ fn every_kind_of_call_is_told() {
     }
 }
 
+/// A buffer of pieces has room to its end: at a width of 0 (1.3.27 to 1.3.59)
+/// each table's constants in it were copied on the card before they were read.
+#[test]
+fn a_buffer_of_pieces_has_room_to_its_end() {
+    std::thread::spawn(|| {
+        let warp = Warp::new();
+        let pieces = crate::shadow::Shadow::pieces(warp.upload(&[0; 1024]), 0x10_0000, 1024);
+        assert_eq!([0, 256, 768, 1024].map(|at| pieces.room(0x10_0000 + at)), [1024, 768, 256, 0]);
+    })
+    .join()
+    .unwrap();
+}
+
 /// A copy written down with the bytes it reads is work between two calls, as
 /// one made at once is.
 #[test]

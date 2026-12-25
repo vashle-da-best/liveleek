@@ -386,7 +386,8 @@ fn apu_worker(inner: Arc<Inner>) {
         if requeue {
             let mut sched = lock_mutex(&inner.sched);
             sched.ready_streams.push_back(stream_idx);
-            if sched.idle_workers > 0 {
+            // This worker takes one entry itself right away; only a second one needs another thread.
+            if sched.ready_streams.len() > 1 && sched.idle_workers > 0 {
                 inner.work_cv.notify_one();
             }
         }
@@ -818,6 +819,7 @@ impl Stream {
             return None;
         }
         let channels = channels as usize;
+        choose_kernels();
         let decoder = match process {
             CONVERT_PCM => None,
             _ => Some(OpusDecoder::new(48_000, channels).ok()?),
@@ -1078,6 +1080,64 @@ fn opus_log(connection: usize, stream: usize, frames: Option<u32>) {
     }
 }
 
+/// `LARP_OPUS_SIMD=0`: the decoder as it was published, without our AVX2 kernels.
+fn choose_kernels() {
+    static CHOSEN: OnceLock<()> = OnceLock::new();
+    CHOSEN.get_or_init(|| {
+        let on = std::env::var("LARP_OPUS_SIMD").map_or(true, |v| v.trim() != "0");
+        opus_pure::set_fast(on);
+        tracing::info!(on, "audio decoder: AVX2 kernels (LARP_OPUS_SIMD)");
+    });
+}
+
+/// What one worker decoded, logged every [`Tally::EVERY`] packets (under a minute of play).
+#[derive(Default)]
+struct Tally {
+    packets: u32,
+    /// Speech, speech with a music layer on top, music.
+    kinds: [u32; 3],
+    /// Mono packets decoded into two channels.
+    widened: u32,
+    stereo: u32,
+    frames: u64,
+    time: std::time::Duration,
+}
+
+impl Tally {
+    const EVERY: u32 = 1 << 17;
+
+    fn add(&mut self, packet: &[u8], channels: usize, frames: usize, time: std::time::Duration) {
+        let toc = packet.first().copied().unwrap_or(0);
+        self.packets += 1;
+        self.kinds[match toc >> 3 {
+            0..=11 => 0,
+            12..=15 => 1,
+            _ => 2,
+        }] += 1;
+        let two = toc & 4 != 0;
+        self.stereo += u32::from(two);
+        self.widened += u32::from(channels == 2 && !two);
+        self.frames += frames as u64;
+        self.time += time;
+    }
+
+    fn report(&mut self) {
+        let [speech, hybrid, music] = self.kinds;
+        tracing::info!(
+            packets = self.packets,
+            speech,
+            hybrid,
+            music,
+            stereo = self.stereo,
+            mono_to_stereo = self.widened,
+            frames_each = self.frames / u64::from(self.packets.max(1)),
+            ns_each = (self.time.as_nanos() / u128::from(self.packets.max(1))) as u64,
+            "audio decoder: Opus packets of one worker"
+        );
+        *self = Self::default();
+    }
+}
+
 /// Decodes one Opus packet into `pcm`, returning the requested frame slice
 /// (`first_frame..`, at most `max_frames` frames), or `None` on a bad packet.
 fn decode_into_scratch<'a>(
@@ -1092,7 +1152,15 @@ fn decode_into_scratch<'a>(
     if pcm.len() < needed {
         pcm.resize(needed, 0.0);
     }
+    let start = std::time::Instant::now();
     let decoded = decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]).ok()?;
+    thread_local!(static TALLY: std::cell::RefCell<Tally> = std::cell::RefCell::default());
+    TALLY.with_borrow_mut(|tally| {
+        tally.add(packet, channels, decoded, start.elapsed());
+        if tally.packets >= Tally::EVERY {
+            tally.report();
+        }
+    });
     let first = (first_frame as usize).min(decoded);
     let count = (decoded - first).min(max_frames);
     Some(&pcm[first * channels..(first + count) * channels])
@@ -1925,6 +1993,63 @@ mod tests {
         assert_eq!(conv.input_head, 0);
         assert_eq!(conv.input_frames(), 0);
         assert!(conv.output.is_empty());
+    }
+
+    /// Our kernels against the decoder as published: the same bits, also with lost packets, for
+    /// speech, both layers and music, mono and stereo, with and without flush-to-zero.
+    #[test]
+    fn opus_kernels_give_the_same_samples() {
+        let sound: Vec<f32> = (0..96_000)
+            .map(|i| {
+                let (t, side) = ((i / 2) as f32 / 48_000.0, (i % 2) as f32);
+                let buzz = ((t * (130.0 + 30.0 * (t * 3.0).sin())).fract() < 0.1) as u8 as f32;
+                let tone = (t * 700.0 * std::f32::consts::TAU).sin() * (0.6 + 0.4 * (t * 9.0).sin());
+                let noise = ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 65_536.0 - 0.5;
+                0.3 * buzz + 0.2 * tone * (1.0 - 0.5 * side) + 0.05 * noise
+            })
+            .collect();
+        let mut streams = Vec::new();
+        for (application, rate) in [(Application::Voip, 24_000), (Application::Voip, 64_000), (Application::Audio, 96_000)] {
+            for channels in 1..=2 {
+                let mut encoder = OpusEncoder::new(48_000, channels, application).unwrap();
+                encoder.bitrate_bps = rate;
+                let input: Vec<f32> =
+                    if channels == 2 { sound.clone() } else { sound.iter().step_by(2).copied().collect() };
+                let mut packet = [0u8; 1500];
+                let packets: Vec<Vec<u8>> = input
+                    .chunks_exact(960 * channels)
+                    .map(|pcm| {
+                        let n = encoder.encode(pcm, 960, &mut packet).unwrap();
+                        packet[..n].to_vec()
+                    })
+                    .collect();
+                streams.push(packets);
+            }
+        }
+        let decode = |fast: bool| {
+            opus_pure::set_fast(fast);
+            let mut bits = Vec::new();
+            for packets in &streams {
+                for channels in 1..=2 {
+                    let mut decoder = OpusDecoder::new(48_000, channels).unwrap();
+                    let mut pcm = vec![0f32; MAX_FRAMES * channels];
+                    for (i, packet) in packets.iter().enumerate() {
+                        let (packet, room) = if i % 11 == 7 { (&[][..], 960) } else { (&packet[..], MAX_FRAMES) };
+                        let n = decoder.decode(packet, room, &mut pcm).unwrap();
+                        bits.extend(pcm[..n * channels].iter().map(|v| v.to_bits()));
+                    }
+                }
+            }
+            bits
+        };
+        assert!(decode(false) == decode(true), "different samples");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                super::super::placement::console_float_mode();
+                assert!(decode(false) == decode(true), "different samples with flush-to-zero");
+            });
+        });
+        opus_pure::set_fast(true);
     }
 
     #[test]

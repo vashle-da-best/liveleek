@@ -458,3 +458,6 @@ Performance & Diagnostics	LARP_RT_OMM_PLACED	0, 1	Only with ray tracing. 1: the 
 Performance & Diagnostics	LARP_PIECES_INDEX	0, 1	1: threads that ask where a streamed buffer's bytes are read a table of their own. 0: they stand for one lock, as before 1.3.59. The picture is the same. Read at start.
 Performance & Diagnostics	LARP_DSTORAGE_MERGE_HELD	0, 1	1: a disk read that serves several requests leaves out those at its ends whose results are held already. 0: the whole run is read first, as before 1.3.59. Read at start.
 Performance & Diagnostics	LARP_DSP_REVERB_SPARSE	0, 1	1: the reverb leaves out blocks of pure silence; the sound is the same to the bit. 0: every block goes through all of it, as before 1.3.59. Read at start.
+Performance & Diagnostics	LARP_OPUS_SIMD	0, 1	1: the Opus sound decoder uses faster code on processors that have AVX2; the sound is the same to the bit. 0: the decoder as it was published. Read at start.
+Performance & Diagnostics	LARP_XMA_IMDCT	0, 1	1: the XMA sound decoder uses faster code on processors that have AVX2; the sound is the same to the bit. 0: the plain code. Read at start.
+Performance & Diagnostics	LARP_PIECE_ROOM	0 to disable	On by default. The card reads small blocks of streamed geometry's data where they lie. 0: each is copied first, as from 1.3.27 to 1.3.59, which is slower. The picture is the same. Read at start.

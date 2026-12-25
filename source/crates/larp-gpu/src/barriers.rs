@@ -353,6 +353,7 @@ impl Buffer {
 }
 
 /// Emit scoped enhanced buffer barriers ahead of a card-side snapshot copy.
+#[track_caller]
 pub(crate) fn card_copy_before(
     list7: &ID3D12GraphicsCommandList7,
     src: &ID3D12Resource,
@@ -364,6 +365,7 @@ pub(crate) fn card_copy_before(
 }
 
 /// Emit scoped enhanced buffer barriers following a card-side snapshot copy.
+#[track_caller]
 pub(crate) fn card_copy_after(
     list7: &ID3D12GraphicsCommandList7,
     src: &ID3D12Resource,
@@ -591,6 +593,7 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
+#[track_caller]
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;
@@ -1275,6 +1278,7 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 #[cfg(feature = "diagnostics")]
+#[track_caller]
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
@@ -1295,6 +1299,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 
 /// Records the wait `wait` of the layer's own into `list` using targeted
 /// buffer barriers on `buffers` (`D3D12_BARRIER_TYPE_BUFFER`).
+#[track_caller]
 pub(crate) fn wait_buffers(
     list: &HostList,
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] wait: Wait,
@@ -1314,6 +1319,7 @@ pub(crate) fn wait_buffers(
 }
 
 /// One `Barrier` call of the buffer barriers `buffers` into `list7`.
+#[track_caller]
 pub(crate) fn record_buffers(list7: &ID3D12GraphicsCommandList7, buffers: &[Buffer]) {
     if buffers.is_empty() {
         return;
@@ -1323,13 +1329,27 @@ pub(crate) fn record_buffers(list7: &ID3D12GraphicsCommandList7, buffers: &[Buff
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
+#[track_caller]
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    counted(list7, globals);
     record_ordered(globals, textures, 0, |groups| {
         if !groups.is_empty() {
             // SAFETY: an open list; `Global` and `Texture` have the native D3D12
             // layouts, the groups live through the call, and resources are held.
             unsafe { list7.Barrier(groups) };
         }
+    });
+}
+
+/// Counts one of our `Barrier` calls for the card's timing.
+#[inline(always)]
+#[track_caller]
+fn counted(list7: &ID3D12GraphicsCommandList7, globals: &[Global]) {
+    use crate::cardzones::Wait;
+    crate::cardzones::waited(list7, || match globals {
+        [] => Wait::Named,
+        g if g.iter().any(|g| g.sync[0] & SYNC_ALL != 0) => Wait::All,
+        _ => Wait::Global,
     });
 }
 
@@ -1597,6 +1617,7 @@ impl Batch {
         true
     }
 
+    #[track_caller]
     pub(crate) fn flush(&mut self, list: &HostList) {
         if !self.is_empty() {
             if !self.globals.is_empty() {
@@ -1604,6 +1625,7 @@ impl Batch {
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            counted(&list.list7, &self.globals);
             record_ordered(&self.globals, &self.textures, self.prefix, |groups| {
                 if !groups.is_empty() {
                     // SAFETY: open list, textures held by HostList::stated.
@@ -1680,6 +1702,7 @@ pub(crate) fn title_groups_batched(list: &HostList, count: u32, groups: *const u
 }
 
 /// One `Barrier` call of `globals`, `buffers`, and `textures`.
+#[track_caller]
 fn record_groups(
     list7: &ID3D12GraphicsCommandList7,
     globals: &[Global],
@@ -1715,6 +1738,7 @@ fn record_groups(
     if count == 0 {
         return;
     }
+    counted(list7, globals);
     // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout,
     // `Buffer` `D3D12_BUFFER_BARRIER`'s, and `Texture` `D3D12_TEXTURE_BARRIER`'s,
     // the barriers outlive the call, and the resources they borrow are held
@@ -2165,11 +2189,14 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         // no clone. A planned one records the scratch's rewritten entries.
         let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
         record(&list.list7, &read.kept, first);
+        // (The title's batch is above, so what it waits for is not booked here.)
+        crate::cardzones::own(list, crate::cardzones::ZEROS);
         for &i in &scratch.cleared {
             let t = &read.textures[i];
             // SAFETY: the texture is borrowed from `read.copies`, live for the call.
             let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
             clear_range(&list.list7, texture, t.sub);
+            crate::cardzones::zeroed(texture, t.sub, false);
         }
         // (Behind the title's batch and the clears, whose textures are others.)
         if !read.copied.is_empty()
@@ -2177,11 +2204,13 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         {
             let (there, back) = copied_batch(&read.textures, &read.copied);
             if !there.is_empty() {
+                crate::cardzones::own(list, crate::cardzones::ZEROS_COPIED);
                 record(&list.list7, &[], &there);
                 for t in &there {
                     // SAFETY: as above.
                     let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
                     copy_zeros(&list.list7, texture, t.sub, zeros);
+                    crate::cardzones::zeroed(texture, t.sub, true);
                 }
                 scratch.then.extend(back);
             }
@@ -2189,6 +2218,7 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         if !scratch.then.is_empty() {
             record(&list.list7, &[], &scratch.then);
         }
+        crate::cardzones::own(list, crate::cardzones::AFTER_ZEROS);
         // Said once, and only when a clear was really recorded: a plan
         // with nothing picked (every candidate rejected) clears nothing.
         // The flag is only read on the steady path: once set, no write
@@ -2307,6 +2337,24 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
             unsafe { list.CopyTextureRegion(&to, 0, y, z, &from, None) };
         }
     }
+}
+
+/// The bytes of the range `sub` (a [`Texture::sub`]) of a texture as
+/// `desc`, as a copy lays them out (`crate::cardzones::zeroed`).
+pub(crate) fn zeroed_bytes(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, sub: [u32; 6]) -> u64 {
+    let Some(host) = crate::host::host() else { return 0 };
+    let mips = u32::from(desc.MipLevels).max(1);
+    let volume = desc.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let slices = if volume { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
+    let mut sum = 0;
+    for index in slice_range.flat_map(|slice| mip_range.clone().map(move |mip| mip + slice * mips)) {
+        let mut bytes = 0u64;
+        // SAFETY: a plain query of the device for one subresource.
+        unsafe { host.device.GetCopyableFootprints(desc, index, 1, 0, None, None, None, Some(&mut bytes)) };
+        sum += bytes;
+    }
+    sum
 }
 
 /// The batches [`zero_textures`] records: [`zeroed_batch`] of the call's

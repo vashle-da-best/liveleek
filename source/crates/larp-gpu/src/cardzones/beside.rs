@@ -28,7 +28,7 @@ use std::sync::Mutex;
 /// What a kind of work leaves of the card for work beside it, by its name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
-enum Class {
+pub(super) enum Class {
     Drawing,
     Compute,
     Builds,
@@ -39,14 +39,14 @@ enum Class {
 const CLASSES: [&str; 5] = ["drawing", "compute", "ray-tracing builds", "the upscaler", "copies, clears and other work"];
 
 impl Class {
-    fn of(name: &str) -> Class {
+    pub(super) fn of(name: &str) -> Class {
         if name.starts_with("draws") {
             Class::Drawing
         } else if name.contains("structure builds") {
             Class::Builds
         } else if name.contains("upscaling") {
             Class::Upscaler
-        } else if name.starts_with("cs ") || name.contains("[cs ") || name.starts_with("dispatches") {
+        } else if name.starts_with("compute ") || name.starts_with("cs ") || name.contains("[cs ") || name.starts_with("dispatches") {
             Class::Compute
         } else {
             Class::Other

@@ -2,14 +2,15 @@
 
 <p align="center"><img src="Liveleek-logo.png" alt="Liveleek" width="560"></p>
 
-Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.59.ribbit**.
+Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.60.ribbit**.
 
-[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.59.ribbit.md) · [Runtime options](docs/environment-variables.md)
+[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.60.ribbit.md) · [Runtime options](docs/environment-variables.md)
 
 Join the [Fluxer community](https://fluxer.gg/OA2xEDKf).
 
 ## What's new
 
+- **More frames in the city.** The graphics card no longer makes needless copies: about 13% more frames downtown on our test PC, and nowhere slower. See the [release notes](RELEASE-NOTES-1.3.60.ribbit.md).
 - **A launcher that stays small.** It no longer uses more and more memory while it is open. What is new opens once after an update, and Updates lists every version. See the [release notes](RELEASE-NOTES-1.3.59.ribbit.md).
 - **Faster and steadier driving** since 1.3.58. Lighting work is prepared on threads of its own, hot shaders are smaller, and shaders commonly met in play are loaded before the city appears. Coming from an older version, the first start takes much longer than usual. See the [release notes](RELEASE-NOTES-1.3.58.ribbit.md).
 - **Benchmark mode.** A fixed route flown with your settings, with a result and suggestions at the end. It is based on [rbench](https://github.com/PoolBoyVI/rbench) by PoolBoyVI and its contributors. See the [launcher guide](docs/liveleek-launcher.md#benchmark).
@@ -49,7 +50,7 @@ Benchmark mode is an edit of [rbench](https://github.com/PoolBoyVI/rbench) by Po
 
 Liveleek is based on LarpCity, descended from VIctory and CNF's larp. See [source identity](SOURCE-COMMIT.txt), [upstream notes](README-LarpCity.md), [source audit](docs/vodka-source-audit.md) and [license](LICENSE). The source is under `source/`.
 
-For a Windows build, install Rust 1.98.1, Visual Studio C++ Build Tools and the Windows SDK. Set `$env:LARP_BUILD = '1.3.59.ribbit'` and run `cargo build --release -p larp` from the Rust workspace. The launcher and Setup use the .NET SDK. See `source/launcher/Build.ps1` and `source/installer/Build.ps1`.
+For a Windows build, install Rust 1.98.1, Visual Studio C++ Build Tools and the Windows SDK. Set `$env:LARP_BUILD = '1.3.60.ribbit'` and run `cargo build --release -p larp` from the Rust workspace. The launcher and Setup use the .NET SDK. See `source/launcher/Build.ps1` and `source/installer/Build.ps1`.
 
 ## Research credits
 

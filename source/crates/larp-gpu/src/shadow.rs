@@ -2863,6 +2863,12 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         shadow.len = len;
+        // (Made above of no bytes; [`Shadow::room`] of an owned copy goes by
+        // its width. At 0 every constant view in it was copied first and
+        // every vertex and index view of it left out.)
+        if crate::perf_flags::piece_room() {
+            shadow.width = len;
+        }
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.pieces = true;
