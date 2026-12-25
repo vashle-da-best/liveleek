@@ -13,8 +13,10 @@ using System.Threading;
 namespace Liveleek {
     /// One mod of the catalog.
     internal sealed class CatalogMod {
-        internal string Id="", Name="", Repo="", Forge="", Category="", Description="", Lead="", Image="", Avatar="", Licence="", Homepage="", Latest="", LatestAt="", Page="", Listed="";
-        internal List<string> Also=new List<string>(), Topics=new List<string>();
+        internal string Id="", Name="", Repo="", Forge="", Category="", Description="", Lead="", Image="", Avatar="", Licence="", Homepage="", Latest="", LatestAt="", Page="", Listed="", Body="", Icon="";
+        internal List<string> Also=new List<string>(), Topics=new List<string>(), Shots=new List<string>();
+        /// The developer proved on PortWatch that the repository is theirs. It says nothing about the files.
+        internal bool OwnerVerified;
         /// (build name, says it works, reports)
         internal List<(string Build,string Name,int Yes,int Reports)> Works=new List<(string,string,int,int)>();
         internal int Likes, Stars;
@@ -36,7 +38,14 @@ namespace Liveleek {
     /// fetched is data: names and text are shown, never run, and a file is used only after its
     /// SHA-256 matched the one asked for.
     internal sealed class ModCatalog {
-        const string Feed="https://portwatch-vi.xyz/data/mods.json";
+        /// The list with its descriptions, icons and screenshots, then the plain one for when that
+        /// does not answer. Both hold the same mods. Not const: ModTests names its own.
+        internal static string[] Feeds={ "https://portwatch-vi.xyz/api/mods", "https://portwatch-vi.xyz/data/mods.json" };
+        /// PortWatch cuts a description at 8,000 characters; one this long may go on in the README.
+        const int CutBody=7900;
+        internal const int MostShots=6;
+        /// What Make cannot decode: drawings, and the videos some list among their pictures.
+        static readonly Regex Unreadable=new Regex(@"\.(svg|avif|mp4|webm)([?#]|\z)",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
         /// The list as people read it, named on the Mods page.
         internal const string Page="https://portwatch-vi.xyz/mods/";
         const string RecipesUrl="https://raw.githubusercontent.com/"+AutoUpdate.Repository+"/main/mod-recipes.json";
@@ -102,7 +111,7 @@ namespace Liveleek {
 
         /// Text at `url`, kept on disk with its ETag and asked for again only after `fresh`. With
         /// no connection, the kept copy whatever its age.
-        string Cached(string url,string file,TimeSpan fresh,int most,string accept=null,bool force=false) {
+        string Cached(string url,string file,TimeSpan fresh,int most,string accept=null,bool force=false,Action<string> check=null) {
             string path=Path.Combine(folder,file), tagPath=path+".etag";
             bool have=File.Exists(path);
             if(have && !force && DateTime.UtcNow-File.GetLastWriteTimeUtc(path)<fresh) return File.ReadAllText(path);
@@ -112,6 +121,7 @@ namespace Liveleek {
                     if(response.StatusCode==HttpStatusCode.NotFound) return null;
                     if(!response.IsSuccessStatusCode) throw new HttpRequestException(Said(response));
                     string text=Install.Utf8.GetString(Body(response,most,TimeSpan.FromSeconds(60)));
+                    check?.Invoke(text); // before the kept copy is replaced
                     Install.Write(path,text);
                     string etag=response.Headers.ETag==null ? "" : response.Headers.ETag.ToString();
                     if(etag.Length>0) Install.Write(tagPath,etag); else if(File.Exists(tagPath)) File.Delete(tagPath);
@@ -130,12 +140,33 @@ namespace Liveleek {
 
         /// Reads the list again if it is older than ten minutes (or `force`), and the recipes once a day.
         internal void Refresh(bool force) {
-            string text=Cached(Feed,"mods.json",TimeSpan.FromMinutes(10),LargestFeed,null,force);
-            if(text==null) throw new InvalidDataException("PortWatch has no mod list at its usual address.");
-            Take(text); Read=DateTime.UtcNow;
+            ReadList(force);
+            Tidy();
             try {
                 string json=Cached(RecipesUrl,"mod-recipes.json",TimeSpan.FromHours(force?1:24),4<<20);
                 if(json!=null) { var newer=ModRecipes.Parse(json); lock(gate) if(newer.Revision>recipes.Revision) recipes=newer; }
+            } catch(Exception e) when(Ordinary(e)) { }
+        }
+        internal void ReadList(bool force) { Take(ReadFeed(force)); Read=DateTime.UtcNow; }
+        /// The kept list while it is fresh, else the first of Feeds that answers with one. Without
+        /// any, the kept one whatever its age, unless the player asked for a new one.
+        string ReadFeed(bool force) {
+            bool have=File.Exists(FeedFile); string problem=null;
+            if(have && !force && DateTime.UtcNow-File.GetLastWriteTimeUtc(FeedFile)<TimeSpan.FromMinutes(10)) return File.ReadAllText(FeedFile);
+            foreach(string url in Feeds) {
+                try {
+                    string text=Cached(url,"mods.json",TimeSpan.Zero,LargestFeed,null,true,json=>{ if(!Parse(json).Any(x=>x.Listed.Length>0)) throw new InvalidDataException("PortWatch's mod list came back empty."); });
+                    if(text!=null) return text;
+                } catch(Exception e) when(Ordinary(e)) { problem??=e.Message; }
+            }
+            if(have && !force) return File.ReadAllText(FeedFile);
+            throw new InvalidDataException(problem??"PortWatch has no mod list at its usual address.");
+        }
+        /// Pictures nobody has looked at for a month go; one in use is fetched again every two weeks.
+        void Tidy() {
+            try {
+                foreach(var file in new DirectoryInfo(Path.Combine(folder,"pictures")).EnumerateFiles("*.jpg"))
+                    if(DateTime.UtcNow-file.LastWriteTimeUtc>TimeSpan.FromDays(30)) TryDelete(file.FullName);
             } catch(Exception e) when(Ordinary(e)) { }
         }
         void Take(string json) {
@@ -167,9 +198,13 @@ namespace Liveleek {
                     JsonElement release=default; if(gh.ValueKind==JsonValueKind.Object) gh.TryGetProperty("release",out release);
                     string forge=Text(x,"forge"); if(forge.Length==0) forge="github";
                     string page=Text(x,"repoUrl"); if(!page.StartsWith("https://",StringComparison.Ordinal)) page="https://github.com/"+repo;
+                    string about=Text(x,"summary").Trim(); if(about.Length==0) about=Text(gh,"description"); if(about.Length>300) about=about.Substring(0,300)+"…";
+                    string banner=Text(x,"bannerUrl"), licence=Text(gh,"licence");
                     result.Add(new CatalogMod {
                         Id=id, Repo=repo, Forge=forge, Category=category.Length==0?"other":category, Name=Text(x,"name").Length==0?id:Text(x,"name"),
-                        Description=Text(gh,"description"), Lead=Text(gh,"lead"), Image=Text(gh,"image"), Avatar=Text(gh,"avatar"), Licence=Text(gh,"licence"), Homepage=Text(gh,"homepage"),
+                        Description=about, Lead=Text(gh,"lead"), Image=banner.Length>0?banner:Text(gh,"image"), Avatar=Text(gh,"avatar"), Licence=licence.Length>0?licence:Text(x,"licence"),
+                        Body=Text(x,"body").Trim(), Icon=Text(x,"iconUrl"), OwnerVerified=True(x,"verified"),
+                        Shots=List(x,"gallery").Select(v=>v.ValueKind==JsonValueKind.String ? v.GetString() : Text(v,"url")).Where(v=>v.StartsWith("https://",StringComparison.Ordinal) && !Unreadable.IsMatch(v)).Distinct().Take(MostShots).ToList(), Homepage=Text(gh,"homepage"),
                         Latest=Text(release,"tag"), LatestAt=Text(release,"at"), Page=page, Archived=True(gh,"archived"), Listed=Text(x,"listedAt"),
                         Likes=(int)Number(x,"likes"), Stars=(int)Number(gh,"stars"), Trending=Number(x,"trending"),
                         Also=List(x,"also").Where(v=>v.ValueKind==JsonValueKind.String).Select(v=>v.GetString()).ToList(),
@@ -245,12 +280,13 @@ namespace Liveleek {
 
         /// The mod's own page text (its README), for the detail view; "" without one.
         internal string Readme(CatalogMod mod) {
-            if(mod.Forge!="github" && mod.Branch==null) return "";
+            if(mod.Body.Length>0 && mod.Body.Length<CutBody) return mod.Body;
+            if(mod.Forge!="github" && mod.Branch==null) return mod.Body;
             foreach(string name in new[]{"README.md","readme.md"}) {
                 string text=Cached("https://raw.githubusercontent.com/"+mod.Repo+"/"+(mod.Branch??"HEAD")+"/"+name,"readme\\"+CacheName(mod.Repo+name)+".md",TimeSpan.FromHours(12),2<<20);
                 if(!String.IsNullOrWhiteSpace(text)) return text.Length>40000 ? text.Substring(0,40000)+"\n\n…" : text;
             }
-            return "";
+            return mod.Body;
         }
 
         /// The release a share code names. On GitHub its files have a fixed address, so no lookup
@@ -357,10 +393,11 @@ namespace Liveleek {
         readonly SemaphoreSlim fetching=new SemaphoreSlim(4);
         /// `url`'s picture as a small data: address once it is here; null until then, or without one.
         /// `none`: there is no picture to be had at that address.
-        internal string Picture(string url,int width,int height,out bool none) {
+        /// `whole`: the picture fits inside the size; otherwise it fills it and its edges are cut.
+        internal string Picture(string url,int width,int height,out bool none,bool whole=false) {
             none=String.IsNullOrEmpty(url) || !url.StartsWith("https://",StringComparison.Ordinal);
             if(none) return null;
-            string key=width+"x"+height+"|"+url;
+            string key=width+"x"+height+(whole?"w":"")+"|"+url;
             lock(pictures) {
                 if(pictures.TryGetValue(key,out string have)) { none=have==null; return have; }
                 if(!asked.Add(key)) return null;
@@ -368,13 +405,13 @@ namespace Liveleek {
             ThreadPool.QueueUserWorkItem(_=>{
                 string made=null;
                 fetching.Wait();
-                try { made=Make(url,width,height,key); } catch(Exception e) when(Ordinary(e) || e is System.Runtime.InteropServices.ExternalException || e is OutOfMemoryException) { }
+                try { made=Make(url,width,height,key,whole); } catch(Exception e) when(Ordinary(e) || e is System.Runtime.InteropServices.ExternalException || e is OutOfMemoryException) { }
                 finally { fetching.Release(); }
                 lock(pictures) { if(pictures.Count>400) { pictures.Clear(); asked.Clear(); asked.Add(key); } pictures[key]=made; }
             });
             return null;
         }
-        string Make(string url,int width,int height,string key) {
+        string Make(string url,int width,int height,string key,bool whole) {
             string file=Path.Combine(folder,"pictures",CacheName(key)+".jpg");
             if(!File.Exists(file) || DateTime.UtcNow-File.GetLastWriteTimeUtc(file)>TimeSpan.FromDays(14)) {
                 byte[] bytes;
@@ -384,9 +421,9 @@ namespace Liveleek {
                 }
                 // Decoded and drawn again here: the page never gets a downloaded file as it came.
                 using(var input=new MemoryStream(bytes))
-                using(var picture=System.Drawing.Image.FromStream(input,false,true)) {
+                using(var picture=WebP.Is(bytes) ? WebP.Read(bytes,80_000_000) : System.Drawing.Image.FromStream(input,false,true)) {
                     if((long)picture.Width*picture.Height>80_000_000) return null;
-                    double scale=Math.Min(1,Math.Max((double)width/picture.Width,(double)height/picture.Height));
+                    double across=(double)width/picture.Width, down=(double)height/picture.Height, scale=Math.Min(1,whole ? Math.Min(across,down) : Math.Max(across,down));
                     int w=Math.Max(1,(int)(picture.Width*scale)), h=Math.Max(1,(int)(picture.Height*scale));
                     int cw=Math.Min(w,width), ch=Math.Min(h,height);
                     using(var small=new System.Drawing.Bitmap(cw,ch)) {

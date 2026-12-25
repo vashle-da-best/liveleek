@@ -61,6 +61,32 @@ namespace Liveleek {
             Require(ModManager.Compare("1.10","1.9")>0 && ModManager.Compare("v2","2.0.0")==0,"version order.");
         }
 
+        /// The list with descriptions and pictures, and the plain one behind it.
+        static void Lists(string root,int port,Dictionary<string,byte[]> served) {
+            const string rich="{\"mods\":[{\"id\":\"a-mod\",\"name\":\"A mod\",\"repo\":\"a/b\",\"listedAt\":\"2026-12-25\",\"category\":\"fun\",\"verified\":true,\"summary\":\" Short \",\"body\":\"# All of it\",\"iconUrl\":\"https://x/i.png\",\"bannerUrl\":\"https://x/b.png\",\"gallery\":[\"https://x/1.png\",\"http://x/2.png\",\"https://x/4.svg?raw=true\",{\"url\":\"https://x/3.png\"},\"https://x/1.png\",7],\"gh\":{\"description\":\"Other\",\"image\":\"https://x/g.png\"}}]}";
+            const string plain="{\"mods\":[{\"id\":\"a-mod\",\"name\":\"A mod\",\"repo\":\"a/b\",\"listedAt\":\"2026-12-25\",\"category\":\"fun\",\"gh\":{\"description\":\"Other\",\"image\":\"https://x/g.png\"}}]}";
+            var mod=ModCatalog.Parse(rich)[0]; var bare=ModCatalog.Parse(plain)[0];
+            Require(mod.Description=="Short" && mod.Body=="# All of it" && mod.Icon=="https://x/i.png" && mod.Image=="https://x/b.png" && mod.OwnerVerified && String.Join(" ",mod.Shots)=="https://x/1.png https://x/3.png","the full list was read wrongly.");
+            Require(bare.Description=="Other" && bare.Body=="" && bare.Icon=="" && bare.Image=="https://x/g.png" && !bare.OwnerVerified && bare.Shots.Count==0,"the plain list was read wrongly.");
+            using(var hidden=typeof(ModCatalog).Assembly.GetManifestResourceStream("Liveleek.Skyline")) using(var all=new MemoryStream()) {
+                hidden.CopyTo(all); byte[] webp=all.ToArray(); Require(WebP.Is(webp) && !WebP.Is(Zip(("a","b"))),"WebP is not told from other files.");
+                using(var picture=WebP.Read(webp,80_000_000)) { var seen=new HashSet<int>(); for(int i=0;i<64;i++) seen.Add(picture.GetPixel(picture.Width*(i%8)/8,picture.Height*(i/8)/8).ToArgb()); Require(picture.Width>100 && picture.Height>50 && seen.Count>8,"a WebP picture came out empty."); }
+                try { WebP.Read(webp,100).Dispose(); throw new Exception("Mods: a WebP picture over the limit was read."); } catch(InvalidDataException) { }
+                Array.Resize(ref webp,40); try { WebP.Read(webp,80_000_000).Dispose(); throw new Exception("Mods: half a WebP picture was read."); } catch(System.Runtime.InteropServices.ExternalException) { } catch(Exception e) when(ModCatalog.Ordinary(e)) { }
+            }
+            string at="http://127.0.0.1:"+port+"/"; var was=ModCatalog.Feeds; ModCatalog.Feeds=new[]{ at+"rich", at+"plain" };
+            Action<string,string> serve=(name,text)=>{ lock(served) { if(text==null) served.Remove(name); else served[name]=Encoding.UTF8.GetBytes(text); } };
+            try {
+                string folder=Path.Combine(root,"lists"), kept=Path.Combine(folder,"mods.json"); var catalog=new ModCatalog(folder);
+                Func<bool,string> read=again=>{ catalog.ReadList(again); return catalog.Find("a-mod")?.Description; };
+                serve("rich",rich); serve("plain",plain); Require(read(true)=="Short" && catalog.Readme(catalog.Find("a-mod"))=="# All of it","the full list is not the one used.");
+                foreach(string broken in new[]{ null, "<html>", "{\"mods\":[]}", "{\"mods\":7}" }) { serve("rich",broken); Require(read(true)=="Other","the plain list did not step in for: "+broken); }
+                // Neither answers: the kept list stays as it was, and only a player who asked is told.
+                serve("plain","<html>"); string before=File.ReadAllText(kept); File.SetLastWriteTimeUtc(kept,DateTime.UtcNow.AddDays(-1));
+                Require(read(false)=="Other" && File.ReadAllText(kept)==before,"the kept list was lost."); Refuses("no list, and nothing said.",()=>read(true)); Require(File.ReadAllText(kept)==before,"a broken list was kept.");
+            } finally { ModCatalog.Feeds=was; serve("rich",null); serve("plain",null); }
+        }
+
         internal static void Run(string root) {
             Layouts(); Versions();
             var served=new Dictionary<string,byte[]>();
@@ -70,7 +96,7 @@ namespace Liveleek {
                 new Thread(()=>{ try { while(true) { var c=web.GetContext(); byte[] data; lock(served) served.TryGetValue(Uri.UnescapeDataString(c.Request.Url.AbsolutePath.Substring(1)),out data);
                     if(data==null) c.Response.StatusCode=404; else { c.Response.ContentLength64=data.Length; c.Response.OutputStream.Write(data,0,data.Length); } c.Response.Close(); } } catch(Exception e) when(e is HttpListenerException || e is ObjectDisposedException || e is InvalidOperationException) { } }) { IsBackground=true }.Start();
                 ModCatalog.Reroute=url=>new Uri("http://127.0.0.1:"+port+"/"+Uri.EscapeDataString(url.Split('/').Last()));
-                try { Whole(Path.Combine(root,"mods-test"),served); } finally { ModCatalog.Reroute=null; web.Stop(); }
+                try { Lists(root,port,served); Whole(Path.Combine(root,"mods-test"),served); } finally { ModCatalog.Reroute=null; web.Stop(); }
             }
         }
 

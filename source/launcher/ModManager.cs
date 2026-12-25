@@ -244,10 +244,10 @@ namespace Liveleek {
         }
         internal void Open(string id) {
             var mod=Catalog.Find(id);
-            lock(gate) { open=id; openProblem=null; openReadme=null; openReleases=null; openLoading=mod!=null; configs=null; configPlace=configText=configProblem=null; }
+            lock(gate) { open=id; openProblem=null; openReadme=mod==null || mod.Body.Length==0 ? null : mod.Body; openReleases=null; openLoading=mod!=null; configs=null; configPlace=configText=configProblem=null; }
             if(mod==null) return;
             Task.Run(()=>{
-                string problem=null, readme=""; List<ModRelease> releases=null;
+                string problem=null, readme=mod.Body; List<ModRelease> releases=null;
                 try { releases=Catalog.Releases(mod); } catch(Exception e) when(ModCatalog.Ordinary(e)) { problem=e.Message; }
                 try { readme=Catalog.Readme(mod); } catch(Exception e) when(ModCatalog.Ordinary(e)) { }
                 lock(gate) if(open==id) { openLoading=false; openProblem=problem; openReleases=releases; openReadme=readme; }
@@ -263,12 +263,17 @@ namespace Liveleek {
         object Card(CatalogMod mod,ModProfile p) {
             var have=p==null ? null : p.Find(mod.Id); var recipe=Catalog.Recipe(mod.Id);
             return new { id=mod.Id, name=mod.Name, by=mod.Repo.Split('/')[0], about=mod.Description.Length>0?mod.Description:mod.Lead, category=mod.Category, likes=mod.Likes, latest=mod.Latest, date=mod.LatestAt,
-                picture=mod.Image.Length>0||mod.Avatar.Length>0, works=Reports(mod), fits=FitsHere(mod), blocked=recipe==null?null:recipe.Blocked,
+                picture=mod.Image.Length>0||mod.Avatar.Length>0, icon=mod.Icon.Length>0, works=Reports(mod), fits=FitsHere(mod), blocked=recipe==null?null:recipe.Blocked,
                 version=have==null?null:have.Version, on=have!=null && have.Enabled, update=have==null?null:UpdateFor(mod,have.Version) };
         }
         /// The picture of a mod, or its author's, as a data: address; null while it is on its way or without one.
+        /// "icon:" before the id asks for its icon, "shot:N:" for its screenshot N. No id holds a colon.
         internal string Picture(string id,bool large) {
-            var mod=Catalog.Find(id); if(mod==null) return null;
+            string[] part=(id??"").Split(':'); int n=0;
+            var mod=Catalog.Find(part.Last()); if(mod==null) return null;
+            if(part.Length==2 && part[0]=="icon") return Catalog.Picture(mod.Icon,96,96,out _);
+            if(part.Length==3 && part[0]=="shot") return Int32.TryParse(part[1],out n) && n>=0 && n<mod.Shots.Count ? Catalog.Picture(mod.Shots[n],800,450,out _,true) : null;
+            if(part.Length!=1) return null;
             int w=large?960:384, h=large?400:160;
             return Catalog.Picture(mod.Image,w,h,out bool none) ?? (none || mod.Image.Length==0 ? Catalog.Picture(mod.Avatar,160,160,out _) : null);
         }
@@ -322,7 +327,7 @@ namespace Liveleek {
             lock(gate) { loading=openLoading; problem=openProblem; readme=openReadme; releases=openReleases; }
             return new {
                 card=mod!=null ? Card(mod,p) : new { id, name=have==null?id:have.Name, by="", about="No longer listed on PortWatch.", category="", version=have?.Version, on=have!=null && have.Enabled, works=new object[0], fits=true },
-                lead=mod==null || mod.Lead==mod.Description ? "" : mod.Lead, licence=mod?.Licence, stars=mod?.Stars, archived=mod!=null && mod.Archived, page=mod?.Page, loading, problem, readme, profile=p?.Name, previous=have?.Previous, auto=have!=null && have.Auto,
+                lead=mod==null || mod.Lead==mod.Description ? "" : mod.Lead, shots=mod==null ? 0 : mod.Shots.Count, owner=mod!=null && mod.OwnerVerified, licence=mod?.Licence, stars=mod?.Stars, archived=mod!=null && mod.Archived, page=mod?.Page, loading, problem, readme, profile=p?.Name, previous=have?.Previous, auto=have!=null && have.Auto,
                 config=have==null ? null : ConfigView(id,p),
                 needs=got==null ? new string[0] : got.Needs.Select(NameOf).ToArray(), files=got==null ? 0 : got.Files.Count, left=got==null ? new List<string>() : got.LeftOut.Take(8).ToList(),
                 sha=got==null ? new object[0] : got.Assets.Select(x=>(object)new { name=x.Name, sha256=x.Sha256, size=ModStore.Size(x.Size) }).ToArray(),

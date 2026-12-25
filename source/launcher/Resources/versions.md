@@ -1,3 +1,11 @@
+# 1.3.60.1.ribbit | 2026-12-26
+Better mod pages. The game itself runs exactly as in 1.3.60.
+- Mod pages show the author's full description and screenshots. Select a screenshot to enlarge it.
+- Mods have their own icons and banners in Discover.
+- Pictures in the WebP format now show.
+- A mod's page says when its developer has proved on PortWatch that the project is theirs. That is not a check of its files.
+- If PortWatch's full list does not answer, the launcher uses its plain one.
+
 # 1.3.60.ribbit | 2026-12-25
 Faster in the city: about 13% more frames downtown on our test PC, and nowhere slower.
 - The graphics card copied small blocks of data hundreds of times a frame before reading them, for no reason. That was our mistake, in every version since 1.3.27, and it is fixed.

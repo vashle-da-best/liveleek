@@ -5,7 +5,7 @@ Open **Mods** in the launcher. The global switch controls whether mods load when
 ## Find and install
 
 1. Open **Discover** and search or filter the PortWatch catalog. Use **Show untested** to include entries without the usual compatibility reports.
-2. Open a mod card to read its description, versions, dependencies and compatibility reports. Select **Install** to add it to the active profile. The launcher can create the first profile for you.
+2. Open a mod card to see its description, screenshots, versions, dependencies and compatibility reports. Select **Install** to add it to the active profile. The launcher can create the first profile for you.
 3. Use **My mods** to enable individual mods, update them, remove them or repair missing files. **Update all** appears when updates are available.
 
 ## Profiles
@@ -18,7 +18,9 @@ Only install mods you trust. Compatibility reports come from players and do not 
 
 ## Where the mods come from
 
-The list, its likes and its compatibility reports are indexed from [PortWatch](https://portwatch-vi.xyz/mods/). Launchers are left out, and Liveleek adds ReShade and its standard effects. Files are downloaded straight from each mod's own project page, and ReShade from reshade.me. Liveleek does not make, host or review them.
+The list, with its descriptions, pictures, likes and compatibility reports, is indexed from [PortWatch](https://portwatch-vi.xyz/mods/). Launchers are left out, and Liveleek adds ReShade and its standard effects. Files are downloaded straight from each mod's own project page, and ReShade from reshade.me. Liveleek does not make, host or review them.
+
+**Owner verified** on a mod's page means its developer proved on PortWatch that the project is theirs. It does not mean anyone checked the files.
 
 ## Mods that draw over the game
 

@@ -1,8 +1,9 @@
-Liveleek 1.3.60.ribbit source snapshot
+Liveleek 1.3.60.1.ribbit source snapshot
 
+Runtime version: 1.3.60.ribbit
 Runtime source commit: 5b05107bf20a4ae697c715a0cdd5ba4c092c0b75
 Runtime SHA-256: 746089593663c0bcbaead446e7c6faf78244b783489fe7827deef564f539fe61
 Compat runtime (any x86-64) SHA-256: 688795b5a2854c4ec64d213a40d6c88200089d154cac803efa0f58809fcd442a
-Launcher SHA-256: 70f1ee1b1ab8c9c466c1edbb9c205f3b4d41d246ec725a776bb2bf989e700a9f
+Launcher SHA-256: 201b8a5f27ac036cb950e878bbb87522e04a51edcde2fd83691c309e08dd926a
 Compiled shader-replace files: 275
-Setup SHA-256: e6e853887c6ca3319164d2096376b128ac2b0cf2eb22335ed6b9bf78c101416d
+Setup SHA-256: 010596f310f6633d4ea57489d03b1b8d19e3a668a125db2bfb4b8d2959204651
