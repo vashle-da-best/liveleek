@@ -238,7 +238,7 @@ namespace Liveleek {
                 hw.DeveloperModeEnabled = devOn;
 
                 Row(rows, "Windows Developer Mode", WizardInfoLabel(
-                    (devOn ? "Enabled" : "Disabled")+" — you do not need it. Liveleek already keeps the graphics driver's background shader work to one processor. Developer Mode is only needed for LARP_D3D12_BACKGROUND=0 on Advanced, which stops that work.",
+                    (devOn ? "Enabled" : "Disabled")+" — you do not need it. Liveleek already keeps the graphics driver's background shader work out of the game's way (on one processor, using spare processors only when idle). Developer Mode is only needed for LARP_D3D12_BACKGROUND=0 on Advanced, which stops that work.",
                     false));
 
                 var enableDev = Action(devOn ? "Already enabled" : "Enable Developer Mode (Admin)", () => {

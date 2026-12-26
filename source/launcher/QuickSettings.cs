@@ -65,7 +65,7 @@ namespace Liveleek {
                 "","As chosen in the F10 menu","off|0","Off","mini|small","Small","medium|1","Medium"),
             // ---- Performance --------------------------------------------------------------
             Toggle("Performance",Loading,"LARP_DSTORAGE_TURNOVER","Keep the texture store fresh","When the on-disk texture store is full, new textures replace the oldest, so it follows where you play.","0","",No,new[]{"1","on","true"}),
-            Toggle("Performance",Loading,"LARP_D3D12_BACKGROUND","Keep driver shader work out of the way","Holds the graphics driver's own background shader work to one processor. Off leaves it free, as Windows does, which can cost frame rate in the first minutes.","1","",new[]{"on","true","yes"}),
+            Toggle("Performance",Loading,"LARP_D3D12_BACKGROUND","Keep driver shader work out of the way","Holds the graphics driver's own background shader work to one processor, using spare processors only while the card is the limit and processors are idle. Off leaves it free, as Windows does, which can cost frame rate in the first minutes.","1","",new[]{"on","true","yes"},new[]{"spare"}),
             Toggle("Performance",Loading,"LARP_VRAM_RESERVE_MB","Reserve video memory for the game","Asks Windows to keep the card's memory for the game while it is in front, so other programs press on it less.","0","",No,new[]{"auto"}),
             Toggle("Performance",Loading,"LARP_PRECISE_SLEEP","Precise short waits","Serves the game's 1 and 2 ms waits more exactly. Made no difference to frame rate when measured; turn off again if sound misbehaves.","","1",new[]{"0","off","false"},Yes),
             // New profiles start with "oldest" (Profile.AddedDefaults), the runtime itself with "fair".

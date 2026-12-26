@@ -2584,6 +2584,11 @@ unsafe fn record_prepared_commands(
         list4.SetPipelineState(&prepared.pipe.pso);
         let heaps = [Some(prepared.views.heap.clone()), Some(prepared.sampler_heap.clone())];
         list4.SetDescriptorHeaps(&heaps);
+        if let Some(host) = host {
+            // (No later pass or clear may name a slot of the title's heap
+            // before the next draw or dispatch sets it again.)
+            host.set_bound_view_heap(0);
+        }
         list4.SetComputeRootDescriptorTable(3, prepared.sampler_gpu);
         for item in &prepared.items {
             let raw_consts = item.constants.as_u32_slice();

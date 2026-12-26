@@ -16,6 +16,10 @@
 //! was the same while they ran and after, so no gain from their work was
 //! seen there.
 //!
+//! That was wrong as a whole: the work pays in later runs ([`wide`], with
+//! what was measured on 26 December 2026), so since then the threads are let
+//! go while there is room for them.
+//!
 //! What is done, by [`Mode`]: a hard limit to one processor. Not
 //! `SetThreadSelectedCpuSets`: Microsoft calls CPU sets a soft affinity that
 //! the system may pass over, and the hard one is what was measured. It is
@@ -83,11 +87,16 @@ use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
 /// What `LARP_D3D12_BACKGROUND` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// Unset: the work is allowed, its threads held to one processor.
+    /// `hold`: the work is allowed, its threads held to one processor (what
+    /// unset meant in 1.3.58 to 1.3.60).
     Confined,
     /// `steady`: as [`Mode::Confined`], at normal priority instead of idle,
     /// so that none stands for seconds in the middle of its work.
     Steady,
+    /// Unset, or `spare`: as [`Mode::Confined`], but let go while processors stand
+    /// idle and the card, not the processor, is what a frame waits for
+    /// ([`wide`]).
+    Spare,
     /// `1`: the work is allowed and its threads are as Windows has them.
     Free,
     /// `0`: the work is stopped, or [`Mode::Confined`] where Windows
@@ -98,12 +107,12 @@ pub(crate) enum Mode {
 impl Mode {
     /// Whether the threads are held to one processor.
     fn confines(self) -> bool {
-        matches!(self, Mode::Confined | Mode::Steady)
+        matches!(self, Mode::Confined | Mode::Steady | Mode::Spare)
     }
 }
 
 /// The words `LARP_D3D12_BACKGROUND` takes.
-const WORDS: [&str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "steady"];
+const WORDS: [&str; 11] = ["0", "off", "false", "no", "1", "on", "true", "yes", "steady", "spare", "hold"];
 
 /// `LARP_D3D12_BACKGROUND`'s mode; a value that is no word warns and is as
 /// unset.
@@ -111,8 +120,9 @@ pub(crate) fn parse(value: Option<&OsStr>) -> Mode {
     match larp_core::switch::word_in("LARP_D3D12_BACKGROUND", value, &WORDS) {
         Some("0" | "off" | "false" | "no") => Mode::Stopped,
         Some("steady") => Mode::Steady,
+        Some("hold") => Mode::Confined,
+        None | Some("spare") => Mode::Spare,
         Some(_) => Mode::Free,
-        None => Mode::Confined,
     }
 }
 
@@ -282,6 +292,110 @@ pub fn each_own(mut f: impl FnMut(u32, Own, HANDLE)) {
     }
 }
 
+/// [`Mode::Spare`]: whether the threads may leave their processor until the
+/// next look. `idle`: how many processors stood idle or ran these threads
+/// since the last look; `empty`: how much of that time the
+/// card had nothing of ours to do (`None`: not known). It takes less to
+/// stay let go than to be let go, so that it does not swing.
+///
+/// Why at all (26 December 2026, 5800X3D, RTX 5070, the coast, frame
+/// generation on): what the driver makes there is kept from one start to
+/// the next. After three runs with the threads free a frame took 35.2 ms
+/// where three runs with them held had stood at 36.0, and it stayed at 35.2
+/// with them held again. Held, they got about half of the one processor,
+/// which the title wants too.
+///
+/// Idle processors alone do not do, however many: the title is kept on the
+/// faster ones, which may all be taken while the others idle.
+fn wide(idle: f64, empty: Option<f64>, was: bool) -> bool {
+    let (least, most_empty) = if was { (2.0, 0.03) } else { (3.0, 0.02) };
+    idle >= least && empty.is_some_and(|e| e <= most_empty)
+}
+
+/// Whether this process may use only some of the PC's processors (the user's
+/// doing): the idle ones may then be the others, so the threads stay held. A
+/// mask of 0 says nothing (not read, or a process in several groups).
+fn narrowed() -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut ours, mut system) = (0usize, 0usize);
+    // SAFETY: the process's own pseudo handle and two places on this stack.
+    let read = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut system) } != 0;
+    read && ours != 0 && ours != system
+}
+
+/// The clocks [`wide`] is asked with, at one moment.
+struct Clocks {
+    at: std::time::Instant,
+    /// 100 ns that all processors together stood idle.
+    idle: u64,
+    /// 100 ns that each of the driver's threads has run, by its id.
+    ran: Vec<(u32, u64)>,
+    empty_us: Option<u64>,
+}
+
+impl Clocks {
+    fn now() -> Option<Self> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetSystemTimes, GetThreadTimes};
+        let whole = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        let mut idle = FILETIME::default();
+        // SAFETY: an output of the right kind; the other two are not asked.
+        if unsafe { GetSystemTimes(&mut idle, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+            return None;
+        }
+        let mut ran = Vec::new();
+        each(|id, thread| {
+            let [mut made, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+            // SAFETY: an open thread's handle and outputs of the right kind.
+            if unsafe { GetThreadTimes(thread, &mut made, &mut ended, &mut kernel, &mut user) } != 0 {
+                ran.push((id, whole(kernel) + whole(user)));
+            }
+        });
+        Some(Self { at: std::time::Instant::now(), idle: whole(idle), ran, empty_us: crate::host::card_empty_us() })
+    }
+
+    /// Between `last` and this: processors idle or with the driver's
+    /// threads on them, and the part of the time the card was empty.
+    fn since(&self, last: &Self) -> (f64, Option<f64>) {
+        let took = self.at.duration_since(last.at).as_secs_f64().max(1e-3);
+        let ran: u64 = self
+            .ran
+            .iter()
+            .filter_map(|&(id, ran)| last.ran.iter().find(|l| l.0 == id).map(|l| ran.saturating_sub(l.1)))
+            .sum();
+        let idle = (self.idle.saturating_sub(last.idle) + ran) as f64 / 1e7 / took;
+        let empty = self.empty_us.map(|us| (us.saturating_sub(last.empty_us.unwrap_or(us)) as f64 / 1e6 / took).min(1.0));
+        (idle, empty)
+    }
+}
+
+/// The processors each thread had before it was held, by its id: what it is
+/// given back.
+static HAD: Mutex<Vec<(u32, GROUP_AFFINITY)>> = Mutex::new(Vec::new());
+
+/// Holds `thread` or gives it back what it had.
+fn hold_or_free(id: u32, thread: HANDLE, free: bool) -> Held {
+    use windows_sys::Win32::System::Threading::{GetThreadGroupAffinity, SetThreadGroupAffinity};
+    let mut had = HAD.lock().unwrap_or_else(|e| e.into_inner());
+    if !free {
+        let mut may = GROUP_AFFINITY::default();
+        // SAFETY: a thread's handle and an output of the right kind.
+        if unsafe { GetThreadGroupAffinity(thread, &mut may) } != 0 && may.Mask.count_ones() > 1 {
+            had.retain(|h| h.0 != id);
+            had.push((id, may));
+        }
+        return hold(thread);
+    }
+    if let Some(at) = had.iter().position(|h| h.0 == id) {
+        let (_, mask) = had.swap_remove(at);
+        // SAFETY: a thread's handle; the mask is the one it had.
+        if unsafe { SetThreadGroupAffinity(thread, &mask, std::ptr::null_mut()) } == 0 {
+            return Held::Refused;
+        }
+    }
+    Held::Free
+}
+
 /// What a pass did to a thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
@@ -289,6 +403,8 @@ enum Held {
     Now(u16, u8),
     /// It may use one processor only: held before, or so from its start.
     Before,
+    /// [`Mode::Spare`]: let go for now.
+    Free,
     Refused,
 }
 
@@ -316,6 +432,11 @@ fn hold(thread: HANDLE) -> Held {
 /// holds each to one processor; what was done to each. `None`: this system
 /// does not list our threads.
 fn pass(mode: Mode) -> Option<Vec<Held>> {
+    pass_with(mode, false)
+}
+
+/// [`pass`]; `free`: the threads are let go instead ([`Mode::Spare`]).
+fn pass_with(mode: Mode, free: bool) -> Option<Vec<Held>> {
     use windows_sys::Win32::System::Threading::{
         GetExitCodeThread, GetThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL,
     };
@@ -343,7 +464,7 @@ fn pass(mode: Mode) -> Option<Vec<Held>> {
             GetThreadId(thread.0)
         };
         if mode.confines() {
-            let held = hold(thread.0);
+            let held = if mode == Mode::Spare { hold_or_free(id, thread.0, free) } else { hold(thread.0) };
             // (Once it is held, or it would run anywhere at that priority.)
             if mode == Mode::Steady && held != Held::Refused {
                 // SAFETY: an open thread's handle that may set.
@@ -353,6 +474,7 @@ fn pass(mode: Mode) -> Option<Vec<Held>> {
         }
         found.push((id, thread));
     }
+    HAD.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| found.iter().any(|f| f.0 == h.0));
     *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = found;
     *OURS.lock().unwrap_or_else(|e| e.into_inner()) = ours;
     Some(done)
@@ -389,8 +511,31 @@ fn watch(mode: Mode) {
     let mut at = None;
     let (mut passes, mut quiet) = (0u32, 0u32);
     let (mut said, mut warned) = (false, false);
+    let mut clocks: Option<Clocks> = None;
+    let mut free = false;
+    // Seconds let go, of how many, since the last line of it.
+    let (mut freed, mut looked) = (0.0f64, 0.0f64);
     loop {
-        let Some(done) = pass(mode) else {
+        if mode == Mode::Spare {
+            let now = Clocks::now();
+            if let (Some(now), Some(last)) = (&now, &clocks) {
+                let took = now.at.duration_since(last.at).as_secs_f64();
+                looked += took;
+                freed += if free { took } else { 0.0 };
+                let (idle, empty) = now.since(last);
+                free = !narrowed() && wide(idle, empty, free);
+                if looked >= 60.0 {
+                    tracing::info!(
+                        "driver's background threads: let go for {freed:.0} of the last {looked:.0} s; now {idle:.1} \
+                         processors idle or theirs, the card empty {}",
+                        empty.map_or("not known".to_owned(), |e| format!("{:.1}% of the time", e * 100.0))
+                    );
+                    (freed, looked) = (0.0, 0.0);
+                }
+            }
+            clocks = now;
+        }
+        let Some(done) = pass_with(mode, free) else {
             tracing::warn!("driver's background threads: this system does not list our threads; they stay as they are");
             return;
         };
@@ -409,7 +554,7 @@ fn watch(mode: Mode) {
                     tracing::warn!("driver's background threads: Windows refused to confine one; it stays as it was");
                 }
                 Held::Before => held += 1,
-                Held::Refused => {}
+                Held::Free | Held::Refused => {}
             }
         }
         passes = passes.saturating_add(1);
@@ -428,7 +573,9 @@ fn watch(mode: Mode) {
         } else if said && new > 0 {
             tracing::debug!("driver's background threads: {new} confined at this pass, {held} in all");
         }
-        std::thread::sleep(Duration::from_secs(if said || passes >= QUICK { 5 } else { 1 }));
+        // (Let go, they are looked after more often: the title may want its
+        // processors back.)
+        std::thread::sleep(Duration::from_secs(if !free && (said || passes >= QUICK) { 5 } else { 1 }));
     }
 }
 
@@ -444,11 +591,12 @@ mod tests {
     };
 
     #[test]
-    fn unset_confines_a_yes_frees_and_a_no_stops() {
+    fn unset_uses_what_is_spare_a_yes_frees_and_a_no_stops() {
         let mode = |v: &str| parse(Some(OsStr::new(v)));
-        assert_eq!(parse(None), Mode::Confined);
+        assert_eq!(parse(None), Mode::Spare);
+        assert_eq!(mode(" Hold "), Mode::Confined);
         for unset in ["", " ", "2", "confine me"] {
-            assert_eq!(mode(unset), Mode::Confined, "{unset:?}");
+            assert_eq!(mode(unset), Mode::Spare, "{unset:?}");
         }
         for free in ["1", "on", " True ", "yes"] {
             assert_eq!(mode(free), Mode::Free, "{free:?}");
@@ -456,6 +604,7 @@ mod tests {
         for steady in ["steady", " Steady "] {
             assert_eq!(mode(steady), Mode::Steady, "{steady:?}");
         }
+        assert_eq!(mode(" Spare "), Mode::Spare);
         for stopped in ["0", "off", " False ", "no"] {
             assert_eq!(mode(stopped), Mode::Stopped, "{stopped:?}");
         }
@@ -527,6 +676,68 @@ mod tests {
         // The kinds numbered in another order.
         let mixed: Vec<(u8, u8)> = (0..8).map(|n| (n, u8::from(!(2..6).contains(&n)))).collect();
         assert_eq!(choose(0xff, &mixed), Some(5));
+    }
+
+    #[test]
+    fn they_are_let_go_only_with_processors_to_spare() {
+        // Limited by the card, five of sixteen idle.
+        assert!(wide(5.0, Some(0.0), false));
+        // The card waits for the processor, or how much is not known.
+        // However many idle: they may be the slow ones.
+        for idle in [5.0, 16.0, 40.0] {
+            assert!(!wide(idle, Some(0.06), false) && !wide(idle, None, false) && !wide(idle, Some(0.9), true));
+        }
+        // Nothing to spare.
+        assert!(!wide(1.9, Some(0.0), true) && !wide(2.9, Some(0.0), false));
+        // Between the two marks it stays as it is.
+        assert!(wide(2.5, Some(0.025), true) && !wide(2.5, Some(0.025), false));
+    }
+
+    #[test]
+    fn the_clocks_give_idle_processors_and_the_cards_empty_part() {
+        let at = std::time::Instant::now();
+        let last = Clocks { at, idle: 0, ran: vec![(1, 0), (2, 50)], empty_us: Some(1_000) };
+        let now = Clocks {
+            at: at + Duration::from_secs(2),
+            idle: 60_000_000,
+            // (3 came since: it is not counted yet.)
+            ran: vec![(1, 20_000_000), (2, 50), (3, 9_000_000)],
+            empty_us: Some(101_000),
+        };
+        let (idle, empty) = now.since(&last);
+        assert!((idle - 4.0).abs() < 1e-9 && (empty.unwrap() - 0.05).abs() < 1e-9, "{idle} {empty:?}");
+        // More than there was time: all of it.
+        let long = Clocks { empty_us: Some(12_000_000), ran: Vec::new(), ..now };
+        assert_eq!(long.since(&last).1, Some(1.0));
+        assert_eq!(Clocks { empty_us: None, ..long }.since(&last).1, None);
+    }
+
+    /// A thread let go gets the very processors it had.
+    #[test]
+    fn a_thread_is_given_back_what_it_had() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || _ = wait.recv());
+        let handle: HANDLE = thread.as_raw_handle().cast();
+        // (No id of a thread, so that no pass of another test drops it.)
+        let id = u32::MAX;
+        let all = affinity(handle).Mask;
+        let some = if all.count_ones() > 2 { all & all.wrapping_neg() | 1 << (usize::BITS - 1 - all.leading_zeros()) } else { all };
+        // SAFETY: a thread of ours and processors it may use.
+        unsafe { SetThreadAffinityMask(handle, some) };
+        // Never held: left as it is.
+        assert_eq!(hold_or_free(id, handle, true), Held::Free);
+        assert_eq!(affinity(handle).Mask, some);
+        if some.count_ones() == 2 {
+            assert!(matches!(hold_or_free(id, handle, false), Held::Now(..)));
+            assert_eq!(hold_or_free(id, handle, false), Held::Before);
+            assert_eq!(affinity(handle).Mask.count_ones(), 1);
+            // (Another test's pass may forget the id in between: then it stays held.)
+            let known = HAD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h.0 == id);
+            assert_eq!(hold_or_free(id, handle, true), Held::Free);
+            assert!(!known || affinity(handle).Mask == some || affinity(handle).Mask.count_ones() == 1);
+        }
+        drop(go);
+        thread.join().unwrap();
     }
 
     fn affinity(thread: HANDLE) -> GROUP_AFFINITY {

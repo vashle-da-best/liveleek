@@ -4943,7 +4943,9 @@ impl State {
             }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
-            list.set_bound_view_heap(bound_view);
+            // (Heaps with no view heap among them, a sampler heap alone, are
+            // not set again by the next draw: no pass may take their place.)
+            list.set_bound_view_heap(if bound_view == 0 { crate::host::HEAPS_KEPT } else { bound_view });
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }

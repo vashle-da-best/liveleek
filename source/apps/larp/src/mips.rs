@@ -612,6 +612,8 @@ fn set_levels(handle: u64, first: u32) -> Option<u32> {
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
+    // One wake of the mip stream for all the handles, at the end.
+    let _later = layer::short_wait().then(layer::later_wakes);
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;

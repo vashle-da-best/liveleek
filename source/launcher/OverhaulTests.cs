@@ -245,7 +245,7 @@ namespace Liveleek {
                 // One row for each variable: a second one shows the same setting twice in Advanced.
                 var twice=install.EnvFields.GroupBy(f=>f.Key,StringComparer.OrdinalIgnoreCase).Where(g=>g.Count()>1).Select(g=>g.Key).ToList();
                 Require(twice.Count==0,"variables listed twice: "+String.Join(", ",twice));
-                foreach(var row in new[]{("LARP_CLOSE_MESSAGE","0|1"),("LARP_OWN_WINDOW_CLOSE","0|1"),("LARP_TITLE_MIP_BIAS","0|1"),("LARP_ANISO","2|4|8|16|0"),("LARP_DLSS_INIT","thread|sync"),("LARP_D3D12_BACKGROUND","0|1|steady"),("LARP_CPU_LINE","0"),("LARP_SHADER_BYTES","keep"),("LARP_LIST_HOIST","0|1"),("LARP_LIST_ADDR","0|1"),("LARP_LIST_LOOPS","0|1")})
+                foreach(var row in new[]{("LARP_CLOSE_MESSAGE","0|1"),("LARP_OWN_WINDOW_CLOSE","0|1"),("LARP_TITLE_MIP_BIAS","0|1"),("LARP_ANISO","2|4|8|16|0"),("LARP_DLSS_INIT","thread|sync"),("LARP_D3D12_BACKGROUND","0|1|steady|spare|hold"),("LARP_CPU_LINE","0"),("LARP_SHADER_BYTES","keep"),("LARP_LIST_HOIST","0|1"),("LARP_LIST_ADDR","0|1"),("LARP_LIST_LOOPS","0|1")})
                     Require(install.EnvFields.Any(f=>f.Key==row.Item1 && String.Join("|",f.Choices.Select(c=>c.Trim()))==row.Item2) && !install.Managed(row.Item1),row.Item1+" is not in the catalog as the runtime takes it");
                 // Whether the runtime takes a name is read from the runtime itself.
                 var told=new Install(Path.Combine(install.Root,"runtime-name"));

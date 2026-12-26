@@ -21,6 +21,9 @@
 //! Not with the heap check (`LARP_HEAP_CHECK=1`, diagnostics builds): its
 //! model is the feed's, so the one lock is used.
 //!
+//! Where the card's buffer is mapped, small announcements go past each other
+//! ([`super::small`]); the lanes' own locks are then the first fill's alone.
+//!
 //! From DropItLikeItsHot (larp-dilih 1.2.4.2, GPL-3.0). Here a lane also
 //! writes straight into the card buffer where it is mapped
 //! (`LARP_REBAR_FED_HEAP=1`, `Shadow::fed_mapped`), as the feed's own
@@ -30,6 +33,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use super::small::{self, Counts, Fine, Own, Wide};
 use super::{DROPPED, Event, HELD_US, QUEUED, Queued, RANGE, REFUSED, count, outside};
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -198,7 +202,11 @@ fn lanes() -> &'static [Mutex<Lane<Up>>] {
 /// bytes, already found to touch the heap if its range is known.
 pub(super) fn written(address: usize, end: usize, len: usize, event: Event) {
     let lanes = lanes();
-    let range = || (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    // The end first: it is told last, so with an end the start is there too.
+    let range = || {
+        let end = RANGE[1].load(Ordering::Acquire) as usize;
+        (RANGE[0].load(Ordering::Acquire) as usize, end)
+    };
     let mut heap = range();
     if heap.1 == 0 {
         // A fill holds every lane while it sets the range: after it, or
@@ -216,6 +224,10 @@ pub(super) fn written(address: usize, end: usize, len: usize, event: Event) {
     if from >= to {
         return;
     }
+    let mapped = super::FED.get().map_or(0, |s| s.fed_mapped);
+    if mapped != 0 && small::on() {
+        return written_mapped(mapped, start, from, to, event);
+    }
     let mut tally = Tally::default();
     if !announce(lanes, start, from, to, Want::make, &mut tally) {
         super::no_upload_memory();
@@ -227,6 +239,56 @@ pub(super) fn written(address: usize, end: usize, len: usize, event: Event) {
         count(REFUSED + 1, tally.refused);
     }
     count(HELD_US, tally.held_us);
+}
+
+/// The wide locks of the heap mapped in the card's memory, one for each lane,
+/// with the card's own ranges; the locks of its small announcements; and what
+/// those wrote.
+static WIDE: [Wide<Own>; MOST] = [const { Wide::new(Vec::new()) }; MOST];
+static FINE: Fine = Fine::new();
+static SMALL: Counts = Counts::new();
+
+/// [`written`] into the card's memory at `mapped`, the heap's `start`: `[from,
+/// to)` inside the heap ([`super::small`]).
+fn written_mapped(mapped: usize, start: usize, from: usize, to: usize, event: Event) {
+    let put = |a: usize, b: usize| {
+        // SAFETY: persistently mapped memory covering the heap's range, which
+        // holds `[a, b)`.
+        let dst = unsafe { (mapped as *mut u8).add(a - start) };
+        super::take(a, dst, b - a);
+    };
+    let wide = &WIDE[..count_in_use()];
+    let all = (to - from) as u64;
+    if to - from <= small::MOST {
+        let (pieces, bytes) = small::announce(wide, SPAN, &FINE, from, to, put);
+        SMALL.add(event as usize, pieces, bytes, all - bytes);
+        return;
+    }
+    let (mut pieces, mut bytes, mut held_us) = (0, 0, 0);
+    for (lane, a, b) in stripes(from, to, wide.len()) {
+        let own = wide[lane].alone();
+        let held = std::time::Instant::now();
+        for (x, y) in outside(a, b, &own) {
+            put(x, y);
+            pieces += 1;
+            bytes += (y - x) as u64;
+        }
+        drop(own);
+        held_us += held.elapsed().as_micros() as u64;
+    }
+    count(2 * event as usize, pieces);
+    count(2 * event as usize + 1, bytes);
+    if bytes < all {
+        count(REFUSED, 1);
+        count(REFUSED + 1, all - bytes);
+    }
+    count(HELD_US, held_us);
+}
+
+/// What small announcements wrote since this was last asked: by event the
+/// ranges and their bytes, then those refused and their bytes.
+pub(super) fn small_counts() -> [u64; 2 * super::EVENTS + 2] {
+    SMALL.take()
 }
 
 /// Every lane's lock, held by the first fill while it queues and sets the
@@ -243,6 +305,16 @@ pub(super) fn hold_all() -> Vec<MutexGuard<'static, Lane<Up>>> {
 pub(super) fn cards_own(joined: &[(usize, usize)]) {
     if count_in_use() == 1 {
         return;
+    }
+    if small::on() {
+        for wide in &WIDE[..count_in_use()] {
+            let same = *wide.share() == joined;
+            if !same {
+                let mut own = wide.alone();
+                own.clear();
+                own.extend_from_slice(joined);
+            }
+        }
     }
     for lane in lanes() {
         let mut lane = lock(lane);

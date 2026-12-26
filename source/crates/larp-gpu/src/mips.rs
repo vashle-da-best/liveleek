@@ -542,8 +542,88 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    // (Dropped after the lock: declared first.)
+    let _later = short_wait().then(later_wakes);
+    let mut g = lock_mips();
     f(g.get_or_insert_with(Mips::default))
+}
+
+/// Whether [`MIPS`] is waited for awake a little first, and the mip stream
+/// woken only once it is let go (`LARP_MIP_LOCK`, on; `0`: as before).
+pub fn short_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_MIP_LOCK").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
+/// How long [`lock_mips`] looks for the lock before it stands.
+const LOOK: std::time::Duration = std::time::Duration::from_micros(20);
+
+/// [`MIPS`]'s lock. What is done under it takes a microsecond or so, and a
+/// dozen storage threads and the title's render thread come at once: with
+/// the plain lock nearly all of the time went into standing and into waking
+/// the next (a call of the system's under or behind every hold). So it is
+/// looked for awake for [`LOOK`], and only then stood for.
+fn lock_mips() -> std::sync::MutexGuard<'static, Option<Mips>> {
+    use std::sync::TryLockError;
+    let look = || match MIPS.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    if short_wait() {
+        if let Some(g) = look() {
+            return g;
+        }
+        let since = std::time::Instant::now();
+        while since.elapsed() < LOOK {
+            for _ in 0..8 {
+                std::hint::spin_loop();
+            }
+            if let Some(g) = look() {
+                return g;
+            }
+        }
+    }
+    MIPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+thread_local! {
+    /// [`LaterWakes`] this thread holds, and whether the mip stream is to be
+    /// woken when the last goes.
+    static LATER: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+/// While one is held, this thread's wakes of the mip stream wait for its end
+/// and are one ([`later_wakes`]).
+pub struct LaterWakes(std::marker::PhantomData<*const ()>);
+
+/// Puts off this thread's wakes of the mip stream until the guard goes: to
+/// wake it is a call of the system's, and the title's residency update
+/// queues for one handle after another. The stream counts what is queued
+/// ([`queued_count`]) and looks by itself after a time, so a wake put off
+/// loses nothing.
+pub fn later_wakes() -> LaterWakes {
+    LATER.with(|l| l.set((l.get().0 + 1, l.get().1)));
+    LaterWakes(std::marker::PhantomData)
+}
+
+impl Drop for LaterWakes {
+    fn drop(&mut self) {
+        let wake = LATER.with(|l| {
+            let (held, wake) = l.get();
+            l.set((held - 1, wake && held > 1));
+            wake && held == 1
+        });
+        if wake {
+            wake_stream();
+        }
+    }
+}
+
+fn wake_stream() {
+    if let Some(stream) = STREAM.get() {
+        stream.unpark();
+    }
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -693,8 +773,57 @@ static STREAM: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::n
 fn queued_now() {
     OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
     QUEUED.fetch_add(1, std::sync::atomic::Ordering::Release);
-    if let Some(stream) = STREAM.get() {
-        stream.unpark();
+    let later = LATER.with(|l| {
+        let (held, _) = l.get();
+        if held > 0 {
+            l.set((held, true));
+        }
+        held > 0
+    });
+    if !later {
+        wake_stream();
+    }
+}
+
+#[cfg(test)]
+mod later_wakes_tests {
+    use super::{LATER, later_wakes, queued_now};
+
+    /// A wake asked for under guards is kept until the outermost goes, and
+    /// is then gone.
+    #[test]
+    fn a_wake_waits_for_the_last_guard() {
+        let at = || LATER.with(std::cell::Cell::get);
+        let outer = later_wakes();
+        let inner = later_wakes();
+        assert_eq!(at(), (2, false));
+        queued_now();
+        assert_eq!(at(), (2, true));
+        drop(inner);
+        assert_eq!(at(), (1, true));
+        drop(outer);
+        assert_eq!(at(), (0, false));
+        queued_now();
+        assert_eq!(at(), (0, false));
+    }
+
+    /// Many threads at once each get the lock alone, whichever way they wait.
+    #[test]
+    fn the_lock_is_held_by_one() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static IN: AtomicU32 = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    for _ in 0..5_000 {
+                        super::with_mips(|_| {
+                            assert_eq!(IN.fetch_add(1, Ordering::Relaxed), 0);
+                            IN.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                });
+            }
+        });
     }
 }
 

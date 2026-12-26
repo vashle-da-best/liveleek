@@ -1822,7 +1822,8 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Spin iterations in [`read_record`] before sleeping 1 ms.
+/// Spin iterations in [`read_record`] before it looks on for [`READ_LOOK`]
+/// and then sleeps 1 ms at a time.
 ///
 /// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
 /// on ordinary, unpreempted writes to other slots in the same stripe, producing
@@ -1830,6 +1831,19 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
 /// still backing off to 1 ms when a writer is genuinely preempted.
 const READ_SPINS: u32 = 2048;
+
+/// How long [`read_record`] goes on looking after [`READ_SPINS`], its
+/// processor offered to others in between, before it sleeps. A writer taken
+/// off its processor is back within 0.15 ms nine times in ten (longest seen
+/// 0.87), and a sleep of 1 ms lasts 1.4: a recording thread lost that about
+/// once a frame.
+const READ_LOOK: std::time::Duration = std::time::Duration::from_micros(300);
+
+/// `LARP_RECORD_WAIT` (on; `0`: the sleep right after the spins, as before).
+fn record_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_RECORD_WAIT").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
@@ -1842,6 +1856,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
+    let mut looking: Option<std::time::Instant> = None;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1863,10 +1878,17 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             again = true;
         }
         // A preempted lower-priority writer needs a runnable CPU to finish.
-        // Yielding only to other runnable peers can keep all cores busy.
+        // Yielding only to other runnable peers can keep all cores busy: so
+        // the look with yields ends, and the sleep behind it must stay.
         if spins_left > 0 {
             spins_left -= 1;
             spin_loop();
+        } else if record_wait() && looking.get_or_insert_with(std::time::Instant::now).elapsed() < READ_LOOK {
+            // (std's, not the tests' counted one.)
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+            std::thread::yield_now();
         } else {
             sleep(std::time::Duration::from_millis(1));
         }

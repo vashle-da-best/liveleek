@@ -110,6 +110,7 @@
 
 /// What the graphics queue runs beside frame generation.
 mod beside;
+mod stretches;
 pub(crate) use beside::Clock;
 /// Changes between drawing and compute, and the barrier calls.
 mod switches;
@@ -944,6 +945,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
         sum(queue, &m.marks, t);
         beside::landed(queue, &m.marks, t);
         switches::landed(queue, &m.marks, t);
+        stretches::landed(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -1320,6 +1322,42 @@ pub(crate) fn report() {
     }
 }
 
+/// A file `name` of rows for `switch`, in the run's data folder
+/// (`LARP_DATA_DIR`, else beside the log), written by a thread of its own as
+/// they are sent.
+fn rows_file(switch: &'static str, name: &str) -> Option<std::sync::mpsc::Sender<String>> {
+    let folder = std::env::var_os("LARP_DATA_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+    let path = folder.filter(|f| f.is_dir()).or_else(crate::rrsave::folder)?.join(name);
+    let (to, texts) = std::sync::mpsc::channel::<String>();
+    let made = std::fs::File::create(&path).and_then(|mut file| {
+        std::thread::Builder::new().name("card-rows".into()).spawn(move || {
+            use std::io::Write;
+            for mut text in texts.iter() {
+                // What else is there already goes with it.
+                while text.len() < 1 << 16
+                    && let Ok(more) = texts.try_recv()
+                {
+                    text.push_str(&more);
+                }
+                if let Err(e) = file.write_all(text.as_bytes()) {
+                    tracing::warn!(switch, error = %e, "no more rows are written");
+                    return;
+                }
+            }
+        })
+    });
+    match made {
+        Ok(_) => {
+            tracing::info!(switch, path = %path.display(), "the card's work goes to this file");
+            Some(to)
+        }
+        Err(e) => {
+            tracing::warn!(switch, error = %e, path = %path.display(), "no file");
+            None
+        }
+    }
+}
+
 /// With `LARP_CARD_TIMES_ALL=1`: every kind of work of a report, however
 /// small, goes to `card-kinds.tsv` in the run's data folder
 /// (`LARP_DATA_DIR`, else beside the log), a row each: the report's number,
@@ -1333,32 +1371,9 @@ fn every_kind(all: &[(f64, f64, f64, String)], frames: f64) {
         if !larp_core::switch::on("LARP_CARD_TIMES_ALL") {
             return None;
         }
-        let folder = std::env::var_os("LARP_DATA_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
-        let path = folder.filter(|f| f.is_dir()).or_else(crate::rrsave::folder)?.join("card-kinds.tsv");
-        let (to, texts) = std::sync::mpsc::channel::<String>();
-        let named = path.clone();
-        let made = std::fs::File::create(&path).and_then(|mut file| {
-            std::thread::Builder::new().name("card-kinds".into()).spawn(move || {
-                use std::io::Write;
-                for text in texts {
-                    if let Err(e) = file.write_all(text.as_bytes()) {
-                        tracing::warn!(error = %e, "LARP_CARD_TIMES_ALL: no more rows are written");
-                        return;
-                    }
-                }
-            })
-        });
-        match made {
-            Ok(_) => {
-                tracing::info!(path = %named.display(), "LARP_CARD_TIMES_ALL: every kind of the card's work goes to this file");
-                let _ = to.send("report\tframes\tms\tstretches\tlongest_ms\tname\n".to_owned());
-                Some(to)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, path = %named.display(), "LARP_CARD_TIMES_ALL: no file");
-                None
-            }
-        }
+        let to = rows_file("LARP_CARD_TIMES_ALL", "card-kinds.tsv")?;
+        let _ = to.send("report\tframes\tms\tstretches\tlongest_ms\tname\n".to_owned());
+        Some(to)
     }) else {
         return;
     };

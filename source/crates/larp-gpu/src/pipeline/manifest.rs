@@ -49,11 +49,21 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 105] = [
+const RUNTIME_ONLY: [&str; 114] = [
     // How the card's time is measured, and when and how frame generation's
     // pictures are made and shown: none of the title's pipelines.
     "LARP_CARD_TIMES_RESOLVE",
     "LARP_CARD_TIMES_ALL",
+    "LARP_CARD_TIMES_RAW",
+    // How threads of the title's get past each other in the layer.
+    "LARP_HEAPFEED_SMALL",
+    "LARP_TABLE_WAITERS",
+    "LARP_MIP_LOCK",
+    "LARP_ZERO_LAYOUTS",
+    "LARP_ZERO_CLEAR",
+    "LARP_BARRIER_KINDS",
+    "LARP_PROLOGUE_COUNT",
+    "LARP_RECORD_WAIT",
     "LARP_FG_WHEN",
     "LARP_FG_LATEST",
     "LARP_FG_PRIORITY",
@@ -765,6 +775,15 @@ mod tests {
             ("LARP_FG_EVEN", "1"),
             ("LARP_CARD_TIMES_RESOLVE", "list"),
             ("LARP_CARD_TIMES_ALL", "1"),
+            ("LARP_CARD_TIMES_RAW", "1"),
+            ("LARP_HEAPFEED_SMALL", "0"),
+            ("LARP_TABLE_WAITERS", "0"),
+            ("LARP_MIP_LOCK", "0"),
+            ("LARP_ZERO_LAYOUTS", "0"),
+            ("LARP_ZERO_CLEAR", "0"),
+            ("LARP_BARRIER_KINDS", "1"),
+            ("LARP_PROLOGUE_COUNT", "1"),
+            ("LARP_RECORD_WAIT", "0"),
             ("LARP_FG_WHEN", "raster"),
             ("LARP_FG_LATEST", "3"),
             ("LARP_FG_PRIORITY", "high"),

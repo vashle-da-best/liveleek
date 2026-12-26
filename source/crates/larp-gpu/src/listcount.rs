@@ -107,6 +107,151 @@ thread_local! {
     /// This thread is in the task that is counted. (No destructor: an
     /// exception of the title's may pass through the task.)
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    /// This thread records the lists the title makes as it submits a batch
+    /// ([`prologue`]).
+    static PROLOGUE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The lists the title records on its render thread as it submits a batch
+/// (its prologue lists: `gctx_end_phase_submit` and below), counted with
+/// `LARP_PROLOGUE_COUNT=1` only: the calls in them by kind, how long each is
+/// open, and how long after its close a submission takes it. What there is to
+/// win by handing them to another thread, and how long that one would have.
+pub mod prologue {
+    use super::{Cell, KINDS, N, NAMES, PROLOGUE};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+
+    #[derive(Default)]
+    struct Times {
+        /// Lists open, by address: since when.
+        open: HashMap<usize, Instant>,
+        /// Lists closed and not submitted yet: when.
+        closed: HashMap<usize, Instant>,
+        /// Since the last line: how long each was open, and from its close to
+        /// its submission (us).
+        long: Vec<f32>,
+        gap: Vec<f32>,
+        said: Option<(Instant, u64)>,
+    }
+
+    static TIMES: Mutex<Option<Times>> = Mutex::new(None);
+
+    pub fn asked() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_PROLOGUE_COUNT").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    pub(super) fn add(what: N, n: u64) {
+        COUNTS[what as usize].fetch_add(n, Relaxed);
+    }
+
+    /// While it lives, this thread's lists are the title's prologue lists.
+    pub struct In(bool);
+
+    pub fn enter() -> Option<In> {
+        asked().then(|| In(PROLOGUE.replace(true)))
+    }
+
+    impl Drop for In {
+        fn drop(&mut self) {
+            PROLOGUE.set(self.0);
+        }
+    }
+
+    fn with(f: impl FnOnce(&mut Times)) {
+        f(TIMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Times::default));
+    }
+
+    pub(crate) fn opened(list: usize) {
+        if asked() {
+            let mine = PROLOGUE.get();
+            with(|t| {
+                t.closed.remove(&list);
+                if mine {
+                    t.open.insert(list, Instant::now());
+                } else {
+                    t.open.remove(&list);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn closed(list: usize) {
+        if asked() {
+            with(|t| {
+                if let Some(since) = t.open.remove(&list) {
+                    let now = Instant::now();
+                    t.long.push((now - since).as_secs_f32() * 1e6);
+                    t.closed.insert(list, now);
+                }
+            });
+        }
+    }
+
+    /// A submission takes `lists`.
+    pub(crate) fn submitted(lists: impl Iterator<Item = usize>) {
+        if !asked() {
+            return;
+        }
+        with(|t| {
+            let now = Instant::now();
+            for l in lists {
+                if let Some(at) = t.closed.remove(&l) {
+                    t.gap.push((now - at).as_secs_f32() * 1e6);
+                }
+            }
+            let frame = crate::frame::current();
+            let (since, first) = *t.said.get_or_insert((now, frame));
+            if now - since < Duration::from_secs(10) {
+                return;
+            }
+            let frames = frame.saturating_sub(first).max(1) as f64;
+            let counts = COUNTS.each_ref().map(|n| n.swap(0, Relaxed));
+            let parts: Vec<String> = NAMES
+                .iter()
+                .zip(counts)
+                .filter(|(_, n)| *n > 0)
+                .map(|(name, n)| format!("{name} {:.2}", n as f64 / frames))
+                .collect();
+            tracing::info!(
+                "prologue lists, a frame: {}; closed {:.1}, open for {} us; from close to submission {} us",
+                parts.join(", "),
+                t.long.len() as f64 / frames,
+                spread(&mut t.long),
+                spread(&mut t.gap),
+            );
+            t.long.clear();
+            t.gap.clear();
+            t.said = Some((now, frame));
+        });
+    }
+
+    /// The lower quarter, the median, the upper quarter and the most.
+    fn spread(v: &mut [f32]) -> String {
+        if v.is_empty() {
+            return "none".into();
+        }
+        v.sort_unstable_by(f32::total_cmp);
+        let at = |q: usize| v[(v.len() - 1) * q / 4];
+        format!("{:.0}/{:.0}/{:.0}/{:.0}", at(1), at(2), at(3), at(4))
+    }
+
+    #[test]
+    fn a_spread_is_its_quarters() {
+        assert_eq!(spread(&mut [5.0, 1.0, 4.0, 2.0, 3.0]), "2/3/4/5");
+        assert_eq!(spread(&mut []), "none");
+    }
+
+    /// For [`super::add`].
+    #[inline]
+    pub(super) fn on() -> bool {
+        PROLOGUE.with(Cell::get)
+    }
 }
 
 /// This thread's list calls are counted from here on, or no longer.
@@ -127,6 +272,9 @@ pub(crate) fn add(what: N, n: u64) {
     crate::draw::count::event(what, n);
     if COUNTING.get() {
         COUNTS[what as usize].fetch_add(n, Relaxed);
+    }
+    if prologue::on() {
+        prologue::add(what, n);
     }
 }
 

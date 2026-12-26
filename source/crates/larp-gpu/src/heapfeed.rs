@@ -188,6 +188,7 @@ pub struct Region {
 /// buffer.
 /// `LARP_HEAPFEED_SHARDS`: announcements under several locks by stripe.
 mod lanes;
+mod small;
 
 pub(crate) struct Queued {
     pub(crate) buffer: ID3D12Resource,
@@ -897,6 +898,13 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if mapped != 0 {
             // Direct initial fill into persistently mapped ReBAR GPU_UPLOAD VRAM.
             take(start, mapped as *mut u8, end - start);
+            // Write-combined: in the card's memory before the range is told,
+            // or it could go over what an announcement writes next.
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSE, of every x86-64 processor.
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+            }
         } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -2110,7 +2118,11 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    // (The first of `COUNTS` in the same order.)
+    for (c, small) in c.iter_mut().zip(lanes::small_counts()) {
+        *c += small;
+    }
     if !made() {
         return;
     }

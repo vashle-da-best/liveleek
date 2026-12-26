@@ -1164,6 +1164,7 @@ extern "system" fn close(this: This) -> HRESULT {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
+    crate::listcount::prologue::closed(this as usize);
     S_OK
 }
 /// The title's reset, by either table: whether the recording it begins is
@@ -1207,6 +1208,7 @@ fn open(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    crate::listcount::prologue::opened(this as usize);
     let _zone = larp_tracy::zone!("list: reset");
     cleared(this);
     {

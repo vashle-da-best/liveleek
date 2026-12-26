@@ -1,3 +1,11 @@
+# 1.3.61.ribbit | 2026-12-26
+Less waiting on the graphics card and processor, and background shader tuning uses idle processors when there is room.
+- Shared textures that only compute shaders write are zeroed by a clear instead of a copy, saving about 0.4 to 0.5 ms of card time a frame with the same picture.
+- The graphics driver's background shader threads now use spare processors while the card is the limit and processors are idle, so tuned shaders carry over to later starts without slowing the drive.
+- Small draw-record writes, shared table binds, texture-level locks and view-record waits spend less time queued behind each other on the processor.
+- Also fixes an opacity micromap bake bug that left the view-heap note stale on the command list.
+- Coming from 1.3.58 or later, your shaders are used again.
+
 # 1.3.60.1.ribbit | 2026-12-26
 Better mod pages. The game itself runs exactly as in 1.3.60.
 - Mod pages show the author's full description and screenshots. Select a screenshot to enlarge it.

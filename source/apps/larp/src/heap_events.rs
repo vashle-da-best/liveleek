@@ -739,6 +739,7 @@ extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
 extern "system" fn phase_submitting(ctx: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize) -> u64 = unsafe { original(END_PHASE_SUBMIT) };
+    let _counted = larp_gpu::listcount::prologue::enter();
     if !heapfeed::on() {
         return original(ctx);
     }

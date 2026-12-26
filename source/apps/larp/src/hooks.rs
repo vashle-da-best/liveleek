@@ -1559,10 +1559,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image.
+            && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+    };
+    if written() || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
@@ -1583,6 +1585,15 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
             if let Some(began) = began {
                 larp_hle::cpuline::parts::table_waited(began.elapsed());
             }
+            // Most who stood here stood for this very table: it is written
+            // now, and what is left is the bind of its address, which takes
+            // no lock when it comes later either. Done under the lock, those
+            // who wait went through it one behind the other.
+            if table_waiters() && written() {
+                GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+                drop(held);
+                return original(context, block);
+            }
             held
         }
     };
@@ -1597,6 +1608,14 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     drop(drained);
     drop(held);
     result
+}
+
+/// `LARP_TABLE_WAITERS` (on by default): a thread that stood for another's
+/// rewrite of a global block's table and finds it written lets the lock go
+/// before it binds the table's address.
+fn table_waiters() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_TABLE_WAITERS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {

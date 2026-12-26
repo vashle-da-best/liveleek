@@ -967,6 +967,9 @@ impl Read {
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
     fn widen(&mut self) {
+        if kinds::on() && self.kept.iter().any(|g| kinds::only_indirect(g.sync[1])) {
+            kinds::add(kinds::INDIRECT);
+        }
         for g in &mut self.kept {
             let before = *g;
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
@@ -989,6 +992,9 @@ impl Read {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
                 self.any_access += 1;
             }
+        }
+        if kinds::on() && self.any_access > 0 {
+            kinds::add(kinds::ANY_ACCESS);
         }
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
@@ -1332,6 +1338,9 @@ pub(crate) fn record_buffers(list7: &ID3D12GraphicsCommandList7, buffers: &[Buff
 #[track_caller]
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     counted(list7, globals);
+    if kinds::on() {
+        kinds::call(globals, textures);
+    }
     record_ordered(globals, textures, 0, |groups| {
         if !groups.is_empty() {
             // SAFETY: an open list; `Global` and `Texture` have the native D3D12
@@ -1339,6 +1348,76 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
             unsafe { list7.Barrier(groups) };
         }
     });
+}
+
+/// `LARP_BARRIER_KINDS=1`: how many `Barrier` calls a frame wait for more
+/// than the title asked, by why, in one line every thousand frames.
+mod kinds {
+    use super::{Global, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT, SYNC_NONE, Texture};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Every call of [`super::record`].
+    const CALLS: usize = 0;
+    /// Title calls with an entry [`only_indirect`].
+    pub(super) const INDIRECT: usize = 1;
+    /// Title calls with an entry given any access.
+    pub(super) const ANY_ACCESS: usize = 2;
+    /// Calls made of the title's legacy transitions, all behind all.
+    pub(super) const LEGACY: usize = 3;
+    /// Calls [`pixel_only`] but for the copy stage.
+    const PIXEL: usize = 4;
+    /// Calls with a texture entry of ALL on either side.
+    const ALL_TEXTURES: usize = 5;
+    static N: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static SAID: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_BARRIER_KINDS").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    pub(super) fn add(kind: usize) {
+        N[kind].fetch_add(1, Relaxed);
+    }
+
+    /// An after side that names the indirect arguments and no stage that has
+    /// compute in it: [`super::Read::widen`] adds a wait of all later compute.
+    pub(super) fn only_indirect(sync: u32) -> bool {
+        sync & SYNC_EXECUTE_INDIRECT != 0 && sync & (SYNC_ALL | SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING) == 0
+    }
+
+    /// A call after which nothing but pixel shaders waits, had [`super::side`]
+    /// not added the copy stage to at least one of its textures.
+    pub(super) fn pixel_only(globals: &[Global], textures: &[Texture]) -> bool {
+        const PIXEL_SHADING: u32 = 0x10;
+        let quiet = |s: u32| s == SYNC_NONE || s & !(PIXEL_SHADING | SYNC_COPY) == 0;
+        globals.iter().all(|g| g.sync[1] == SYNC_NONE || g.sync[1] == PIXEL_SHADING)
+            && textures.iter().all(|t| quiet(t.sync[1]))
+            && textures.iter().any(|t| t.sync[1] == PIXEL_SHADING | SYNC_COPY)
+    }
+
+    pub(super) fn call(globals: &[Global], textures: &[Texture]) {
+        add(CALLS);
+        if pixel_only(globals, textures) {
+            add(PIXEL);
+        }
+        if textures.iter().any(|t| (t.sync[0] | t.sync[1]) & SYNC_ALL != 0) {
+            add(ALL_TEXTURES);
+        }
+        let (frame, said) = (crate::frame::current(), SAID.load(Relaxed));
+        if frame < said + 1000 || SAID.compare_exchange(said, frame, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let a_frame = |k: usize| N[k].swap(0, Relaxed) as f64 / (frame - said) as f64;
+        let [calls, indirect, any, legacy, pixel, all] = std::array::from_fn(a_frame);
+        tracing::info!(
+            "barrier kinds, calls a frame over {} frames: {calls:.1} in all; {indirect:.1} of the title's guard only indirect \
+             arguments and make compute wait as well; {any:.1} given any access; {legacy:.1} legacy transitions; {pixel:.1} make \
+             copies wait beside pixel shaders alone; {all:.1} with a texture behind or ahead of everything",
+            frame - said,
+        );
+    }
 }
 
 /// Counts one of our `Barrier` calls for the card's timing.
@@ -1840,6 +1919,9 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     }
     SCRATCH.with_borrow_mut(|(records, seen)| {
         for run in transition_runs(transitions, seen) {
+            if kinds::on() {
+                kinds::add(kinds::LEGACY);
+            }
             records.clear();
             records.extend(run.iter().map(|t| TextureRecord {
                 sync: [SYNC_ALL, SYNC_ALL],
@@ -2107,6 +2189,234 @@ fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Te
     (there, back)
 }
 
+/// One mip of a texture that [`zero_textures`] clears through an unordered
+/// access view: the entry of the batch it belongs to, its view in the list's
+/// heap and in this thread's own, and whether it is the entry's last.
+struct ViewClear {
+    entry: usize,
+    gpu: windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE,
+    cpu: windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    last: bool,
+}
+
+/// The fewest texels of a mip for which a clear is no dearer than a copy
+/// (measured: 64x64 about even, 16x16 dearer).
+const LEAST_CLEARED: u64 = 64 * 64;
+
+/// Which of the textures [`copied_batch`] sends to a copy are cleared
+/// through unordered access views instead, their entries of `there` and
+/// `back` changed to that layout and the views made. The card clears a large
+/// texture of 32 bits a texel or more by its metadata, in a tenth of the
+/// copy's time (the title's 200 MB a frame: 0.16 ms against 0.40), and the
+/// bytes read are the same zeros. A clear needs its view in the heap the
+/// list has set, the title's; where none is, as at the start of a list, one
+/// of the layer's is set, and the next draw or dispatch sets the title's as it
+/// would have. Formats the host does not store to through a typed view stay
+/// copies. `LARP_ZERO_CLEAR=0`:
+/// all stay copies, as before.
+fn views_cleared(list: &HostList, there: &mut [Texture], back: &mut [Texture]) -> Vec<ViewClear> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if there.is_empty() || !*ON.get_or_init(|| !std::env::var("LARP_ZERO_CLEAR").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
+        return Vec::new();
+    }
+    let Some(host) = crate::host::host() else { return Vec::new() };
+    let mut views = Vec::new();
+    let mut kept = 0;
+    for (entry, t) in there.iter().enumerate() {
+        // SAFETY: the texture is borrowed from the call's `copies`, live for it.
+        let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+        // SAFETY: a plain query on a live resource.
+        let desc = unsafe { texture.GetDesc() };
+        let had = views.len();
+        if stored_typed(&host.device, desc.Format) {
+            views.extend(clear_views(&desc, t.sub).map(|view| (entry, texture, view, false)));
+        }
+        match views[had..].last_mut() {
+            Some(last) => last.3 = true,
+            None => kept += 1,
+        }
+    }
+    let asked = there.len() as u64;
+    if views.is_empty() {
+        note_view_clears(asked, [kept, 0, 0]);
+        return Vec::new();
+    }
+    let n = views.len() as u32;
+    let slots = list.pass_views(n).or_else(|unset| if unset { list.own_views(n).ok_or(true) } else { Err(false) });
+    let own = if slots.is_ok() { clear_heap(n) } else { None };
+    let (Ok((cpu, gpu, step)), Some(own)) = (slots, own) else {
+        let unset = slots == Err(true);
+        note_view_clears(asked, [kept, if unset { asked - kept } else { 0 }, if unset { 0 } else { asked - kept }]);
+        return Vec::new();
+    };
+    note_view_clears(asked, [kept, 0, 0]);
+    let made = views
+        .iter()
+        .enumerate()
+        .map(|(i, (entry, texture, view, last))| {
+            let at = i * step as usize;
+            let c = ViewClear {
+                entry: *entry,
+                gpu: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + at as u64 },
+                cpu: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: own.ptr + at },
+                last: *last,
+            };
+            // SAFETY: a slot of this thread's heap, read when the clear is
+            // recorded; a view of subresources the live texture has.
+            unsafe { host.device.CreateUnorderedAccessView(*texture, None, Some(view), c.cpu) };
+            crate::shows::wrote(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + at }, Some(*texture), "as a clear's view");
+            c
+        })
+        .collect::<Vec<_>>();
+    // SAFETY: `n` slots this list holds until it has run, from the `n` just
+    // written of a heap no shader sees.
+    unsafe { host.device.CopyDescriptorsSimple(n, cpu, own, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    for c in &made {
+        by_clear(&mut there[c.entry], &mut back[c.entry]);
+    }
+    made
+}
+
+/// Changes a copy's pair of entries ([`copied_batch`]) into those of a clear
+/// through an unordered access view.
+fn by_clear(there: &mut Texture, back: &mut Texture) {
+    (there.sync[1], there.access[1], there.layout[1]) = (SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS);
+    (back.sync[0], back.access[0], back.layout[0]) = (SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS);
+}
+
+/// The views that together hold the range `sub` (a [`Texture::sub`]) of a
+/// texture as `desc`, one a mip with all of its named slices; none for one
+/// that stays a copy: a typeless format, several samples, a small texture
+/// ([`LEAST_CLEARED`]), one of up to 2 megatexels with as many small mips as
+/// others (measured: 1024x1024 with ten mips 16 us, copied 13), or no texture.
+fn clear_views(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    sub: [u32; 6],
+) -> impl Iterator<Item = windows::Win32::Graphics::Direct3D12::D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (dimension, format) = (desc.Dimension, desc.Format);
+    let volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let layers = u32::from(desc.DepthOrArraySize).max(1);
+    let mips = u32::from(desc.MipLevels).max(1);
+    let (mip_range, slices) = clear_ranges(mips, if volume { 1 } else { layers }, sub);
+    let count = slices.len() as u32;
+    let texels = |mip: u32| {
+        (desc.Width >> mip).max(1)
+            * u64::from((desc.Height >> mip).max(1))
+            * u64::from(if volume { (layers >> mip).max(1) } else { count })
+    };
+    let small = mip_range.clone().filter(|&mip| texels(mip) < LEAST_CLEARED).count();
+    let copied = format.0 == 0
+        || typeless(format.0 as u32)
+        || desc.SampleDesc.Count > 1
+        || count == 0
+        || small == mip_range.len()
+        || (2 * small >= mip_range.len() && small > 0 && texels(mip_range.start) <= 2 << 20);
+    mip_range
+        .filter(move |_| !copied)
+        .filter_map(move |mip| {
+            let mut view = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ..Default::default() };
+            match rtv_kind(dimension, layers > 1)? {
+                RtvKind::Texture3D => {
+                    view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                    view.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: mip, FirstWSlice: 0, WSize: u32::MAX };
+                }
+                RtvKind::Texture2DArray => {
+                    view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    view.Anonymous.Texture2DArray =
+                        D3D12_TEX2D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: slices.start, ArraySize: count, PlaneSlice: 0 };
+                }
+                RtvKind::Texture2D => {
+                    view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    view.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 };
+                }
+                RtvKind::Texture1DArray => {
+                    view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+                    view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: slices.start, ArraySize: count };
+                }
+                RtvKind::Texture1D => {
+                    view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+                    view.Anonymous.Texture1D = D3D12_TEX1D_UAV { MipSlice: mip };
+                }
+            }
+            Some(view)
+        })
+}
+
+/// Whether the host stores to `format` through a typed view, asked of the
+/// device once a format: only such a view can be cleared.
+fn stored_typed(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use windows::Win32::Graphics::Direct3D12::*;
+    static KNOWN: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+    let Some(known) = KNOWN.get(format.0 as usize) else { return false };
+    match known.load(Relaxed) {
+        0 => {
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+            // SAFETY: a plain query into our own structure.
+            let asked = unsafe {
+                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+            };
+            let stores = asked.is_ok()
+                && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+                && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0;
+            known.store(1 + u8::from(stores), Relaxed);
+            stores
+        }
+        k => k == 2,
+    }
+}
+
+/// This thread's heap of `n` views or more that no shader sees, from which a
+/// clear is recorded: read then, so free again once the call returns. Its
+/// first slot, good until this thread asks again.
+fn clear_heap(n: u32) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    thread_local! {
+        static VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> = const { std::cell::RefCell::new(None) };
+    }
+    VIEWS.with_borrow_mut(|views| {
+        if views.as_ref().is_none_or(|&(_, held)| held < n) {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: n.max(64),
+                ..Default::default()
+            };
+            // SAFETY: a plain creation on our device.
+            *views = Some((unsafe { crate::host::host()?.device.CreateDescriptorHeap(&desc) }.ok()?, n.max(64)));
+        }
+        // SAFETY: a plain query of a live heap.
+        views.as_ref().map(|(heap, _)| unsafe { heap.GetCPUDescriptorHandleForHeapStart() })
+    })
+}
+
+/// Counts what [`views_cleared`] did with the textures of a call, and says it
+/// once, some way into play. `copied`: how many stay copies for what they
+/// are, for want of a view heap, and for want of room for the views.
+fn note_view_clears(textures: u64, copied: [u64; 3]) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const SAID_AT: u64 = 1 << 16;
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    if ALL.load(Relaxed) >= SAID_AT {
+        return;
+    }
+    let [kept, unset, full] = std::array::from_fn(|i| N[i].fetch_add(copied[i], Relaxed) + copied[i]);
+    let before = ALL.fetch_add(textures, Relaxed);
+    if before < SAID_AT && before + textures >= SAID_AT {
+        tracing::info!(
+            "alias pool: of {} textures that were copied full of zeros before 1.3.61, {kept} still are for their size or format, \
+             {unset} because their list could be given no view heap, {full} for want of room for their views; the rest are cleared \
+             (said once)",
+            before + textures,
+        );
+    }
+}
+
 /// A picked entry that waits for nothing (the title waits for the memory's
 /// last use elsewhere, or not at all) waits for everything ahead of it:
 /// the zeros are a write the title does not know of, and must not run
@@ -2199,16 +2509,48 @@ fn zero_textures(list: &HostList, read: &mut Read) {
             crate::cardzones::zeroed(texture, t.sub, false);
         }
         // (Behind the title's batch and the clears, whose textures are others.)
-        if !read.copied.is_empty()
-            && let Some(zeros) = zero_texels()
-        {
-            let (there, back) = copied_batch(&read.textures, &read.copied);
+        if !read.copied.is_empty() {
+            let (mut there, mut back) = copied_batch(&read.textures, &read.copied);
+            let cleared = views_cleared(list, &mut there, &mut back);
+            // The buffer of zeros is made for a copy only; without it the
+            // entries of copies go, both ways, and the textures stay as they are.
+            let copies = there.iter().any(|t| t.layout[1] == LAYOUT_COPY_DEST);
+            let zeros = if copies { zero_texels() } else { None };
+            if copies && zeros.is_none() {
+                there.iter_mut().zip(&mut back).filter(|(t, _)| t.layout[1] == LAYOUT_COPY_DEST).for_each(|(t, b)| {
+                    (t.resource, b.resource) = (std::ptr::null_mut(), std::ptr::null_mut());
+                });
+                back.retain(|t| !t.resource.is_null());
+            }
             if !there.is_empty() {
-                crate::cardzones::own(list, crate::cardzones::ZEROS_COPIED);
-                record(&list.list7, &[], &there);
-                for t in &there {
+                crate::cardzones::own(list, if cleared.is_empty() { crate::cardzones::ZEROS_COPIED } else { crate::cardzones::ZEROS });
+                if copies && zeros.is_none() {
+                    let left = there.iter().filter(|t| !t.resource.is_null()).copied().collect::<Vec<_>>();
+                    if !left.is_empty() {
+                        record(&list.list7, &[], &left);
+                    }
+                } else {
+                    record(&list.list7, &[], &there);
+                }
+                for c in &cleared {
+                    let t = &there[c.entry];
                     // SAFETY: as above.
                     let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+                    // SAFETY: an open list with the view heap of `c.gpu` set
+                    // ([`HostList::pass_views`]), a live texture in
+                    // UNORDERED_ACCESS and its view in both heaps.
+                    unsafe { list.list7.ClearUnorderedAccessViewUint(c.gpu, c.cpu, texture, &[0; 4], &[]) };
+                    if c.last {
+                        crate::cardzones::zeroed(texture, t.sub, false);
+                    }
+                }
+                if !cleared.is_empty() && copies {
+                    crate::cardzones::own(list, crate::cardzones::ZEROS_COPIED);
+                }
+                for t in there.iter().filter(|t| t.layout[1] == LAYOUT_COPY_DEST) {
+                    // SAFETY: as above.
+                    let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else { continue };
+                    let Some(zeros) = zeros else { continue };
                     copy_zeros(&list.list7, texture, t.sub, zeros);
                     crate::cardzones::zeroed(texture, t.sub, true);
                 }
@@ -2300,6 +2642,99 @@ fn zero_boxes(height: u32, depth: u32, pitch: u32) -> impl Iterator<Item = [u32;
         .flat_map(move |z| (0..height).step_by(rows as usize).map(move |y| [y, z, rows.min(height - y), depth.min(z + slices as u32) - z]))
 }
 
+/// What a texture's copy layout depends on: every field of its description,
+/// and the subresource. Its content, never its address: another texture made
+/// at the same address has its own.
+type LayoutKey = ([u64; 4], [u32; 6], u32);
+
+fn layout_key(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, index: u32) -> LayoutKey {
+    (
+        [d.Alignment, d.Width, u64::from(d.Height), u64::from(d.DepthOrArraySize) << 16 | u64::from(d.MipLevels)],
+        [
+            d.Dimension.0 as u32,
+            d.Format.0 as u32,
+            d.SampleDesc.Count,
+            d.SampleDesc.Quality,
+            d.Layout.0 as u32,
+            d.Flags.0 as u32,
+        ],
+        index,
+    )
+}
+
+/// The most layouts a thread keeps ([`zero_footprint`]); at one more it
+/// starts again.
+const MOST_LAYOUTS: usize = 1024;
+
+/// The copy layout of subresource `index` of a texture as `desc`, asked of
+/// the device (`ask`) once a thread: the same few hundred textures are given
+/// zeros every frame, and the question cost the title's render thread
+/// 0.2 ms of each. `LARP_ZERO_LAYOUTS=0`: asked every time, as before.
+fn zero_footprint(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    index: u32,
+    ask: impl FnOnce(&mut windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
+) -> windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+    use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT as Layout;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    thread_local! {
+        static LAYOUTS: std::cell::RefCell<crate::host::FastMap<LayoutKey, Layout>> = std::cell::RefCell::default();
+    }
+    let asked = || {
+        let mut whole = Layout::default();
+        ask(&mut whole);
+        whole
+    };
+    if !*ON.get_or_init(|| !std::env::var("LARP_ZERO_LAYOUTS").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
+        return asked();
+    }
+    let key = layout_key(desc, index);
+    LAYOUTS.with_borrow_mut(|kept| {
+        if let Some(whole) = kept.get(&key) {
+            return *whole;
+        }
+        let whole = asked();
+        if kept.len() >= MOST_LAYOUTS {
+            kept.clear();
+        }
+        kept.insert(key, whole);
+        whole
+    })
+}
+
+#[test]
+fn a_zeroed_textures_layout_is_asked_once_and_told_apart_by_its_description() {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+    let mut asked = 0;
+    let mut of = |desc: &D3D12_RESOURCE_DESC, index: u32, says: u64| {
+        zero_footprint(desc, index, |w| {
+            asked += 1;
+            w.Offset = says;
+        })
+        .Offset
+    };
+    let a = D3D12_RESOURCE_DESC { Width: 64, Height: 32, DepthOrArraySize: 1, MipLevels: 2, ..Default::default() };
+    assert_eq!((of(&a, 0, 1), of(&a, 0, 9), of(&a, 1, 2), of(&a, 1, 9)), (1, 1, 2, 2));
+    // One field apart, each asked anew (depth and mips lie in one word).
+    let others = [
+        D3D12_RESOURCE_DESC { Width: 65, ..a },
+        D3D12_RESOURCE_DESC { Height: 33, ..a },
+        D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..a },
+        D3D12_RESOURCE_DESC { MipLevels: 1, ..a },
+        D3D12_RESOURCE_DESC { Alignment: 4096, ..a },
+        D3D12_RESOURCE_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(10), ..a },
+        D3D12_RESOURCE_DESC { Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(4), ..a },
+    ];
+    for (k, d) in others.iter().enumerate() {
+        assert_eq!((of(d, 0, 10 + k as u64), of(d, 0, 99)), (10 + k as u64, 10 + k as u64));
+    }
+    // Past the most, the table starts again and still answers right.
+    for i in 0..MOST_LAYOUTS as u32 + 8 {
+        assert_eq!(of(&a, 100 + i, u64::from(i)), u64::from(i));
+    }
+    assert_eq!(asked, 2 + others.len() + MOST_LAYOUTS + 8);
+}
+
 /// Copies zeros from `zeros` ([`zero_texels`]) into subresource range `sub`
 /// (a [`Texture::sub`]) of colour texture `texture`, in COPY_DEST.
 fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], zeros: &ID3D12Resource) {
@@ -2311,9 +2746,10 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
     let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
     for index in slice_range.flat_map(|slice| mip_range.clone().map(move |mip| mip + slice * mips)) {
-        let mut whole = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        // SAFETY: a plain query of the device for one subresource.
-        unsafe { host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(&mut whole), None, None, None) };
+        let whole = zero_footprint(&desc, index, |whole| {
+            // SAFETY: a plain query of the device for one subresource.
+            unsafe { host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(whole), None, None, None) }
+        });
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -3855,6 +4291,79 @@ mod tests {
         assert_eq!((there.sync, back.sync), ([SYNC_ALL, SYNC_COPY], [SYNC_COPY, textures[4].sync[1]]));
         assert_eq!((there.access[1], back.access), (ACCESS_COPY_DEST, [ACCESS_COPY_DEST, textures[4].access[1]]));
         assert_eq!((there.flags, back.flags), (0, 0), "the zeros are not discarded");
+    }
+
+    /// A clear's pair leaves from and returns to where the copy's did, by
+    /// way of UNORDERED_ACCESS, and what it waits for and what waits for it
+    /// stay the same.
+    #[test]
+    fn a_clears_barriers_are_the_copys_by_another_way() {
+        let textures = [tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1)];
+        let (there, back) = copied_batch(&textures, &[0]);
+        let (mut a, mut b) = (there[0], back[0]);
+        by_clear(&mut a, &mut b);
+        assert_eq!((a.layout, b.layout), ([LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS], [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ]));
+        assert_eq!((a.sync, b.sync), ([SYNC_ALL, SYNC_CLEAR_UAV], [SYNC_CLEAR_UAV, back[0].sync[1]]));
+        assert_eq!((a.access[0], a.access[1]), (there[0].access[0], ACCESS_UNORDERED_ACCESS));
+        assert_eq!((b.access[0], b.access[1]), (ACCESS_UNORDERED_ACCESS, back[0].access[1]));
+    }
+
+    /// One view a mip with every named slice; none for a small texture, a
+    /// typeless or multisampled one, or a buffer.
+    #[test]
+    fn the_views_of_a_clear_hold_the_named_range_once() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let of = |dimension, size: [u32; 3], mips, format, samples, sub| {
+            clear_views(
+                &D3D12_RESOURCE_DESC {
+                    Dimension: dimension,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: size[2] as u16,
+                    MipLevels: mips,
+                    Format: DXGI_FORMAT(format),
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+                    ..Default::default()
+                },
+                sub,
+            )
+            .collect::<Vec<_>>()
+        };
+        let flat = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        assert!(of(flat, [1024, 1024, 1], 10, 51, 1, WHOLE).is_empty(), "a long chain of small mips");
+        assert_eq!(of(flat, [2048, 2048, 1], 12, 42, 1, WHOLE).len(), 12);
+        let v = of(flat, [1024, 4096, 1], 3, 54, 1, WHOLE);
+        // SAFETY: the member the view's dimension names.
+        let mips = v.iter().map(|v| unsafe { v.Anonymous.Texture2D.MipSlice }).collect::<Vec<_>>();
+        assert_eq!((mips, v[0].ViewDimension), (vec![0, 1, 2], D3D12_UAV_DIMENSION_TEXTURE2D));
+        let v = of(flat, [256, 256, 6], 4, 10, 1, [1, 2, 2, 3, 0, 1]);
+        // SAFETY: as above.
+        let named = v.iter().map(|v| unsafe { v.Anonymous.Texture2DArray }).map(|a| (a.MipSlice, a.FirstArraySlice, a.ArraySize));
+        assert_eq!(named.collect::<Vec<_>>(), [(1, 2, 3), (2, 2, 3)]);
+        let v = of(D3D12_RESOURCE_DIMENSION_TEXTURE3D, [64, 64, 64], 1, 10, 1, WHOLE);
+        assert_eq!((v.len(), v[0].ViewDimension), (1, D3D12_UAV_DIMENSION_TEXTURE3D));
+        assert!(of(flat, [32, 32, 1], 1, 10, 1, WHOLE).is_empty(), "small");
+        assert!(of(flat, [1024, 1024, 1], 1, 9, 1, WHOLE).is_empty(), "typeless");
+        assert!(of(flat, [1024, 1024, 1], 1, 10, 4, WHOLE).is_empty(), "several samples");
+        assert!(of(D3D12_RESOURCE_DIMENSION_BUFFER, [1 << 20, 1, 1], 1, 10, 1, WHOLE).is_empty(), "a buffer");
+    }
+
+    /// What the count of waits wider than the title's takes for each kind.
+    #[test]
+    fn the_kinds_of_wider_waits_are_told_apart() {
+        assert!(kinds::only_indirect(SYNC_EXECUTE_INDIRECT) && kinds::only_indirect(SYNC_EXECUTE_INDIRECT | SYNC_DRAW));
+        for has in [SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING] {
+            assert!(!kinds::only_indirect(SYNC_EXECUTE_INDIRECT | has));
+        }
+        assert!(!kinds::only_indirect(SYNC_DRAW));
+        let read = |sync| Texture { sync: [SYNC_ALL, sync], ..tex(0x1000, 0, LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ, 0) };
+        let global = |sync| Global { sync: [SYNC_COPY, sync], access: [ACCESS_COMMON; 2] };
+        assert!(kinds::pixel_only(&[], &[read(0x10 | SYNC_COPY)]));
+        assert!(kinds::pixel_only(&[global(0x10)], &[read(0x10 | SYNC_COPY), read(0x10)]));
+        assert!(!kinds::pixel_only(&[], &[read(0x10)]), "no copy added");
+        assert!(!kinds::pixel_only(&[], &[read(0x10 | SYNC_COPY), read(SYNC_COMPUTE_SHADING)]));
+        assert!(!kinds::pixel_only(&[global(SYNC_COPY)], &[read(0x10 | SYNC_COPY)]));
     }
 
     /// Zeros wait for the memory's last use where the title's entry waits

@@ -3457,6 +3457,22 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// ends that queue's idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// The first of [`CARD_CLOCK_US`] since the start, never taken back: for
+/// `crate::driverbg`, which reads it at its own pace.
+static CARD_EMPTY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// When the stretch under way began ([`now_us`] plus one; 0: none is).
+static CARD_EMPTY_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Microseconds the card has had nothing of ours queued, since the start,
+/// with the stretch under way. `None` until the first such stretch (or with
+/// no card clock).
+pub(crate) fn card_empty_us() -> Option<u64> {
+    let since = CARD_EMPTY_SINCE.load(Ordering::Relaxed);
+    let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
+    Some(CARD_EMPTY_US.load(Ordering::Relaxed) + now).filter(|&us| us != 0)
+}
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -3622,6 +3638,7 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
             clock_both(&mut state);
             if state.idle[other].is_some() {
                 state.none = Some((now, worked()));
+                CARD_EMPTY_SINCE.store(now_us() + 1, Ordering::Relaxed);
                 larp_core::marks::mark(larp_core::marks::Mark::CardEmpty, 0);
             }
         }
@@ -5010,14 +5027,19 @@ fn create() -> windows::core::Result<Host> {
         // The mode that stops it takes Developer Mode, which most players do
         // not have; 1.3.42 to 1.3.57 asked for it by default and so left
         // everyone else's threads free. Now: unset, the work is allowed and
-        // its threads are held to one processor; `1`, as Windows has it;
+        // its threads are held to one processor but while there is room (its
+        // results are kept for later runs); `hold`, held always; `1`, as
+        // Windows has it;
         // `0`, the stop, or the hold where Windows refuses the stop;
         // `steady`, the hold at normal priority.
         let mut background = crate::driverbg::parse(std::env::var_os("LARP_D3D12_BACKGROUND").as_deref());
         let said = match background {
             crate::driverbg::Mode::Confined => {
-                "allowed, its threads to be confined to one processor (the default; LARP_D3D12_BACKGROUND=1 leaves them free, 0 stops the work)"
+                "allowed, its threads to be confined to one processor (LARP_D3D12_BACKGROUND=hold)"
                     .to_owned()
+            }
+            crate::driverbg::Mode::Spare => {
+                "allowed, its threads to be confined to one processor except while processors stand idle and the card is what a frame waits for (the default; LARP_D3D12_BACKGROUND=hold never lets them go, 1 leaves them free, 0 stops the work)".to_owned()
             }
             crate::driverbg::Mode::Steady => {
                 "allowed, its threads to be confined to one processor at normal priority (LARP_D3D12_BACKGROUND=steady)".to_owned()
@@ -5691,7 +5713,9 @@ pub(crate) struct HostList {
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicU8,
     /// Title view heap pointer currently bound on this list via
-    /// `SetDescriptorHeaps` (0 when none or replaced by a pass/foreign heap).
+    /// `SetDescriptorHeaps` (0 when none or replaced by a pass/foreign heap:
+    /// the next draw or dispatch then sets the title's; [`HEAPS_KEPT`] when
+    /// what is set has no view heap and is not set again).
     bound_view_heap: std::sync::atomic::AtomicUsize,
     /// Dynamic `SINGLES` slots allocated on the bound title view heap for
     /// internal passes recorded directly onto `HostList` (such as
@@ -5979,6 +6003,15 @@ float plane(float4 p : SV_Position) : SV_Depth {
 /// the ring is far from coming round.
 const PLANE_VIEWS: u32 = 256;
 
+/// [`HostList::bound_view_heap`] of a list with heaps set that hold no view
+/// heap of the title's. No heap's address: every search for it finds none.
+pub(crate) const HEAPS_KEPT: usize = usize::MAX;
+
+/// The views in the layer's own heap for clears on lists that have none set
+/// ([`HostList::own_views`]): some thirty frames of the title's, which has
+/// two or three on their way.
+const OWN_VIEWS: u32 = 1 << 13;
+
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
 /// and pipeline, made when first needed (`None`: the host refused).
@@ -6199,6 +6232,21 @@ impl Drop for HostList {
         }
         self.release_pass_dynamic();
     }
+}
+
+/// The first of `n` slots in a row of a ring of `of`, `next` being the first
+/// not taken this time round: a run that does not fit starts at 0 again.
+fn next_run(next: &mut u32, n: u32, of: u32) -> u32 {
+    let first = if *next + n > of { 0 } else { *next };
+    *next = first + n;
+    first
+}
+
+#[test]
+fn a_ring_of_views_gives_runs_that_never_cross_its_end() {
+    let mut next = 0;
+    assert_eq!([3, 4, 2, 1, 8].map(|n| next_run(&mut next, n, 8)), [0, 3, 0, 2, 0]);
+    assert_eq!((next_run(&mut next, 1, 8), next), (0, 1));
 }
 
 /// Records into `list` the pass that draws `plane`, the twin of the depth
@@ -13245,7 +13293,10 @@ impl Host {
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
                 larp_core::marks::mark(larp_core::marks::Mark::CardFed, queue as u64);
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let empty = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(empty, Ordering::Relaxed);
+                CARD_EMPTY_SINCE.store(0, Ordering::Relaxed);
+                CARD_EMPTY_US.fetch_add(empty, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(&mut state);
@@ -17388,6 +17439,56 @@ impl HostList {
 
     pub(crate) fn set_bound_view_heap(&self, heap: usize) {
         self.bound_view_heap.store(heap, Ordering::Relaxed);
+    }
+
+    /// `n` slots of the view heap set on the list, held until the list has
+    /// run or is reset: the first one's handles and the step between them.
+    /// None where no view heap of the title's is set, or it has no room.
+    /// (`Err(true)`: none is set.)
+    pub(crate) fn pass_views(&self, n: u32) -> Result<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE, u32), bool> {
+        let heap = self.bound_view_heap.load(Ordering::Relaxed);
+        let (first, cpu, gpu, step) = crate::descriptor::take_dynamic(heap, n).ok_or(matches!(heap, 0 | HEAPS_KEPT))?;
+        self.pass_dynamic.lock().unwrap_or_else(|e| e.into_inner()).push((heap, first, n));
+        Ok((cpu, gpu, step))
+    }
+
+    /// `n` slots, as [`HostList::pass_views`], of a heap of the layer's own,
+    /// which is set on the list: for a list with none of the title's set (new,
+    /// or behind a pass with a heap of its own), whose next draw or dispatch
+    /// sets the title's as it would have (`draw::State::ensure_title_heaps`).
+    /// The slots are taken in turn and written over [`OWN_VIEWS`] later.
+    pub(crate) fn own_views(&self, n: u32) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE, u32)> {
+        static OWN: OnceLock<Option<(ID3D12DescriptorHeap, usize, u64, u32)>> = OnceLock::new();
+        static NEXT: Mutex<u32> = Mutex::new(0);
+        if n > OWN_VIEWS / 8 || self.bound_view_heap.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let (heap, cpu, gpu, step) = OWN
+            .get_or_init(|| {
+                let device = &host()?.device;
+                let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: OWN_VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                };
+                // SAFETY: plain heap creation and queries.
+                unsafe {
+                    let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).ok()?;
+                    let (cpu, gpu) = (heap.GetCPUDescriptorHandleForHeapStart().ptr, heap.GetGPUDescriptorHandleForHeapStart().ptr);
+                    Some((heap, cpu, gpu, device.GetDescriptorHandleIncrementSize(kind)))
+                }
+            })
+            .as_ref()?;
+        let first = next_run(&mut NEXT.lock().unwrap_or_else(|e| e.into_inner()), n, OWN_VIEWS);
+        // SAFETY: an open list and a heap that lives for the process.
+        unsafe { self.list.SetDescriptorHeaps(&[Some(heap.clone())]) };
+        Some((
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (first * step) as usize },
+            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu + u64::from(first * step) },
+            *step,
+        ))
     }
 
     pub(crate) fn release_pass_dynamic(&self) {

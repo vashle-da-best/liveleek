@@ -1321,11 +1321,11 @@
    "keys": [
     "LARP_D3D12_BACKGROUND"
    ],
-   "choices": "confined, free, stopped",
+   "choices": "spare, held, free, stopped",
    "helps": [
     "processor"
    ],
-   "effect": "No safe difference in nine flights (-0.8 to +1.3 ms).",
+   "effect": "Default spare lets the driver tune shaders on idle processors when the card is the limit; no cost on the drive and about 0.5 ms faster at the coast in later runs.",
    "basis": "measured",
    "sources": [
     "flights"
@@ -1337,7 +1337,7 @@
    "advice": "no",
    "moves": [],
    "state": "live",
-   "version": "2026-12-22.1"
+   "version": "2026-12-26.1"
   },
   {
    "name": "Recording threads",
