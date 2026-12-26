@@ -345,13 +345,22 @@ namespace Liveleek {
         }
         internal static void TryDelete(string file) { try { File.Delete(file); } catch(IOException) { } catch(UnauthorizedAccessException) { } }
 
-        /// Unpacks a zip, or a setup program with a zip at its end (ReShade's), into `into`. An
-        /// entry that would leave the folder refuses the whole file.
-        internal static List<string> Unpack(string zip,string into,CancellationToken cancel) {
+        internal static bool ArchiveExtension(string path) {
+            if(String.IsNullOrEmpty(path)) return false;
+            string p=path.ToLowerInvariant();
+            return p.EndsWith(".zip",StringComparison.Ordinal) || p.EndsWith(".7z",StringComparison.Ordinal) || p.EndsWith(".rar",StringComparison.Ordinal) ||
+                p.EndsWith(".tar.gz",StringComparison.Ordinal) || p.EndsWith(".tgz",StringComparison.Ordinal) || p.EndsWith(".tar.zst",StringComparison.Ordinal) ||
+                p.EndsWith(".tar.xz",StringComparison.Ordinal) || p.EndsWith(".tar.bz2",StringComparison.Ordinal);
+        }
+
+        /// Unpacks a zip, 7z/rar/tar archive (via Windows built-in bsdtar), or a setup program with
+        /// a zip at its end (ReShade's), into `into`. An entry that would leave the folder refuses the whole file.
+        internal static List<string> Unpack(string archivePath,string into,CancellationToken cancel) {
+            if(!ZipExtension(archivePath) && ArchiveExtension(archivePath)) return UnpackWithTar(archivePath,into,cancel);
             const long most=16L<<30; const int files=200000;
             var names=new List<string>(); long total=0;
-            using(var file=new FileStream(zip,FileMode.Open,FileAccess.Read,FileShare.Read))
-            using(var archive=new ZipArchive(file.Length>0 && ZipExtension(zip) ? file : After(file),ZipArchiveMode.Read)) {
+            using(var file=new FileStream(archivePath,FileMode.Open,FileAccess.Read,FileShare.Read))
+            using(var archive=new ZipArchive(file.Length>0 && ZipExtension(archivePath) ? file : After(file),ZipArchiveMode.Read)) {
                 if(archive.Entries.Count>files) throw new InvalidDataException("This zip has too many files.");
                 foreach(var entry in archive.Entries) {
                     cancel.ThrowIfCancellationRequested();
@@ -373,6 +382,54 @@ namespace Liveleek {
                 }
             }
             return names;
+        }
+        static List<string> UnpackWithTar(string archivePath,string into,CancellationToken cancel) {
+            const long most=16L<<30; const int maxFiles=200000;
+            string tar=Path.Combine(Environment.SystemDirectory,"tar.exe");
+            if(!File.Exists(tar)) tar="tar.exe";
+            // Pass 1: inspect member list before writing a single byte to disk.
+            string listing=RunTar(tar,new[]{"-tf",archivePath},cancel);
+            int count=0;
+            foreach(string rawLine in listing.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries)) {
+                cancel.ThrowIfCancellationRequested();
+                string name=rawLine.Replace('\\','/');
+                if(name.EndsWith("/",StringComparison.Ordinal) || name.Length==0) continue;
+                while(name.StartsWith("./",StringComparison.Ordinal)) name=name.Substring(2);
+                if(!ModPaths.Safe(name)) {
+                    if(name.Split('/').Contains("..") || name.StartsWith("/",StringComparison.Ordinal) || name.Contains(":"))
+                        throw new InvalidDataException("This archive has a file that would leave its folder. Nothing was installed.");
+                }
+                if(++count>maxFiles) throw new InvalidDataException("This archive has too many files.");
+            }
+            // Pass 2: extract cleanly into staging directory and validate extracted files.
+            Directory.CreateDirectory(into);
+            RunTar(tar,new[]{"-xf",archivePath,"-C",into},cancel);
+            var names=new List<string>(); long total=0;
+            foreach(string path in Directory.EnumerateFiles(into,"*",SearchOption.AllDirectories)) {
+                cancel.ThrowIfCancellationRequested();
+                var info=new FileInfo(path);
+                if((info.Attributes & FileAttributes.ReparsePoint)!=0)
+                    throw new InvalidDataException("This archive contains a symbolic link. Nothing was installed.");
+                total+=info.Length;
+                if(total>most) throw new InvalidDataException("This mod is larger than Liveleek installs.");
+                string rel=Path.GetRelativePath(into,path).Replace('\\','/');
+                if(ModPaths.Safe(rel)) names.Add(rel);
+            }
+            return names;
+        }
+        static string RunTar(string tar,string[] args,CancellationToken cancel) {
+            var psi=new System.Diagnostics.ProcessStartInfo(tar) { UseShellExecute=false, CreateNoWindow=true, RedirectStandardOutput=true, RedirectStandardError=true, StandardOutputEncoding=Install.Utf8, StandardErrorEncoding=Install.Utf8 };
+            foreach(string a in args) psi.ArgumentList.Add(a);
+            using(var p=System.Diagnostics.Process.Start(psi) ?? throw new IOException("Windows archive tool (tar.exe) could not start.")) {
+                var outTask=p.StandardOutput.ReadToEndAsync();
+                var errTask=p.StandardError.ReadToEndAsync();
+                while(!p.WaitForExit(50)) {
+                    if(cancel.IsCancellationRequested) { try { p.Kill(true); } catch { } cancel.ThrowIfCancellationRequested(); }
+                }
+                string stdout=outTask.GetAwaiter().GetResult(), stderr=errTask.GetAwaiter().GetResult();
+                if(p.ExitCode!=0) throw new InvalidDataException("Could not unpack "+Path.GetFileName(args[1])+": "+(String.IsNullOrWhiteSpace(stderr) ? "archive format error." : stderr.Trim()));
+                return stdout;
+            }
         }
         static bool ZipExtension(string path) { return path.EndsWith(".zip",StringComparison.OrdinalIgnoreCase); }
         /// The zip in a setup program: from its first local header whose archive reads.

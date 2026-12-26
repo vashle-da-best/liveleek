@@ -59,6 +59,10 @@ namespace Liveleek {
         public string Id { get; set; }
         /// The asset to take, as a pattern of its name.
         public string Asset { get; set; }
+        /// Optional install kind override ("companion", "installer", "extract-root", etc.).
+        public string Kind { get; set; }
+        /// For companion recipes: "before" or "handoff".
+        public string CompanionMode { get; set; }
         /// "from" (a file, or a folder ending in /) to its place in the profile's folder.
         public Dictionary<string,string> Files { get; set; }
         public List<string> Needs { get; set; }
@@ -108,6 +112,16 @@ namespace Liveleek {
         internal readonly SortedSet<string> Needs=new SortedSet<string>(StringComparer.Ordinal);
         /// Its .asi imports ViceHook.dll and the release ships none: it goes beside whichever ViceHook the profile has.
         internal bool WantsViceHook;
+        /// True when this release ships standalone mods/ViceHook.dll.
+        internal bool HasViceHook;
+        /// Effective install kind used to build this layout.
+        internal string InstallKind=ModInstallKind.Mods;
+        /// For companion apps: relative path (under tools/<id>/) to the main executable.
+        internal string ToolExe;
+        /// For external installers: relative path (under tools/<id>/installer/) to the .exe/.msi.
+        internal string InstallerFile;
+        /// For companion apps: "before" or "handoff".
+        internal string CompanionMode;
         /// Loadable files the rules did not place, said to the player.
         internal readonly List<string> LeftOut=new List<string>();
         /// Why it cannot be installed; null when it can.
@@ -139,18 +153,109 @@ namespace Liveleek {
                 (n.StartsWith("vise-",StringComparison.Ordinal) && (n=="vise-luau.asi" || n=="vise-menu.asi" || n=="vise-mnk.asi" || n=="vise-vfs.asi" || n=="vise-textures.asi" || n=="vise-console.asi"));
         }
 
-        internal static ModLayout Arrange(string id,IEnumerable<string> release,Func<string,PeInfo> look,ModRecipe recipe=null) {
+        internal static ModLayout Arrange(string id,IEnumerable<string> release,Func<string,PeInfo> look,ModRecipe recipe=null,string kindOverride=null,string defaultCompanionMode=null) {
             var layout=new ModLayout();
             var files=release.Select(x=>x.Replace('\\','/').TrimStart('/')).Where(x=>x.Length>0 && !x.EndsWith("/",StringComparison.Ordinal)).ToList();
-            if(recipe!=null && !String.IsNullOrEmpty(recipe.Blocked)) { layout.Refused=recipe.Blocked; return layout; }
+            string mode=String.IsNullOrEmpty(kindOverride) || kindOverride==ModInstallKind.Auto ? null : kindOverride;
+            if(mode==null && recipe!=null && !String.IsNullOrEmpty(recipe.Blocked)) { layout.Refused=recipe.Blocked; return layout; }
+            if(mode==ModInstallKind.ServerOnly) { layout.Refused="This entry is a dedicated server or non-Windows package, not a game client mod."; return layout; }
+            if(mode!=null) {
+                layout.ByOverride(id,files,mode,defaultCompanionMode);
+                if(recipe!=null && recipe.Needs!=null) foreach(string need in recipe.Needs) layout.Needs.Add(need);
+                if(!ModInstallKind.IsTool(mode)) layout.FindNeeds(id,look);
+                layout.HasViceHook=layout.Files.Values.Any(v=>v.Equals("mods/ViceHook.dll",StringComparison.OrdinalIgnoreCase));
+                return layout;
+            }
             if(recipe!=null && recipe.Files!=null && recipe.Files.Count>0) layout.ByRecipe(files,recipe);
             else if(id==Vise) layout.ByRoot(files);
             else if(!layout.ByPackage(id,files)) layout.ByRules(files,look);
             if(recipe!=null && recipe.Needs!=null) foreach(string need in recipe.Needs) layout.Needs.Add(need);
             layout.FindNeeds(id,look);
+            layout.HasViceHook=layout.Files.Values.Any(v=>v.Equals("mods/ViceHook.dll",StringComparison.OrdinalIgnoreCase));
+            layout.InstallKind=InferKind(id,layout);
             if(layout.Refused==null && !layout.Files.Values.Any(v=>Loadable(v) || IsProxy(Name(v))))
                 layout.Refused=layout.Files.Count==0 ? Why(files) : "This release has data files but nothing the game can load.";
             return layout;
+        }
+        static string InferKind(string id,ModLayout layout) {
+            if(id==Vise) return ModInstallKind.ExtractRoot;
+            if(layout.Files.Values.Any(v=>v.StartsWith("packages/",StringComparison.OrdinalIgnoreCase))) return ModInstallKind.VisePackage;
+            if(layout.Files.Values.Any(v=>Ext(v)==".addon64" || v.StartsWith("reshade-shaders/",StringComparison.OrdinalIgnoreCase) || (v.IndexOf('/')<0 && IsProxy(v)))) return ModInstallKind.Proxy;
+            if(layout.Files.Values.Any(v=>v.StartsWith("plugins/",StringComparison.OrdinalIgnoreCase))) return ModInstallKind.VisePlugin;
+            if(layout.Files.Values.Any(v=>v.StartsWith("scripts/",StringComparison.OrdinalIgnoreCase) && Ext(v)==".luau")) return ModInstallKind.ViseScript;
+            if(layout.Files.Values.Any(v=>v.StartsWith("mods/stream/",StringComparison.OrdinalIgnoreCase) || v.StartsWith("mods/textures/",StringComparison.OrdinalIgnoreCase))) return ModInstallKind.ExtractStream;
+            return ModInstallKind.Mods;
+        }
+        static readonly Regex SkipToolExe=new Regex(@"(?i)(unins\d*|uninstall|crashpad|crashreporter|elevate|updater|vc_redist|webview2|dotnet|dxsetup)",RegexOptions.CultureInvariant);
+        void ByOverride(string id,List<string> files,string mode,string defaultCompanionMode) {
+            InstallKind=mode;
+            string top=CommonTop(files);
+            if(mode==ModInstallKind.Companion) {
+                var exes=new List<(string Place,string Rel)>();
+                foreach(string file in files) {
+                    string at=Below(file,top); if(at.Length==0) continue;
+                    string place="tools/"+id+"/"+at;
+                    Files[file]=place;
+                    if(Ext(at)==".exe") exes.Add((place,at));
+                }
+                if(exes.Count==0) { Refused="No Windows executable (.exe) was found for this companion app."; return; }
+                string flatId=Regex.Replace(id??"","[^a-z0-9]","").ToLowerInvariant();
+                var chosen=exes.OrderBy(x=>SkipToolExe.IsMatch(Name(x.Rel))?1:0)
+                    .ThenBy(x=>x.Rel.Split('/').Length)
+                    .ThenByDescending(x=>flatId.Length>=3 && Regex.Replace(Name(x.Rel).ToLowerInvariant(),"[^a-z0-9]","").Contains(flatId)?1:0)
+                    .ThenBy(x=>x.Rel.Length).First();
+                ToolExe=chosen.Place;
+                CompanionMode=String.IsNullOrEmpty(defaultCompanionMode) ? "before" : defaultCompanionMode;
+                return;
+            }
+            if(mode==ModInstallKind.Installer) {
+                var setups=new List<(string Place,string Rel)>();
+                foreach(string file in files) {
+                    string at=Below(file,top); if(at.Length==0) continue;
+                    string place="tools/"+id+"/installer/"+at;
+                    Files[file]=place;
+                    if(Ext(at)==".exe" || Ext(at)==".msi") setups.Add((place,at));
+                }
+                if(setups.Count==0) { Refused="No installer (.exe or .msi) was found in this release."; return; }
+                var chosen=setups.OrderByDescending(x=>Ext(x.Rel)==".msi" || Regex.IsMatch(Name(x.Rel),"(?i)setup|install")?1:0)
+                    .ThenBy(x=>x.Rel.Split('/').Length).ThenBy(x=>x.Rel.Length).First();
+                InstallerFile=chosen.Place;
+                return;
+            }
+            var usable=files.Where(x=>!Scripts.Contains(Ext(x)) && !Papers.Contains(Ext(x))).ToList();
+            if(usable.Count==0) { Refused="This release has no files to extract for the selected install type."; return; }
+            Func<string,string,string> stripPrefix=(at,prefix)=>at.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) ? at.Substring(prefix.Length) : at;
+            foreach(string file in usable) {
+                string at=Below(file,top);
+                if(at.Length==0 || Name(at).Equals("README.txt",StringComparison.OrdinalIgnoreCase)) continue;
+                switch(mode) {
+                    case ModInstallKind.ExtractRoot:
+                        Files[file]=at; break;
+                    case ModInstallKind.Mods:
+                    case ModInstallKind.ExtractMods:
+                        Files[file]="mods/"+stripPrefix(at,"mods/"); break;
+                    case ModInstallKind.VisePlugin:
+                    case ModInstallKind.ExtractPlugins:
+                        Files[file]="plugins/"+stripPrefix(at,"plugins/"); Needs.Add(Vise); break;
+                    case ModInstallKind.ViseScript:
+                        Files[file]="scripts/"+stripPrefix(at,"scripts/"); Needs.Add(Vise); break;
+                    case ModInstallKind.VisePackage:
+                        Files[file]="packages/"+id+"/"+at; Needs.Add(Vise); break;
+                    case ModInstallKind.Proxy:
+                        if(at.StartsWith("Shaders/",StringComparison.OrdinalIgnoreCase) || at.StartsWith("Textures/",StringComparison.OrdinalIgnoreCase)) Files[file]="reshade-shaders/"+at;
+                        else if(at.StartsWith("reshade-shaders/",StringComparison.OrdinalIgnoreCase)) Files[file]=at;
+                        else Files[file]=at;
+                        break;
+                    case ModInstallKind.ExtractStream:
+                        if(Ext(at)==".dgtex") Files[file]="mods/textures/"+stripPrefix(stripPrefix(at,"mods/textures/"),"textures/");
+                        else Files[file]="mods/stream/"+stripPrefix(stripPrefix(at,"mods/stream/"),"stream/");
+                        Needs.Add(Vise);
+                        break;
+                    default:
+                        Files[file]="mods/"+stripPrefix(at,"mods/"); break;
+                }
+            }
+            if(Files.Count==0) Refused="Nothing could be placed with that install type.";
         }
 
         static string Why(List<string> files) {
@@ -295,17 +400,33 @@ namespace Liveleek {
 
     /// Which files of a release to download.
     internal static class ModAssets {
-        static readonly Regex Never=new Regex(@"(?i)(^|[-_. ])(source|src|linux|macos|darwin|osx|ps5|ps4|aarch64|arm64|server|sdk|developer|devkit|android|corresponding)([-_. ]|\d|$)|sha256|sha-256|checksum|inventory|\.(elf|so|tar|gz|deb|rpm|dmg|appimage|sig|txt|md|png|ico|jpg|pdb|upd|bin|bat|cmd|sh|msi|exe|json|cs|dylib)$",RegexOptions.CultureInvariant);
-        internal static bool Usable(string name) { return !Never.IsMatch(name) && Regex.IsMatch(name,@"(?i)\.(zip|asi|dll|luau|addon64|ini)$"); }
+        static readonly Regex Never=new Regex(@"(?i)(^|[-_. ])(source|src|linux|macos|darwin|osx|ps5|ps4|aarch64|arm64|server|sdk|developer|devkit|android|corresponding)([-_. ]|\d|$)|sha256|sha-256|checksum|inventory|\.(elf|so|deb|rpm|dmg|appimage|sig|txt|md|png|ico|jpg|pdb|upd|bin|bat|cmd|sh|vbs|json|cs|dylib)$",RegexOptions.CultureInvariant);
+        static readonly Regex StandardExt=new Regex(@"(?i)\.(zip|7z|rar|tar\.gz|tgz|tar\.zst|tar\.xz|tar\.bz2|asi|dll|luau|addon64|ini|dgtex)$",RegexOptions.CultureInvariant);
+        static readonly Regex ToolExt=new Regex(@"(?i)\.(zip|7z|rar|tar\.gz|tgz|tar\.zst|tar\.xz|tar\.bz2|exe|msi)$",RegexOptions.CultureInvariant);
+        internal static bool Usable(string name,string installKind=null) {
+            if(Never.IsMatch(name)) return false;
+            if(ModInstallKind.IsTool(installKind)) return ToolExt.IsMatch(name);
+            return StandardExt.IsMatch(name);
+        }
         static readonly Regex Words=new Regex("[A-Za-z]{4,}|[A-Za-z0-9]{6,}",RegexOptions.CultureInvariant);
 
-        internal static int Score(string name,string mod) {
+        internal static int Score(string name,string mod,string installKind=null) {
             string n=name.ToLowerInvariant(); int score=0;
-            if(n.EndsWith(".zip",StringComparison.Ordinal)) score+=6; else if(n.EndsWith(".asi",StringComparison.Ordinal)) score+=4; else if(n.EndsWith(".addon64",StringComparison.Ordinal)) score+=1;
+            if(ModInstallKind.IsTool(installKind)) {
+                if(installKind==ModInstallKind.Installer && (n.EndsWith(".msi",StringComparison.Ordinal) || Regex.IsMatch(n,"setup|install"))) score+=20;
+                else if(installKind==ModInstallKind.Companion && n.EndsWith(".exe",StringComparison.Ordinal) && !Regex.IsMatch(n,"setup|install")) score+=14;
+                if(ModCatalog.ArchiveExtension(n)) score+=10;
+                else if(n.EndsWith(".exe",StringComparison.Ordinal) || n.EndsWith(".msi",StringComparison.Ordinal)) score+=8;
+            } else {
+                if(n.EndsWith(".zip",StringComparison.Ordinal)) score+=6;
+                else if(ModCatalog.ArchiveExtension(n)) score+=5;
+                else if(n.EndsWith(".asi",StringComparison.Ordinal)) score+=4;
+                else if(n.EndsWith(".addon64",StringComparison.Ordinal)) score+=1;
+                if(Regex.IsMatch(n,"standalone|importer|devkit|-sdk")) score-=30;
+                if(Regex.IsMatch(n,"setup|installer|update|lite")) score-=8;
+            }
             if(Regex.IsMatch(n,"(^|[^a-z])(larp|larpcity|cnf|liveleek)([^a-z]|$)")) score+=30;
             if(Regex.IsMatch(n,"victory|darner|foxhound|pengvin|kelvaroq|revive")) score-=40;
-            if(Regex.IsMatch(n,"standalone|importer|devkit|-sdk")) score-=30;
-            if(Regex.IsMatch(n,"setup|installer|update|lite")) score-=8;
             if(Regex.IsMatch(n,"win|x64")) score+=3;
             if(n.Contains("vodka")) score+=1;
             string flat=Regex.Replace(n,"[^a-z0-9]","");
@@ -313,21 +434,22 @@ namespace Liveleek {
             return score;
         }
 
-        /// Sets of files to try, best first. A zip stands alone; loose files come together, with
-        /// the settings that go with them.
-        internal static List<List<string>> Candidates(IEnumerable<string> names,string mod,ModRecipe recipe) {
+        /// Sets of files to try, best first. An archive (or tool executable) stands alone; loose files
+        /// come together, with the settings that go with them.
+        internal static List<List<string>> Candidates(IEnumerable<string> names,string mod,ModRecipe recipe,string installKind=null) {
             var all=names.ToList();
             if(recipe!=null && !String.IsNullOrEmpty(recipe.Asset)) {
                 var named=all.Where(x=>Regex.IsMatch(x,recipe.Asset,RegexOptions.IgnoreCase|RegexOptions.CultureInvariant,TimeSpan.FromSeconds(1))).Take(1).ToList();
                 if(named.Count==1) return new List<List<string>>{ named };
             }
-            var usable=all.Where(Usable).ToList();
-            var sets=usable.Where(x=>ModLayout.Ext(x)==".zip").Select(x=>new{ files=new List<string>{x}, score=Score(x,mod) }).ToList();
-            var loose=usable.Where(ModLayout.Loadable).ToList();
+            var usable=all.Where(x=>Usable(x,installKind)).ToList();
+            var sets=usable.Where(x=>ModCatalog.ArchiveExtension(x) || (ModInstallKind.IsTool(installKind) && (ModLayout.Ext(x)==".exe" || ModLayout.Ext(x)==".msi")))
+                .Select(x=>new{ files=new List<string>{x}, score=Score(x,mod,installKind) }).ToList();
+            var loose=usable.Where(x=>ModLayout.Loadable(x) || ModLayout.Ext(x)==".dgtex").ToList();
             if(loose.Count>0) {
                 var stems=new HashSet<string>(loose.Where(x=>ModLayout.Ext(x)==".asi").Select(Path.GetFileNameWithoutExtension),StringComparer.OrdinalIgnoreCase);
                 loose=loose.Where(x=>ModLayout.Ext(x)!=".dll" || !stems.Contains(Path.GetFileNameWithoutExtension(x))).ToList();
-                int score=loose.Max(x=>Score(x,mod));
+                int score=loose.Max(x=>Score(x,mod,installKind));
                 loose.AddRange(usable.Where(x=>ModLayout.Ext(x)==".ini"));
                 sets.Add(new{ files=loose, score });
             }

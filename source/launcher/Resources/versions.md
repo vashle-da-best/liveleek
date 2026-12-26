@@ -1,3 +1,11 @@
+# 1.3.62.ribbit | 2026-12-26
+VISE and Kerosene run smoothly together, and the Mods page dynamically classifies companion launchers, installers, and archive formats with an override dropdown.
+- VISE and ViceHook mods (such as Kerosene) no longer double-load ViceHook.dll or stall DLSS Frame Generation: Liveleek defaults to VISE Bridge mode (single hook and DX12 overlay) with a Standalone ViceHook fallback toggle in My mods, plus a runtime duplicate-host guard (`LARP_ALLOW_DUPLICATE_VICEHOOK=1` to override).
+- Mods are dynamically classified from recipes, release assets, and descriptions into runtime mods, VISE plugins/scripts/packages, ReShade proxies, VFS stream/texture packs, companion pre-launch/handoff apps (such as 6MP), external installers, or server-only entries.
+- Every mod detail page now includes an "Install as" dropdown to override the detected install type (and re-apply layout on installed mods), plus native `.7z`, `.rar`, and `.tar.*` extraction via Windows' built-in tar.
+- Companion apps stage cleanly outside the game's live folder and integrate directly with Play (handoff launchers like 6MP start with your profile prepared, or pre-launch helpers start before the game); external `.exe`/`.msi` installers download and SHA-256-verify before asking for one-click confirmation.
+- Coming from 1.3.58 or later, your shaders are used again.
+
 # 1.3.61.ribbit | 2026-12-26
 Less waiting on the graphics card and processor, and background shader tuning uses idle processors when there is room.
 - Shared textures that only compute shaders write are zeroed by a clear instead of a copy, saving about 0.4 to 0.5 ms of card time a frame with the same picture.

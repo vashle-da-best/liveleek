@@ -2,14 +2,15 @@
 
 <p align="center"><img src="Liveleek-logo.png" alt="Liveleek" width="560"></p>
 
-Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.61.ribbit**.
+Liveleek is a Windows x64 launcher and NVIDIA focused build of the [LarpCity compatibility layer](https://github.com/larpcity/larp). Choose Series X or Series S, configure rendering with the Hardware Wizard, manage mod profiles and choose where your saves and caches live. The current release is **1.3.62.ribbit**.
 
-[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.61.ribbit.md) · [Runtime options](docs/environment-variables.md)
+[Download the latest release](https://github.com/vashle-da-best/liveleek/releases/latest) · [Launcher guide](docs/liveleek-launcher.md) · [Mods guide](docs/mods.md) · [Patch notes](RELEASE-NOTES-1.3.62.ribbit.md) · [Runtime options](docs/environment-variables.md)
 
 Join the [Fluxer community](https://fluxer.gg/OA2xEDKf).
 
 ## What's new
 
+- **VISE + Kerosene co-existence and universal mod classification.** VISE and ViceHook mods (like Kerosene) now run together without double-loading `ViceHook.dll` or stalling DLSS Frame Generation, and the Mods page dynamically classifies companion launchers (like 6MP), installers, and `.7z`/`.rar` archives with a per-mod **Install as** override dropdown. See the [release notes](RELEASE-NOTES-1.3.62.ribbit.md).
 - **Faster shared-texture clears, idle-core shader tuning and lighter locks.** Shared compute textures are zeroed with a clear instead of a copy, background shader tuning uses idle processors when the card is the limit, and recording threads spend less time waiting on locks. See the [release notes](RELEASE-NOTES-1.3.61.ribbit.md).
 - **Better mod pages.** Descriptions, screenshots, icons and banners from PortWatch, inside the launcher. See the [release notes](RELEASE-NOTES-1.3.60.1.ribbit.md).
 - **More frames in the city.** The graphics card no longer makes needless copies: about 13% more frames downtown on our test PC, and nowhere slower. See the [release notes](RELEASE-NOTES-1.3.60.ribbit.md).
@@ -52,7 +53,7 @@ Benchmark mode is an edit of [rbench](https://github.com/PoolBoyVI/rbench) by Po
 
 Liveleek is based on LarpCity, descended from VIctory and CNF's larp. See [source identity](SOURCE-COMMIT.txt), [upstream notes](README-LarpCity.md), [source audit](docs/vodka-source-audit.md) and [license](LICENSE). The source is under `source/`.
 
-For a Windows build, install Rust 1.98.1, Visual Studio C++ Build Tools and the Windows SDK. Set `$env:LARP_BUILD = '1.3.61.ribbit'` and run `cargo build --release -p larp` from the Rust workspace. The launcher and Setup use the .NET SDK. See `source/launcher/Build.ps1` and `source/installer/Build.ps1`.
+For a Windows build, install Rust 1.98.1, Visual Studio C++ Build Tools and the Windows SDK. Set `$env:LARP_BUILD = '1.3.62.ribbit'` and run `cargo build --release -p larp` from the Rust workspace. The launcher and Setup use the .NET SDK. See `source/launcher/Build.ps1` and `source/installer/Build.ps1`.
 
 ## Research credits
 

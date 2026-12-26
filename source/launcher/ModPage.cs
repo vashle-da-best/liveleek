@@ -25,7 +25,17 @@ namespace Liveleek {
                 case "open": Mods.Open(id); break;
                 case "close": Mods.Close(); break;
                 case "stop": Mods.Stop(); break;
-                case "install": Mods.Install(id,Given(request,"version")); break;
+                case "install": Mods.Install(id,Given(request,"version"),Given(request,"kind")); break;
+                case "install-kind": idle(); Mods.SetInstallKind(id,Given(request,"kind")); break;
+                case "companion-mode":
+                    bool? close=request.TryGetProperty("close",out var cl) && (cl.ValueKind==JsonValueKind.True || cl.ValueKind==JsonValueKind.False) ? cl.GetBoolean() : (bool?)null;
+                    Mods.SetCompanionMode(id,Given(request,"mode"),close); break;
+                case "vise-coexist": closed(); idle(); Mods.SetViseCoexist(Given(request,"mode")); break;
+                case "launch-tool": LaunchModTool(id,false); break;
+                case "run-installer": LaunchModTool(id,true); break;
+                case "copy-live":
+                    string liveCopy=Mods.Store.LiveFor(profile.ModProfile) ?? throw new InvalidOperationException("Choose a profile first.");
+                    Directory.CreateDirectory(liveCopy); Clipboard.SetText(liveCopy); break;
                 case "update-all": Mods.UpdateAll(); break;
                 case "toggle": Mods.Toggle(id,Yes(request,"value")); break;
                 case "remove": Mods.Remove(id); break;

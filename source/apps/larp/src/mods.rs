@@ -297,6 +297,11 @@ enum ModEvent {
     /// mods folder, once from the host's copy), or fail with error 126 when it
     /// sorts before the host DLL it imports.
     LeftToHost { asi: PathBuf, host: PathBuf },
+    /// A second copy of a plugin host (e.g. `mods\ViceHook.dll`) skipped
+    /// because another copy (such as VISE's root `ViceHook.dll` compatibility
+    /// bridge) is already loaded or staged in the profile. Loading both causes
+    /// duplicate script-thread hooks and D2D overlay contention with FG.
+    SkippedDuplicateHost { duplicate: PathBuf, existing: PathBuf },
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -314,8 +319,18 @@ fn file_stem(path: &Path) -> String {
 /// not a duplicate of a host in an earlier folder), the `.asi` files wait for
 /// the host's result: left to the host once it has loaded, else loaded by
 /// larp after it, as without a host.
+#[cfg(test)]
 fn load_folders(
     folders: Vec<Vec<PathBuf>>,
+    load: impl FnMut(&Path) -> Result<(), u32>,
+    event: impl FnMut(ModEvent),
+) {
+    load_folders_with_existing_host(folders, |_| None, load, event);
+}
+
+fn load_folders_with_existing_host(
+    folders: Vec<Vec<PathBuf>>,
+    mut existing_host: impl FnMut(&str) -> Option<PathBuf>,
     mut load: impl FnMut(&Path) -> Result<(), u32>,
     mut event: impl FnMut(ModEvent),
 ) {
@@ -339,6 +354,10 @@ fn load_folders(
             .iter()
             .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
             .cloned();
+        let existing = host
+            .as_deref()
+            .and_then(lower)
+            .and_then(|n| existing_host(&n));
         let mut waiting: Vec<PathBuf> = Vec::new();
         let mut host_loaded = false;
         for path in files {
@@ -346,10 +365,14 @@ fn load_folders(
             if !seen.insert(name) {
                 continue;
             }
-            if host.is_some() && has_ext(&path, "asi") {
-                waiting.push(path);
-            } else if host.as_ref() == Some(&path) {
+            if host.as_ref() == Some(&path) {
+                if let Some(ref already) = existing {
+                    event(ModEvent::SkippedDuplicateHost { duplicate: path, existing: already.clone() });
+                    continue;
+                }
                 host_loaded = load_one(path, &mut event);
+            } else if host.is_some() && existing.is_none() && has_ext(&path, "asi") {
+                waiting.push(path);
             } else {
                 load_one(path, &mut event);
             }
@@ -363,6 +386,40 @@ fn load_folders(
             }
         }
     }
+}
+
+/// Checks whether a plugin host DLL (such as `ViceHook.dll`) is already loaded
+/// in the process or staged by VISE in the active mod profile root.
+fn active_plugin_host(name: &str, profile: Option<&Path>) -> Option<PathBuf> {
+    if std::env::var("LARP_ALLOW_DUPLICATE_VICEHOOK").is_ok_and(|v| v.trim() == "1") {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+        let wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().chain(Some(0)).collect();
+        // SAFETY: NUL-terminated UTF-16 module name.
+        let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        if !module.is_null() {
+            let mut buf = [0u16; 520];
+            // SAFETY: our buffer and its length.
+            let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) };
+            if n > 0 {
+                return Some(PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])));
+            }
+            return Some(PathBuf::from(name));
+        }
+    }
+    if name.eq_ignore_ascii_case("vicehook.dll") {
+        if let Some(dir) = profile {
+            let root_hook = dir.join("ViceHook.dll");
+            if dir.join("vise_core.dll").is_file() && root_hook.is_file() {
+                return Some(root_hook);
+            }
+        }
+    }
+    None
 }
 
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and
@@ -388,7 +445,7 @@ pub fn load_mods() {
     let folders = mod_folders(disabled, configured.as_deref(), &shared_or_profile(profile, dirs));
     let load = |path: &Path| if profile.is_some() { crate::mod_profile::load(path) } else { load_library(path) };
 
-    load_folders(folders, load, |event| match event {
+    load_folders_with_existing_host(folders, |name| active_plugin_host(name, profile), load, |event| match event {
         ModEvent::Loaded(dll) => {
             crate::mod_profile::note(&dll, crate::mod_profile::State::Loaded);
             let name = file_stem(&dll);
@@ -412,6 +469,22 @@ pub fn load_mods() {
                 "mod left to its plugin host"
             );
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
+        }
+        ModEvent::SkippedDuplicateHost { duplicate, existing } => {
+            let name = file_stem(&duplicate);
+            let host_file = existing.file_name().unwrap_or_default().to_string_lossy();
+            crate::mod_profile::note(&duplicate, crate::mod_profile::State::Host(host_file.to_string()));
+            tracing::warn!(
+                mod_name = %name,
+                duplicate = %duplicate.display(),
+                existing = %existing.display(),
+                "skipped duplicate ViceHook host to avoid dual-hook lag (set LARP_ALLOW_DUPLICATE_VICEHOOK=1 to override)"
+            );
+            eprintln!(
+                "Mod {name}: skipped duplicate {} because {} is already active (prevents dual-hook lag).",
+                duplicate.display(),
+                existing.display()
+            );
         }
     });
     crate::mod_profile::finish();
@@ -705,6 +778,35 @@ mod load_folders_tests {
         assert_eq!(
             events,
             [loaded(r"C:\Larp\mods\Trainer.asi"), ModEvent::Failed(PathBuf::from(r"C:\Larp\mods\worldsmith.dll"), 126)]
+        );
+    }
+
+    #[test]
+    fn duplicate_vicehook_is_skipped_when_vise_bridge_is_already_active() {
+        let mods = folder(r"C:\Larp\live\mods", &["Kerosene.asi", "ViceHook.dll", "helper.dll"]);
+        let existing = PathBuf::from(r"C:\Larp\live\ViceHook.dll");
+        let mut asked = Vec::new();
+        let mut events = Vec::new();
+        load_folders_with_existing_host(
+            vec![mods],
+            |name| name.eq_ignore_ascii_case("vicehook.dll").then(|| existing.clone()),
+            |path| {
+                asked.push(path.to_path_buf());
+                Ok(())
+            },
+            |event| events.push(event),
+        );
+        assert_eq!(asked, paths(&[r"C:\Larp\live\mods\Kerosene.asi", r"C:\Larp\live\mods\helper.dll"]));
+        assert_eq!(
+            events,
+            [
+                loaded(r"C:\Larp\live\mods\Kerosene.asi"),
+                ModEvent::SkippedDuplicateHost {
+                    duplicate: PathBuf::from(r"C:\Larp\live\mods\ViceHook.dll"),
+                    existing,
+                },
+                loaded(r"C:\Larp\live\mods\helper.dll"),
+            ]
         );
     }
 

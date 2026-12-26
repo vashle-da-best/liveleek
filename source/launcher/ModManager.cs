@@ -26,6 +26,7 @@ namespace Liveleek {
         // What the page is looking at.
         string search="", category="all", sort="popular"; bool everyBuild; int limit=24;
         string open; bool openLoading; string openProblem, openReadme; List<ModRelease> openReleases;
+        readonly Dictionary<string,string> pendingKind=new Dictionary<string,string>(StringComparer.Ordinal);
         SharedProfile code; string shareText;
         bool refreshing; string refreshProblem;
         string planKey; ModStore.Plan plan;
@@ -83,22 +84,30 @@ namespace Liveleek {
             var p=Active; if(p!=null) return p;
             p=Store.Profiles().FirstOrDefault() ?? Store.Create("My mods"); Activate(p.Id); return p;
         }
-        LibraryMod Get(string id,string version,CancellationToken stop) {
+        LibraryMod Get(string id,string version,CancellationToken stop,string kindOverride=null) {
             var mod=Catalog.Find(id) ?? throw new InvalidDataException(id+" is no longer listed on PortWatch.");
             Progress("Looking up "+mod.Name,-1);
-            if(version!=null) { var have=Store.Library(id,version); if(have!=null) return have; }
+            bool explicitKind=!String.IsNullOrEmpty(kindOverride) && kindOverride!=ModInstallKind.Auto;
+            if(version!=null) {
+                var have=Store.Library(id,version);
+                if(have!=null && (!explicitKind || String.Equals(have.InstallKind,kindOverride,StringComparison.OrdinalIgnoreCase))) return have;
+            }
             var releases=Catalog.Releases(mod);
             if(version!=null && releases.All(x=>x.Tag!=version) || version==null && mod.Latest.Length>0 && releases.All(x=>x.Tag!=mod.Latest)) releases=Catalog.Releases(mod,true);
             var release=version==null ? Newest(mod,releases) : releases.FirstOrDefault(x=>x.Tag==version);
             if(release==null) throw new InvalidDataException(version==null ? mod.Name+" has no release to download yet." : mod.Name+" "+version+" is no longer offered by its author.");
-            return Store.Fetch(mod,release,Catalog.Recipe(id),false,Progress,stop);
+            string readme=null; lock(gate) if(open==id) readme=openReadme;
+            return Store.Fetch(mod,release,Catalog.Recipe(id),false,Progress,stop,kindOverride,readme);
         }
-        static void Put(ModProfile p,LibraryMod mod,bool auto) {
+        static void Put(ModProfile p,LibraryMod mod,bool auto,string kindOverride=null) {
             var have=p.Find(mod.Id);
-            if(have==null) p.Mods.Add(new ProfileMod { Id=mod.Id, Name=mod.Name, Version=mod.Version, Enabled=true, Auto=auto });
+            string keptKind=String.IsNullOrEmpty(kindOverride) || kindOverride==ModInstallKind.Auto ? null : kindOverride;
+            if(have==null) p.Mods.Add(new ProfileMod { Id=mod.Id, Name=mod.Name, Version=mod.Version, Enabled=true, Auto=auto, InstallKind=keptKind, CompanionMode=mod.CompanionMode });
             else {
                 if(have.Version!=mod.Version) { have.Previous=have.Version; have.Version=mod.Version; }
                 have.Name=mod.Name; if(!auto) have.Auto=false;
+                if(kindOverride!=null) have.InstallKind=keptKind;
+                if(String.IsNullOrEmpty(have.CompanionMode) && !String.IsNullOrEmpty(mod.CompanionMode)) have.CompanionMode=mod.CompanionMode;
             }
         }
         /// Installs or turns on what the profile's mods need, and what that needs.
@@ -120,16 +129,73 @@ namespace Liveleek {
             Progress("Preparing the profile",-1);
             Store.Sync(Store.Profile(profile)); Store.Tidy();
         }
-        internal Task Install(string id,string version) {
+        internal Task Install(string id,string version,string kindOverride=null) {
             var mod=Catalog.Find(id) ?? throw new ArgumentException("That mod is no longer listed.");
+            if(!ModInstallKind.ValidOverride(kindOverride)) throw new ArgumentException("Unknown install type.");
             string profile=Target().Id;
+            string chosenKind=kindOverride;
+            if(chosenKind==null) {
+                var existing=Store.Profile(profile).Find(id);
+                lock(gate) pendingKind.TryGetValue(id,out chosenKind);
+                if(chosenKind==null && existing!=null) chosenKind=existing.InstallKind;
+            } else {
+                lock(gate) if(chosenKind==ModInstallKind.Auto) pendingKind.Remove(id); else pendingKind[id]=chosenKind;
+            }
             return Run("Installing "+mod.Name,id,stop=>{
-                var got=Get(id,version,stop);
+                var got=Get(id,version,stop,chosenKind);
                 var before=Store.Profile(profile).Find(id); string was=before==null ? null : before.Version;
-                Store.Change(profile,p=>Put(p,got,false));
+                Store.Change(profile,p=>Put(p,got,false,chosenKind ?? ModInstallKind.Auto));
                 Needs(profile,stop); Place(profile);
-                Tell(mod.Name+" "+got.Version+(was==null?" is installed.":was==got.Version?" is already installed.":" replaced "+was+".")+(running()?" It loads the next time you play.":""));
+                if(got.InstallKind==ModInstallKind.Installer)
+                    Tell(mod.Name+" "+got.Version+" downloaded and SHA-256 verified. Click Run installer when ready.");
+                else if(got.InstallKind==ModInstallKind.Companion)
+                    Tell(mod.Name+" "+got.Version+" installed as a companion app"+(got.CompanionMode=="handoff"?" (Play will launch it directly).":"."));
+                else
+                    Tell(mod.Name+" "+got.Version+(was==null?" is installed.":was==got.Version?" layout updated.":" replaced "+was+".")+(running()?" It loads the next time you play.":""));
             });
+        }
+        internal void SetInstallKind(string id,string kind) {
+            if(!ModCatalog.SafeId(id) || !ModInstallKind.ValidOverride(kind)) throw new ArgumentException("Unknown install type.");
+            lock(gate) { if(String.IsNullOrEmpty(kind) || kind==ModInstallKind.Auto) pendingKind.Remove(id); else pendingKind[id]=kind; planKey=null; }
+            var p=Active;
+            var have=p?.Find(id);
+            if(have!=null) Store.Change(p.Id,x=>{ var m=x.Find(id); if(m!=null) m.InstallKind=String.IsNullOrEmpty(kind)||kind==ModInstallKind.Auto?null:kind; });
+        }
+        internal void SetCompanionMode(string id,string mode,bool? closeWithGame) {
+            var p=Active ?? throw new InvalidOperationException("Choose a profile first.");
+            if(mode!=null && mode!="before" && mode!="handoff" && mode!="manual") throw new ArgumentException("Unknown companion launch mode.");
+            Store.Change(p.Id,x=>{
+                var m=x.Find(id) ?? throw new ArgumentException("That mod is not in this profile.");
+                if(mode!=null) m.CompanionMode=mode;
+                if(closeWithGame.HasValue) m.CloseCompanionWithGame=closeWithGame.Value;
+            });
+            lock(gate) planKey=null;
+        }
+        internal Task SetViseCoexist(string mode) {
+            var p=Active ?? throw new InvalidOperationException("Choose a profile first.");
+            if(mode!="bridge" && mode!="standalone") throw new ArgumentException("Unknown VISE co-existence mode.");
+            return Run("Updating VISE + ViceHook mode",null,stop=>{
+                Store.Change(p.Id,x=>x.ViseCoexist=mode);
+                Place(p.Id);
+                Tell(mode=="bridge"
+                    ? "VISE + ViceHook bridge mode active (recommended for DLSS Frame Generation)."
+                    : "Standalone ViceHook mode active (VISE duplicate bridge & vise-menu turned off).");
+            });
+        }
+        internal List<ModStore.CompanionEntry> ActiveCompanions() {
+            var p=Active; if(p==null) return new List<ModStore.CompanionEntry>();
+            return Store.Make(p).Companions;
+        }
+        internal (string ExePath,string Name,string Kind) ResolveTool(string id,bool installer) {
+            var p=Active ?? throw new InvalidOperationException("Choose a profile first.");
+            var pm=p.Find(id) ?? throw new ArgumentException("That mod is not in this profile.");
+            var lib=Store.Library(pm.Id,pm.Version) ?? throw new InvalidOperationException("Its files are not on this PC. Repair the profile first.");
+            string rel=installer ? lib.InstallerFile : lib.ToolExe;
+            if(String.IsNullOrEmpty(rel) || !ModPaths.Safe(rel)) throw new InvalidOperationException(installer ? "This mod has no installer file." : "This mod has no companion executable.");
+            string full=Path.Combine(Store.ProfileFolder(p.Id),rel.Replace('/','\\'));
+            if(!File.Exists(full)) { Store.Sync(p); }
+            if(!File.Exists(full)) throw new FileNotFoundException("The file is missing from the profile. Try Repair.");
+            return (full,pm.Name,lib.InstallKind);
         }
         internal Task UpdateAll() {
             var p=Active ?? throw new InvalidOperationException("Choose a profile first.");
@@ -139,7 +205,7 @@ namespace Liveleek {
                 var problems=new List<string>(); int done=0;
                 foreach(var mod in list) {
                     lock(gate) jobMod=mod.Id;
-                    try { var got=Get(mod.Id,Catalog.Find(mod.Id).Latest,stop); Store.Change(p.Id,x=>{ if(x.Find(mod.Id)!=null) Put(x,got,x.Find(mod.Id).Auto); }); done++; }
+                    try { var got=Get(mod.Id,Catalog.Find(mod.Id).Latest,stop,mod.InstallKind); Store.Change(p.Id,x=>{ if(x.Find(mod.Id)!=null) Put(x,got,x.Find(mod.Id).Auto,mod.InstallKind); }); done++; }
                     catch(Exception e) when(ModCatalog.Ordinary(e) && !(e is OperationCanceledException)) { problems.Add(e.Message); }
                 }
                 Needs(p.Id,stop); Place(p.Id);
@@ -262,8 +328,10 @@ namespace Liveleek {
         }
         object Card(CatalogMod mod,ModProfile p) {
             var have=p==null ? null : p.Find(mod.Id); var recipe=Catalog.Recipe(mod.Id);
+            var cls=ModClassifier.Classify(mod,recipe);
             return new { id=mod.Id, name=mod.Name, by=mod.Repo.Split('/')[0], about=mod.Description.Length>0?mod.Description:mod.Lead, category=mod.Category, likes=mod.Likes, latest=mod.Latest, date=mod.LatestAt,
                 picture=mod.Image.Length>0||mod.Avatar.Length>0, icon=mod.Icon.Length>0, works=Reports(mod), fits=FitsHere(mod), blocked=recipe==null?null:recipe.Blocked,
+                kind=cls.Kind, kindBadge=cls.Badge, kindReason=cls.Reason, installable=cls.Installable,
                 version=have==null?null:have.Version, on=have!=null && have.Enabled, update=have==null?null:UpdateFor(mod,have.Version) };
         }
         /// The picture of a mod, or its author's, as a data: address; null while it is on its way or without one.
@@ -282,7 +350,7 @@ namespace Liveleek {
             var s=settings(); var profiles=Store.Profiles(out bool whole); var p=profiles.FirstOrDefault(x=>x.Id==s.ModProfile);
             ModStore.Plan now=null;
             if(p!=null) {
-                string key=p.Id+"|"+String.Join(",",p.Mods.Select(x=>x.Id+x.Version+x.Enabled));
+                string key=p.Id+"|"+p.ViseCoexist+"|"+String.Join(",",p.Mods.Select(x=>x.Id+x.Version+x.Enabled+x.InstallKind+x.CompanionMode+x.CloseCompanionWithGame));
                 bool stale; lock(gate) stale=planKey!=key && !busy;
                 if(stale) { var made=Store.Make(p); lock(gate) { plan=made; planKey=key; } }
                 lock(gate) now=planKey==key ? plan : null;
@@ -306,11 +374,17 @@ namespace Liveleek {
             lock(gate) return new {
                 enabled=s.ModsEnabled, profile=p==null?null:p.Id, unread=!whole,
                 profiles=profiles.Select(x=>new { id=x.Id, name=x.Name, count=x.Mods.Count, on=x.Mods.Count(m=>m.Enabled) }).ToArray(),
-                installed=p==null ? new object[0] : p.Mods.Select(m=>{ var c=Catalog.Find(m.Id); return (object)new { id=m.Id, name=m.Name, version=m.Version, on=m.Enabled, auto=m.Auto, previous=m.Previous, update=UpdateFor(c,m.Version),
+                installed=p==null ? new object[0] : p.Mods.Select(m=>{ var c=Catalog.Find(m.Id); var lib=Store.Library(m.Id,m.Version); return (object)new { id=m.Id, name=m.Name, version=m.Version, on=m.Enabled, auto=m.Auto, previous=m.Previous, update=UpdateFor(c,m.Version),
                     listed=c!=null, about=c==null?"":c.Description, picture=c!=null && (c.Image.Length>0||c.Avatar.Length>0), absent=now!=null && now.Absent.Any(a=>a.Id==m.Id),
+                    installKind=lib?.InstallKind ?? m.InstallKind ?? ModInstallKind.Mods, kindBadge=ModInstallKind.BadgeOf(lib?.InstallKind ?? m.InstallKind ?? ModInstallKind.Mods),
+                    toolReady=lib!=null && lib.InstallKind==ModInstallKind.Companion && !String.IsNullOrEmpty(lib.ToolExe),
+                    installerReady=lib!=null && lib.InstallKind==ModInstallKind.Installer && !String.IsNullOrEmpty(lib.InstallerFile),
+                    companionMode=String.IsNullOrEmpty(m.CompanionMode) ? (lib?.CompanionMode ?? "before") : m.CompanionMode,
                     problem=problems.Where(x=>x.Mod==m.Id).Select(x=>x.File+": "+x.Problem).FirstOrDefault() }; }).ToArray(),
                 missing=now==null ? new object[0] : now.Missing.Select(x=>(object)new { id=x.Key, name=NameOf(x.Key), by=x.Value }).ToArray(),
                 clashes=now==null ? new object[0] : now.Clashes.Take(20).Select(x=>(object)new { file=x.Place, used=x.Used, other=x.Other }).ToArray(),
+                viseCoexist=now==null || !now.HasViseAndViceHook ? null : now.ViseCoexistMode,
+                notes=now==null ? new string[0] : now.Notes.ToArray(),
                 categories=fitting.GroupBy(x=>x.Category).OrderByDescending(x=>x.Count()).Select(x=>new { id=x.Key, count=x.Count() }).ToArray(),
                 query=new { text, category=kind, sort=order, all=every }, total=fitting.Count, matches=results.Count,
                 cards=results.Take(most).Select(x=>Card(x,p)).ToArray(),
@@ -323,11 +397,21 @@ namespace Liveleek {
         }
         object Detail(string id,ModProfile p) {
             var mod=Catalog.Find(id); var have=p==null ? null : p.Find(id); var got=have==null ? null : Store.Library(id,have.Version);
-            bool loading; string problem, readme; List<ModRelease> releases;
-            lock(gate) { loading=openLoading; problem=openProblem; readme=openReadme; releases=openReleases; }
+            bool loading; string problem, readme, picked=null; List<ModRelease> releases;
+            lock(gate) { loading=openLoading; problem=openProblem; readme=openReadme; releases=openReleases; pendingKind.TryGetValue(id,out picked); }
+            var cls=mod==null ? new ModClassification() : ModClassifier.Classify(mod,Catalog.Recipe(id),releases,readme);
+            string selectedKind=picked ?? have?.InstallKind ?? ModInstallKind.Auto;
+            string compMode=String.IsNullOrEmpty(have?.CompanionMode) ? (got?.CompanionMode ?? cls.CompanionMode) : have.CompanionMode;
             return new {
-                card=mod!=null ? Card(mod,p) : new { id, name=have==null?id:have.Name, by="", about="No longer listed on PortWatch.", category="", version=have?.Version, on=have!=null && have.Enabled, works=new object[0], fits=true },
+                card=mod!=null ? Card(mod,p) : new { id, name=have==null?id:have.Name, by="", about="No longer listed on PortWatch.", category="", version=have?.Version, on=have!=null && have.Enabled, works=new object[0], fits=true, kind=got?.InstallKind ?? ModInstallKind.Mods, kindBadge=ModInstallKind.BadgeOf(got?.InstallKind), kindReason="", installable=true },
                 lead=mod==null || mod.Lead==mod.Description ? "" : mod.Lead, shots=mod==null ? 0 : mod.Shots.Count, owner=mod!=null && mod.OwnerVerified, licence=mod?.Licence, stars=mod?.Stars, archived=mod!=null && mod.Archived, page=mod?.Page, loading, problem, readme, profile=p?.Name, previous=have?.Previous, auto=have!=null && have.Auto,
+                classify=new { kind=cls.Kind, label=cls.Label, badge=cls.Badge, reason=cls.Reason, installable=cls.Installable, companionMode=cls.CompanionMode },
+                selectedKind, effectiveKind=got?.InstallKind,
+                kindOptions=ModInstallKind.All.Select(x=>new { id=x.Id, label=x.Label, hint=x.Hint }).ToArray(),
+                tool=got!=null && got.InstallKind==ModInstallKind.Companion && !String.IsNullOrEmpty(got.ToolExe)
+                    ? new { file=Path.GetFileName(got.ToolExe), mode=compMode, close=have!=null && have.CloseCompanionWithGame } : null,
+                installer=got!=null && got.InstallKind==ModInstallKind.Installer && !String.IsNullOrEmpty(got.InstallerFile)
+                    ? new { file=Path.GetFileName(got.InstallerFile), sha256=got.Assets.FirstOrDefault()?.Sha256 ?? "", liveDir=p==null?"":Store.Live(p.Id) } : null,
                 config=have==null ? null : ConfigView(id,p),
                 needs=got==null ? new string[0] : got.Needs.Select(NameOf).ToArray(), files=got==null ? 0 : got.Files.Count, left=got==null ? new List<string>() : got.LeftOut.Take(8).ToList(),
                 sha=got==null ? new object[0] : got.Assets.Select(x=>(object)new { name=x.Name, sha256=x.Sha256, size=ModStore.Size(x.Size) }).ToArray(),

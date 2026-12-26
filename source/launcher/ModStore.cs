@@ -20,6 +20,11 @@ namespace Liveleek {
         public List<string> Files { get; set; }
         public List<string> Needs { get; set; }
         public bool WantsViceHook { get; set; }
+        public bool HasViceHook { get; set; }
+        public string InstallKind { get; set; }
+        public string ToolExe { get; set; }
+        public string InstallerFile { get; set; }
+        public string CompanionMode { get; set; }
         public List<string> LeftOut { get; set; }
         public string Added { get; set; }
         internal string Folder;
@@ -35,10 +40,20 @@ namespace Liveleek {
         public bool Auto { get; set; }
         /// The version before the last change of version, for going back.
         public string Previous { get; set; }
+        /// Player dropdown override ("auto"/null, "mods", "companion", "installer", "extract-root", ...).
+        public string InstallKind { get; set; }
+        /// For companion apps: null (use detected default), "before", "handoff" (e.g. 6MP), or "manual".
+        public string CompanionMode { get; set; }
+        /// Optional: close a "before" companion automatically when larp exits.
+        public bool CloseCompanionWithGame { get; set; }
     }
     public sealed class ModProfile {
         public string Id { get; set; }
         public string Name { get; set; }
+        /// When both VISE and a standalone ViceHook mod (e.g. Kerosene) are on:
+        /// "bridge" (default, routes ViceHook .asi through VISE's single hook & DX12 overlay)
+        /// or "standalone" (keeps mods/ViceHook.dll and turns off VISE's duplicate bridge & vise-menu).
+        public string ViseCoexist { get; set; }
         public List<ProfileMod> Mods { get; set; }
         internal ProfileMod Find(string id) { return Mods.FirstOrDefault(x=>x.Id==id); }
     }
@@ -111,7 +126,9 @@ namespace Liveleek {
         internal ModProfile Duplicate(string id) {
             lock(gate) {
                 var from=Profile(id); var p=Create(from.Name+" copy");
-                p.Mods=from.Mods.Select(x=>new ProfileMod { Id=x.Id, Name=x.Name, Version=x.Version, Enabled=x.Enabled, Auto=x.Auto, Previous=x.Previous }).ToList();
+                p.ViseCoexist=from.ViseCoexist;
+                p.Mods=from.Mods.Select(x=>new ProfileMod { Id=x.Id, Name=x.Name, Version=x.Version, Enabled=x.Enabled, Auto=x.Auto, Previous=x.Previous,
+                    InstallKind=x.InstallKind, CompanionMode=x.CompanionMode, CloseCompanionWithGame=x.CloseCompanionWithGame }).ToList();
                 Save(p); CarrySettings(id,p.Id); return p;
             }
         }
@@ -158,25 +175,30 @@ namespace Liveleek {
         }
 
         /// Puts `release` of `mod` in the library: downloads each candidate until one has something
-        /// the game can load, checks its SHA-256, unpacks it and lays it out. Nothing is run.
-        /// `pinned`: exactly these files, as a share code names them.
-        internal LibraryMod Fetch(CatalogMod mod,ModRelease release,ModRecipe recipe,bool pinned,Action<string,int> said,CancellationToken cancel) {
+        /// the game (or companion/installer flow) can use, checks its SHA-256, unpacks it and lays
+        /// it out. Nothing is run. `pinned`: exactly these files, as a share code names them.
+        internal LibraryMod Fetch(CatalogMod mod,ModRelease release,ModRecipe recipe,bool pinned,Action<string,int> said,CancellationToken cancel,string kindOverride=null,string readme=null) {
+            bool explicitKind=!String.IsNullOrEmpty(kindOverride) && kindOverride!=ModInstallKind.Auto;
+            var classified=ModClassifier.Classify(mod,recipe,new List<ModRelease>{release},readme);
+            string effectiveOverride=explicitKind ? kindOverride : (ModInstallKind.IsTool(classified.Kind) ? classified.Kind : null);
             var have=Library(mod.Id,release.Tag);
             if(have!=null) {
-                if(!pinned || Same(have.Assets,release.Assets)) return have;
-                throw new InvalidDataException(mod.Name+" "+release.Tag+" on this PC is not the file the code names: its SHA-256 differs.");
+                bool sameMode=!explicitKind || String.Equals(have.InstallKind,kindOverride,StringComparison.OrdinalIgnoreCase);
+                if(sameMode) {
+                    if(!pinned || Same(have.Assets,release.Assets)) return have;
+                    throw new InvalidDataException(mod.Name+" "+release.Tag+" on this PC is not the file the code names: its SHA-256 differs.");
+                }
             }
             bool own=mod.Forge=="reshade" || mod.Branch!=null;
             string work=Path.Combine(Root,"temp",Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(work);
             try {
+                string assetKind=effectiveOverride ?? classified.Kind;
                 var sets=pinned || own ? new List<List<string>>{ release.Assets.Select(x=>x.Name).ToList() }
-                    : ModAssets.Candidates(release.Assets.Select(x=>x.Name),mod.Name+" "+mod.Id,recipe);
+                    : ModAssets.Candidates(release.Assets.Select(x=>x.Name),mod.Name+" "+mod.Id,recipe,assetKind);
                 string why=release.Assets.Count==0 ? mod.Name+" "+release.Tag+" has no files to download." :
-                    release.Assets.Any(x=>x.Name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) || x.Name.EndsWith(".msi",StringComparison.OrdinalIgnoreCase)) ?
-                        mod.Name+" ships only as a program or installer. Liveleek doesn't run mod installers; get it from its own page." :
-                        mod.Name+" "+release.Tag+" has no Windows files Liveleek can install.";
-                if(recipe!=null && !String.IsNullOrEmpty(recipe.Blocked)) { sets.Clear(); why=recipe.Blocked; }
+                    mod.Name+" "+release.Tag+" has no Windows files Liveleek can install for the chosen install type. Try another option in the Install as dropdown.";
+                if(!explicitKind && recipe!=null && !String.IsNullOrEmpty(recipe.Blocked)) { sets.Clear(); why=recipe.Blocked; }
                 int attempt=0;
                 foreach(var set in sets.Take(3)) {
                     string raw=Path.Combine(work,"raw"+attempt++); var names=new List<string>(); var assets=new List<ModAsset>();
@@ -188,11 +210,16 @@ namespace Liveleek {
                         string sha=ModCatalog.Download(asset,file,(done,total)=>said("Downloading "+mod.Name+" · "+Size(done)+(total>0?" of "+Size(total):""),total>0?(int)(done*100/total):-1),cancel);
                         assets.Add(new ModAsset { Name=name, Sha256=sha, Size=new FileInfo(file).Length, Url=asset.Url });
                         said("Unpacking "+mod.Name,-1);
-                        if(own || name.EndsWith(".zip",StringComparison.OrdinalIgnoreCase)) names.AddRange(ModCatalog.Unpack(file,raw,cancel));
+                        if(own || ModCatalog.ArchiveExtension(name)) names.AddRange(ModCatalog.Unpack(file,raw,cancel));
                         else { File.Move(file,Path.Combine(raw,name),true); names.Add(name); }
                         ModCatalog.TryDelete(file);
                     }
-                    var layout=Lay(mod,names,raw,recipe);
+                    var layout=Lay(mod,names,raw,recipe,effectiveOverride,classified.CompanionMode);
+                    if(layout.Refused!=null && effectiveOverride==null && names.Any(n=>ModLayout.Ext(n)==".exe" || ModLayout.Ext(n)==".msi")) {
+                        // Release archive turned out to contain a standalone app or installer: auto-classify as companion/installer.
+                        string fallbackKind=names.Any(n=>ModLayout.Ext(n)==".msi" || Regex.IsMatch(n,"(?i)(setup|install).*\\.exe$")) ? ModInstallKind.Installer : ModInstallKind.Companion;
+                        layout=Lay(mod,names,raw,recipe,fallbackKind,classified.CompanionMode);
+                    }
                     if(layout.Refused!=null) { why=mod.Name+": "+layout.Refused; continue; }
                     return Keep(mod,release.Tag,layout,raw,work,assets);
                 }
@@ -202,9 +229,9 @@ namespace Liveleek {
         static bool Same(List<ModAsset> have,List<ModAsset> want) {
             return want.All(x=>String.IsNullOrEmpty(x.Sha256) || have.Any(y=>x.Sha256.Equals(y.Sha256,StringComparison.OrdinalIgnoreCase)));
         }
-        internal static ModLayout Lay(CatalogMod mod,List<string> names,string raw,ModRecipe recipe) {
-            if(mod.Forge=="reshade" || mod.Branch!=null) {
-                var layout=new ModLayout();
+        internal static ModLayout Lay(CatalogMod mod,List<string> names,string raw,ModRecipe recipe,string kindOverride=null,string defaultCompanionMode=null) {
+            if((String.IsNullOrEmpty(kindOverride) || kindOverride==ModInstallKind.Auto) && (mod.Forge=="reshade" || mod.Branch!=null)) {
+                var layout=new ModLayout { InstallKind=ModInstallKind.Proxy };
                 foreach(string name in names) {
                     if(mod.Forge=="reshade") { if(name.Equals("ReShade64.dll",StringComparison.OrdinalIgnoreCase)) layout.Files[name]="dxgi.dll"; continue; }
                     string at=name.Substring(name.IndexOf('/')+1);
@@ -218,7 +245,7 @@ namespace Liveleek {
             return ModLayout.Arrange(mod.Id,names,name=>{
                 if(!looked.TryGetValue(name,out var pe)) looked[name]=pe=PeInfo.Read(Path.Combine(raw,name.Replace('/','\\')));
                 return pe;
-            },recipe);
+            },recipe,kindOverride,defaultCompanionMode);
         }
         LibraryMod Keep(CatalogMod mod,string version,ModLayout layout,string raw,string work,List<ModAsset> assets) {
             string staged=Path.Combine(work,"mod"); var files=new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -229,7 +256,8 @@ namespace Liveleek {
                 File.Move(Path.Combine(raw,pair.Key.Replace('/','\\')),to);
             }
             var entry=new LibraryMod { Id=mod.Id, Name=mod.Name, Repo=mod.Repo, Version=version, Assets=assets, Files=files.ToList(), Needs=layout.Needs.ToList(),
-                WantsViceHook=layout.WantsViceHook, LeftOut=layout.LeftOut, Added=DateTime.UtcNow.ToString("o") };
+                WantsViceHook=layout.WantsViceHook, HasViceHook=layout.HasViceHook, InstallKind=layout.InstallKind, ToolExe=layout.ToolExe, InstallerFile=layout.InstallerFile,
+                CompanionMode=layout.CompanionMode, LeftOut=layout.LeftOut, Added=DateTime.UtcNow.ToString("o") };
             Install.Write(Path.Combine(staged,"mod.json"),new JsonCodec().Serialize(entry));
             string folder=LibraryFolder(mod.Id,version);
             lock(gate) {
@@ -256,6 +284,10 @@ namespace Liveleek {
 
         // ---- What a profile comes to ----------------------------------------------------------
 
+        internal sealed class CompanionEntry {
+            internal string Id, Name, ExePath, Mode;
+            internal bool CloseWithGame;
+        }
         internal sealed class Plan {
             /// place -> the mod whose file it is, and that mod's own name for it.
             internal readonly SortedDictionary<string,(LibraryMod Mod,string File)> Files=new SortedDictionary<string,(LibraryMod,string)>(StringComparer.OrdinalIgnoreCase);
@@ -265,22 +297,55 @@ namespace Liveleek {
             internal readonly List<(string Place,string Used,string Other)> Clashes=new List<(string,string,string)>();
             /// Mods that are on and whose files are not on this PC.
             internal readonly List<ProfileMod> Absent=new List<ProfileMod>();
+            /// True when both VISE and a standalone ViceHook mod (e.g. Kerosene) are enabled together.
+            internal bool HasViseAndViceHook;
+            /// Effective VISE + ViceHook co-existence mode ("bridge" or "standalone").
+            internal string ViseCoexistMode;
+            /// Helpful co-existence notes shown in My mods.
+            internal readonly List<string> Notes=new List<string>();
+            /// Enabled companion apps staged under <profile>/tools/<id>/.
+            internal readonly List<CompanionEntry> Companions=new List<CompanionEntry>();
         }
         internal Plan Make(ModProfile p) {
-            var plan=new Plan(); var on=new List<LibraryMod>();
-            foreach(var mod in p.Mods.Where(x=>x.Enabled)) { var have=Library(mod.Id,mod.Version); if(have==null) plan.Absent.Add(mod); else on.Add(have); }
-            // ViceHook loads the .asi files beside it. Without one in the profile, VISE stands in for it.
-            bool hook=on.Any(x=>x.Files.Any(f=>f.Equals("mods/ViceHook.dll",StringComparison.OrdinalIgnoreCase)));
+            var plan=new Plan(); var on=new List<(ProfileMod Pm,LibraryMod Lib)>();
+            foreach(var mod in p.Mods.Where(x=>x.Enabled)) { var have=Library(mod.Id,mod.Version); if(have==null) plan.Absent.Add(mod); else on.Add((mod,have)); }
+            bool hasVise=on.Any(x=>x.Lib.Id==ModLayout.Vise || x.Lib.Files.Any(f=>f.Equals("vise_core.dll",StringComparison.OrdinalIgnoreCase)));
+            bool hasViseBridge=on.Any(x=>x.Lib.Files.Any(f=>f.Equals("ViceHook.dll",StringComparison.OrdinalIgnoreCase)));
+            bool hasStandaloneHook=on.Any(x=>x.Lib.Files.Any(f=>f.Equals("mods/ViceHook.dll",StringComparison.OrdinalIgnoreCase)));
+            plan.HasViseAndViceHook=hasVise && hasStandaloneHook;
+            string coexist=String.IsNullOrEmpty(p.ViseCoexist) ? "bridge" : p.ViseCoexist;
+            // Only bridge when VISE actually ships its root ViceHook.dll compatibility bridge.
+            bool bridgeViseAndHook=plan.HasViseAndViceHook && coexist=="bridge" && hasViseBridge;
+            bool standaloneViseAndHook=plan.HasViseAndViceHook && !bridgeViseAndHook;
+            plan.ViseCoexistMode=bridgeViseAndHook ? "bridge" : standaloneViseAndHook ? "standalone" : null;
+            if(bridgeViseAndHook)
+                plan.Notes.Add("VISE + ViceHook bridge active: ViceHook mods (such as Kerosene) run through VISE's single hook & DX12 overlay to avoid dual-hook lag and keep DLSS Frame Generation fast.");
+            else if(standaloneViseAndHook)
+                plan.Notes.Add("Standalone ViceHook mode: VISE's duplicate root ViceHook bridge and vise-menu overlay are off so Kerosene owns F4 without dual-hook conflicts.");
+
+            // ViceHook loads the .asi files beside it. Without standalone ViceHook active, VISE stands in for it.
+            bool activeStandaloneHook=hasStandaloneHook && !bridgeViseAndHook;
             Action<string,string> needs=(what,who)=>{
                 if(p.Mods.Any(x=>x.Enabled && x.Id==what)) return;
                 if(!plan.Missing.TryGetValue(what,out var list)) plan.Missing[what]=list=new List<string>();
                 if(!list.Contains(who)) list.Add(who);
             };
-            foreach(var mod in on) {
-                bool move=mod.WantsViceHook && !hook;
+            string profFolder=SafeName(p.Id) ? ProfileFolder(p.Id) : null;
+            foreach(var item in on) {
+                var pm=item.Pm; var mod=item.Lib;
+                bool shipsStandaloneHook=mod.Files.Any(f=>f.Equals("mods/ViceHook.dll",StringComparison.OrdinalIgnoreCase));
+                bool move=(mod.WantsViceHook || (bridgeViseAndHook && shipsStandaloneHook)) && !activeStandaloneHook;
                 foreach(string need in mod.Needs) needs(need,mod.Name);
                 if(move) needs(ModLayout.Vise,mod.Name);
+                if(mod.InstallKind==ModInstallKind.Companion && !String.IsNullOrEmpty(mod.ToolExe) && profFolder!=null) {
+                    string cMode=String.IsNullOrEmpty(pm.CompanionMode) ? (String.IsNullOrEmpty(mod.CompanionMode) ? "before" : mod.CompanionMode) : pm.CompanionMode;
+                    plan.Companions.Add(new CompanionEntry { Id=mod.Id, Name=mod.Name, ExePath=Path.Combine(profFolder,mod.ToolExe.Replace('/','\\')), Mode=cMode, CloseWithGame=pm.CloseCompanionWithGame });
+                }
                 foreach(string file in mod.Files) {
+                    // VISE + ViceHook co-existence: never stage two ViceHook.dll copies together.
+                    if(bridgeViseAndHook && file.Equals("mods/ViceHook.dll",StringComparison.OrdinalIgnoreCase)) continue;
+                    if(standaloneViseAndHook && mod.Id==ModLayout.Vise && (file.Equals("ViceHook.dll",StringComparison.OrdinalIgnoreCase) || file.Equals("plugins/vise-menu.asi",StringComparison.OrdinalIgnoreCase))) continue;
+
                     string place=move && file.StartsWith("mods/",StringComparison.OrdinalIgnoreCase) ? "plugins/"+file.Substring(5) : file;
                     if(!plan.Files.TryGetValue(place,out var other)) { plan.Files[place]=(mod,file); continue; }
                     if(SameFile(other.Mod.PathOf(other.File),mod.PathOf(file))) continue;

@@ -20,9 +20,57 @@ namespace Liveleek {
                 RefuseBrokenSaves();
                 install.PlaceCompatRuntime();
                 PrepareMods();
+                if(profile.ModsEnabled) {
+                    var companions=Mods.ActiveCompanions();
+                    var handoff=companions.FirstOrDefault(x=>x.Mode=="handoff");
+                    if(handoff!=null) {
+                        StartCompanionProcess(handoff.ExePath,false);
+                        activityText="Started "+handoff.Name+" (mod profile prepared for handoff).";
+                        message.Text=activityText;
+                        return;
+                    }
+                    var started=new List<Process>();
+                    foreach(var comp in companions.Where(x=>x.Mode=="before")) {
+                        var p=StartCompanionProcess(comp.ExePath,true);
+                        if(p!=null && comp.CloseWithGame) started.Add(p);
+                        else p?.Dispose();
+                    }
+                    if(companions.Any(x=>x.Mode=="before")) System.Threading.Thread.Sleep(1200);
+                    companionChildren=started;
+                }
                 StartGame(install.StartInfo(profile),"liveleek-",null);
                 if(webBackend) webMinimizeRequested=true; else WindowState=FormWindowState.Minimized;
             });
+        }
+        List<Process> companionChildren;
+        internal void LaunchModTool(string id,bool installer) {
+            if(!installer) PrepareMods();
+            var tool=Mods.ResolveTool(id,installer);
+            if(installer) {
+                Process.Start(new ProcessStartInfo(tool.ExePath) { WorkingDirectory=Path.GetDirectoryName(tool.ExePath), UseShellExecute=true })?.Dispose();
+                activityText="Opened installer for "+tool.Name+".";
+            } else {
+                StartCompanionProcess(tool.ExePath,false)?.Dispose();
+                activityText="Started "+tool.Name+".";
+            }
+            message.Text=activityText;
+        }
+        Process StartCompanionProcess(string exePath,bool skipIfRunning) {
+            if(String.IsNullOrEmpty(exePath) || !File.Exists(exePath)) throw new FileNotFoundException("Companion executable is missing: "+exePath);
+            string procName=Path.GetFileNameWithoutExtension(exePath);
+            if(skipIfRunning && Process.GetProcessesByName(procName).Length>0) return null;
+            var psi=new ProcessStartInfo(exePath) {
+                WorkingDirectory=Path.GetDirectoryName(exePath),
+                UseShellExecute=false
+            };
+            string live=Mods.Store.LiveFor(profile.ModProfile);
+            if(!String.IsNullOrEmpty(live)) psi.EnvironmentVariables["LARP_MOD_PROFILE"]=live;
+            if(!String.IsNullOrEmpty(install.Runtime)) psi.EnvironmentVariables["LIVELEEK_RUNTIME_EXE"]=install.Runtime;
+            try {
+                string gameExe=install.GameExe(profile);
+                if(!String.IsNullOrEmpty(gameExe)) psi.EnvironmentVariables["LARP_GAME_DIR"]=Path.GetDirectoryName(gameExe);
+            } catch { }
+            return Process.Start(psi);
         }
         /// A program that the game started can outlive it and hold its output open. Play goes on writing
         /// that down; the benchmark waits this long for it.
@@ -118,6 +166,8 @@ namespace Liveleek {
                     else { while(!process.WaitForExit(Int32.MaxValue)) { } drained.Wait(OutputPatience); }
                     int code=process.ExitCode;
                     closeLog("Liveleek capture: the game's process ended with code "+code+" ("+CrashJudge.Hex(code)+").");
+                    var toClose=companionChildren; companionChildren=null;
+                    if(toClose!=null) foreach(var cp in toClose) { try { if(!cp.HasExited) { cp.CloseMainWindow(); if(!cp.WaitForExit(3000)) cp.Kill(); } } catch { } finally { cp.Dispose(); } }
                     Action judge=CrashEnded(session,code);
                     Action then=ended==null ? null : ended(code);
                     if(!IsDisposed && IsHandleCreated)

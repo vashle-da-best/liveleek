@@ -24,7 +24,12 @@ namespace Liveleek {
             ".fx",".fxh",".hlsl",".dxil",".cso",".glb",".gltf",".obj",".fbx",".ydr",".ydd",".ytd",".yft",".mp4",".webm",".onnx" };
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool CreateHardLinkW(string link,string existing,IntPtr security);
 
-        static string At(string live,string place) { return Path.Combine(live,place.Replace('/','\\')); }
+        static string At(string profileFolder,string live,string place) {
+            // Companion apps & installers live in <profile>\tools\ so larp's LARP_MOD_PROFILE (live\) stays pure game files.
+            string root=place.StartsWith("tools/",StringComparison.OrdinalIgnoreCase) ? profileFolder : live;
+            return Path.Combine(root,place.Replace('/','\\'));
+        }
+        static string At(string live,string place) { return At(Path.GetDirectoryName(live),live,place); }
         string PlacedList(string id) { return Path.Combine(ProfileFolder(id),"placed.json"); }
         string Stash(string id,string mod,string place) { return Path.Combine(ProfileFolder(id),"stash",mod,place.Replace('/','\\')); }
         Dictionary<string,PlacedFile> Placed(string id) {
@@ -54,19 +59,19 @@ namespace Liveleek {
         /// stash\ while their mod is off. Not while the game runs: it has the files open.
         internal Plan Sync(ModProfile p) {
             lock(gate) {
-                var plan=Make(p); string live=Live(p.Id); var placed=Placed(p.Id);
+                var plan=Make(p); string prof=ProfileFolder(p.Id), live=Live(p.Id); var placed=Placed(p.Id);
                 Directory.CreateDirectory(live);
                 var next=new Dictionary<string,PlacedFile>(StringComparer.OrdinalIgnoreCase);
                 try {
                     foreach(var pair in placed) {
                         if(plan.Files.TryGetValue(pair.Key,out var want) && want.Mod.Id==pair.Value.Mod) continue;
-                        string file=At(live,pair.Key);
+                        string file=At(prof,live,pair.Key);
                         if(pair.Value.Copy && Changed(file,pair.Value)) MoveTo(file,Stash(p.Id,pair.Value.Mod,pair.Key));
                         else if(File.Exists(file)) Delete(file);
-                        Prune(live,Path.GetDirectoryName(file));
+                        Prune(pair.Key.StartsWith("tools/",StringComparison.OrdinalIgnoreCase) ? prof : live,Path.GetDirectoryName(file));
                     }
                     foreach(var pair in plan.Files) {
-                        var mod=pair.Value.Mod; string file=At(live,pair.Key), from=mod.PathOf(pair.Value.File), kept=Stash(p.Id,mod.Id,pair.Key);
+                        var mod=pair.Value.Mod; string file=At(prof,live,pair.Key), from=mod.PathOf(pair.Value.File), kept=Stash(p.Id,mod.Id,pair.Key);
                         placed.TryGetValue(pair.Key,out var old); if(old!=null && old.Mod!=mod.Id) old=null;
                         if(old!=null && File.Exists(file)) {
                             bool changed=Changed(file,old);
@@ -91,7 +96,7 @@ namespace Liveleek {
                     }
                 } finally {
                     // Also after a failure part way: the next sync starts from what is there.
-                    foreach(var pair in placed) if(!next.ContainsKey(pair.Key) && File.Exists(At(live,pair.Key))) next[pair.Key]=pair.Value;
+                    foreach(var pair in placed) if(!next.ContainsKey(pair.Key) && File.Exists(At(prof,live,pair.Key))) next[pair.Key]=pair.Value;
                     Install.Write(PlacedList(p.Id),new JsonCodec().Serialize(next));
                 }
                 Defaults(live,plan);

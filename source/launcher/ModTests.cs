@@ -96,7 +96,7 @@ namespace Liveleek {
                 new Thread(()=>{ try { while(true) { var c=web.GetContext(); byte[] data; lock(served) served.TryGetValue(Uri.UnescapeDataString(c.Request.Url.AbsolutePath.Substring(1)),out data);
                     if(data==null) c.Response.StatusCode=404; else { c.Response.ContentLength64=data.Length; c.Response.OutputStream.Write(data,0,data.Length); } c.Response.Close(); } } catch(Exception e) when(e is HttpListenerException || e is ObjectDisposedException || e is InvalidOperationException) { } }) { IsBackground=true }.Start();
                 ModCatalog.Reroute=url=>new Uri("http://127.0.0.1:"+port+"/"+Uri.EscapeDataString(url.Split('/').Last()));
-                try { Lists(root,port,served); Whole(Path.Combine(root,"mods-test"),served); } finally { ModCatalog.Reroute=null; web.Stop(); }
+                try { Lists(root,port,served); Whole(Path.Combine(root,"mods-test"),served); CoexistAndClassifierTests(Path.Combine(root,"coexist-test")); } finally { ModCatalog.Reroute=null; web.Stop(); }
             }
         }
 
@@ -352,6 +352,75 @@ namespace Liveleek {
             Require(set("LARP_MOD_PROFILE")==new ModStore(install.Root).Live(id) && set("LARP_NO_MODS")==null,"the profile did not reach the runtime.");
             profile.ModsEnabled=false; Require(set("LARP_MOD_PROFILE")==null && set("LARP_NO_MODS")=="1","the Mods switch did not reach the runtime.");
             profile.ModsEnabled=true; profile.ModProfile="gone"; Require(set("LARP_MOD_PROFILE")==null && set("LARP_NO_MODS")==null,"a deleted profile reached the runtime.");
+        }
+        /// 1.3.62: VISE + Kerosene co-existence (bridge vs standalone), dynamic mod classifier,
+        /// Install-as overrides, companion/installer staging outside live\, and tar.exe archive support.
+        static void CoexistAndClassifierTests(string root) {
+            // 1. Dynamic classifier
+            var sixmp=new CatalogMod { Id="6mp-smp-launcher", Name="6MP", Category="multiplayer", Description="A Rust/Tauri launcher that installs the right SMP version and joins dedicated servers and starts the game through larp." };
+            var cls6=ModClassifier.Classify(sixmp);
+            Require(cls6.Kind==ModInstallKind.Companion && cls6.CompanionMode=="handoff" && cls6.Installable,"6MP should classify as companion handoff: "+cls6.Kind+"/"+cls6.CompanionMode);
+            var instMod=new CatalogMod { Id="some-setup", Name="Setup Tool", Category="other", Description="Run the installer wizard (Setup.exe) to set up this tool." };
+            Require(ModClassifier.Classify(instMod).Kind==ModInstallKind.Installer,"installer mod was not classified as installer.");
+            var srvMod=new CatalogMod { Id="vimp-srv", Name="Dedicated Server", Category="multiplayer", Description="Dedicated server only framework to host a dedicated server." };
+            var clsSrv=ModClassifier.Classify(srvMod);
+            Require(clsSrv.Kind==ModInstallKind.ServerOnly && !clsSrv.Installable,"server-only mod was not tagged server-only.");
+            var texMod=new CatalogMod { Id="hd-tex", Name="HD Textures", Category="graphics", Description="Drop .dgtex files into mods/textures for vise-textures." };
+            Require(ModClassifier.Classify(texMod).Kind==ModInstallKind.ExtractStream,"texture pack was not tagged extract-stream.");
+
+            // 2. Forced install-type overrides
+            var compLayout=ModLayout.Arrange("6mp-smp-launcher",new[]{"SMP/SMP-Launcher.exe","SMP/WebView2Loader.dll","SMP/unins000.exe"},_=>null,null,ModInstallKind.Companion,"handoff");
+            Require(compLayout.Refused==null && compLayout.ToolExe=="tools/6mp-smp-launcher/SMP-Launcher.exe" && compLayout.CompanionMode=="handoff","companion override layout failed: "+compLayout.Refused+" "+compLayout.ToolExe);
+            var instLayout=ModLayout.Arrange("my-setup",new[]{"MyModSetup.exe"},_=>null,null,ModInstallKind.Installer);
+            Require(instLayout.Refused==null && instLayout.InstallerFile=="tools/my-setup/installer/MyModSetup.exe","installer override layout failed.");
+            var streamLayout=ModLayout.Arrange("hd-tex",new[]{"pack/road.dgtex","pack/cars.ytd"},_=>null,null,ModInstallKind.ExtractStream);
+            Require(streamLayout.Refused==null && streamLayout.Files["pack/road.dgtex"]=="mods/textures/road.dgtex" && streamLayout.Files["pack/cars.ytd"]=="mods/stream/cars.ytd" && streamLayout.Needs.Contains(ModLayout.Vise),"stream override layout failed.");
+            var rootLayout=ModLayout.Arrange("custom",new[]{"wrap/foo.ini","wrap/sub/bar.bin"},_=>null,null,ModInstallKind.ExtractRoot);
+            Require(rootLayout.Refused==null && rootLayout.Files["wrap/foo.ini"]=="foo.ini" && rootLayout.Files["wrap/sub/bar.bin"]=="sub/bar.bin","extract-root override failed.");
+            Require(ModAssets.Usable("Mod.7z") && ModAssets.Usable("Mod.rar") && !ModAssets.Usable("App.exe") && ModAssets.Usable("App.exe",ModInstallKind.Companion) && ModAssets.Usable("Setup.msi",ModInstallKind.Installer),"ModAssets.Usable rules.");
+
+            // 3. VISE + Kerosene co-existence (bridge vs standalone) + companion staging outside live\
+            var install=new Install(root); var store=new ModStore(install.Root);
+            var prof=store.Create("Coexist");
+            Action<string,string,string,string,(string Place,string Text)[]> addLib=(id,name,kind,toolExe,files)=>{
+                string folder=Path.Combine(store.LibraryRoot,id,"v1");
+                foreach(var f in files) { string to=Path.Combine(folder,"files",f.Place.Replace('/','\\')); Directory.CreateDirectory(Path.GetDirectoryName(to)); File.WriteAllText(to,f.Text); }
+                Install.Write(Path.Combine(folder,"mod.json"),new JsonCodec().Serialize(new LibraryMod {
+                    Id=id, Name=name, Version="v1", Repo="someone/"+id, InstallKind=kind, ToolExe=toolExe, CompanionMode=toolExe!=null?"handoff":null,
+                    HasViceHook=files.Any(f=>f.Place.Equals("mods/ViceHook.dll",StringComparison.OrdinalIgnoreCase)),
+                    Files=files.Select(f=>f.Place).ToList(), Needs=new List<string>(), Assets=new List<ModAsset>(), LeftOut=new List<string>()
+                }));
+                store.Change(prof.Id,x=>x.Mods.Add(new ProfileMod { Id=id, Name=name, Version="v1", Enabled=true }));
+            };
+            addLib("vise","VISE",ModInstallKind.ExtractRoot,null,new[]{ ("vise_core.dll","core"), ("xinput1_4.dll","proxy"), ("ViceHook.dll","vise-bridge"), ("plugins/vise-luau.asi","luau"), ("plugins/vise-menu.asi","menu") });
+            addLib("kerosene","Kerosene",ModInstallKind.Mods,null,new[]{ ("mods/ViceHook.dll","standalone-vh"), ("mods/Kerosene.asi","k-asi"), ("mods/Kerosene/state.ini","s=1") });
+            addLib("6mp-smp-launcher","6MP",ModInstallKind.Companion,"tools/6mp-smp-launcher/6mp.exe",new[]{ ("tools/6mp-smp-launcher/6mp.exe","exe") });
+
+            // Default: bridge mode — duplicate mods/ViceHook.dll suppressed, Kerosene routed to plugins/, 6MP staged under <profile>\tools\ (not live\).
+            var bridgePlan=store.Sync(store.Profile(prof.Id));
+            string live=store.Live(prof.Id), profDir=store.ProfileFolder(prof.Id);
+            Require(bridgePlan.HasViseAndViceHook && bridgePlan.ViseCoexistMode=="bridge","VISE+Kerosene did not default to bridge mode.");
+            Require(File.Exists(Path.Combine(live,"ViceHook.dll")) && !File.Exists(Path.Combine(live,"mods","ViceHook.dll")),"bridge mode left duplicate mods/ViceHook.dll.");
+            Require(File.Exists(Path.Combine(live,"plugins","Kerosene.asi")) && File.Exists(Path.Combine(live,"plugins","Kerosene","state.ini")),"bridge mode did not route Kerosene into plugins/.");
+            Require(File.Exists(Path.Combine(profDir,"tools","6mp-smp-launcher","6mp.exe")) && !Directory.Exists(Path.Combine(live,"tools")),"companion app leaked into live\\.");
+            Require(bridgePlan.Companions.Count==1 && bridgePlan.Companions[0].Mode=="handoff","companion entry not planned.");
+
+            // Standalone mode — keeps mods/ViceHook.dll and mods/Kerosene.asi, suppresses VISE's duplicate ViceHook.dll and vise-menu.asi.
+            store.Change(prof.Id,x=>x.ViseCoexist="standalone");
+            var standPlan=store.Sync(store.Profile(prof.Id));
+            Require(standPlan.HasViseAndViceHook && standPlan.ViseCoexistMode=="standalone","standalone mode did not activate.");
+            Require(!File.Exists(Path.Combine(live,"ViceHook.dll")) && !File.Exists(Path.Combine(live,"plugins","vise-menu.asi")),"standalone mode left VISE duplicate bridge or vise-menu.");
+            Require(File.Exists(Path.Combine(live,"mods","ViceHook.dll")) && File.Exists(Path.Combine(live,"mods","Kerosene.asi")),"standalone mode did not keep mods/ViceHook.dll and Kerosene.asi.");
+
+            // 4. tar.exe archive unpacking (.tar.gz)
+            string srcDir=Path.Combine(root,"tar-src"), tgz=Path.Combine(root,"sample.tar.gz"), outDir=Path.Combine(root,"tar-out");
+            Directory.CreateDirectory(Path.Combine(srcDir,"mods"));
+            File.WriteAllText(Path.Combine(srcDir,"mods","hello.asi"),"asi-bytes");
+            var psi=new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"tar.exe")) { UseShellExecute=false, CreateNoWindow=true };
+            psi.ArgumentList.Add("-czf"); psi.ArgumentList.Add(tgz); psi.ArgumentList.Add("-C"); psi.ArgumentList.Add(srcDir); psi.ArgumentList.Add("mods/hello.asi");
+            using(var p=System.Diagnostics.Process.Start(psi)) { p.WaitForExit(); Require(p.ExitCode==0,"tar.exe could not create sample.tar.gz"); }
+            var unpacked=ModCatalog.Unpack(tgz,outDir,CancellationToken.None);
+            Require(unpacked.Contains("mods/hello.asi") && File.ReadAllText(Path.Combine(outDir,"mods","hello.asi"))=="asi-bytes","tar.exe unpack failed.");
         }
     }
 }
