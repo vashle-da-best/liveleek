@@ -904,7 +904,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     for (n, desc) in descriptors.iter().enumerate() {
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(desc, &mut heap) };
+        let made = {
+            let _long = crate::framecause::watch(crate::framecause::What::CardHeap);
+            unsafe { host.device.CreateHeap(desc, &mut heap) }
+        };
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
                 error = ?made.err(),

@@ -248,6 +248,9 @@ namespace Liveleek {
             string game=profile.Game; profile.Game=""; ShowPage("Play"); pump(); var line=Every(main).OfType<LinkWords>().First();
             require(line.TabStop && line.CanSelect && line.Text.Contains("Game files") && !Every(main).OfType<Wordmark>().First().CanSelect,"what is missing on Play cannot be reached by keyboard");
             line.Focus(); PostControllerKey(line.Handle,Keys.Enter); pump(); require(page=="Files","Enter on what is missing does not open Game files");
+            require(Every(main).OfType<Label>().Any(l=>l.Text==DefenderAdvice) && button("Copy folder")!=null,"Game files does not say what to do about Windows Defender");
+            // The line about a missing runtime sends the player to that advice.
+            require(FixingTab(Install.RuntimeGone)=="Files","the line about a missing larp.exe does not lead to Game files");
             profile.Game=game; ShowPage("Play"); require(!Every(main).OfType<LinkWords>().First().TabStop,"a line that leads nowhere takes the keyboard");
         }
         /// What Play sends the player to Game files for: a copy cut short, and another build's folder in use.

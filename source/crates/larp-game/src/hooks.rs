@@ -74,6 +74,48 @@ pub struct Load {
     pub new: &'static [u8],
 }
 
+/// The title's sun shadow maps, up to four in one picture, and its own byte
+/// that says which of them are drawn (`crate::sunturns`, `apps/larp`
+/// `sunturns.rs`; changed only with `LARP_FAR_SUN_TURNS`). Bit 0 is the
+/// nearest map's. What writes it, of the code that names it: two functions of
+/// the title's start (title+0x57059E7 sets it to 0xFF, title+0x5C42C21 to 0
+/// under a condition), and title+0x3293900, which the title calls in play
+/// when it applies a record of its own: that sets bits 1 to 3 from its
+/// arguments and bit 0 always, and keeps the rest. Each map's recording task (title+0x111C550) tests its bit in the phase's copy
+/// before it clears or draws anything; the nearest map's clears the whole
+/// picture if all are set, else each clears its own part.
+#[derive(Debug, Clone, Copy)]
+pub struct SunMaps {
+    /// `(phase)`: the phase copies the frame's views from the renderer's
+    /// block, one of the frame's jobs, and with them the byte, ANDed with a
+    /// flag of the frame: the byte's only reader but title+0x3293900.
+    pub views: Function,
+    /// `(phase)`: adds a recording task for each map if the sun or the moon
+    /// casts, later in the frame.
+    pub tasks: Function,
+    /// Offsets in the image of the byte, of the flags whose bit 0 says that
+    /// the sun or the moon casts, and of the title's count of game ticks.
+    pub mask: usize,
+    pub lit: usize,
+    pub tick: usize,
+    /// In the phase: its copy of the byte, and how many maps there are (an
+    /// i32).
+    pub mask_at: usize,
+    pub count_at: usize,
+    /// Offsets in the image, only read, for the log. With the byte `extra` at
+    /// 1, as the title's start sets it, the title has four maps whatever its
+    /// setting asks for (title+0x980640): the number asked for (2 to 4) is
+    /// the dword `asked`, and the bytes `marked` say of map 3 and of map 4
+    /// whether that is fewer. A marked map has a depth bias of its own
+    /// (title+0x7B5830), and title+0x25FADE0 goes by the marks where it picks
+    /// what is drawn; what a marked map holds in the end is not known.
+    pub extra: usize,
+    pub asked: usize,
+    pub marked: [usize; 2],
+    /// Code that names those places, compared and never changed.
+    pub code: &'static [(usize, &'static [u8])],
+}
+
 /// The title's rule that cancels reflection rays by the angle a surface is
 /// seen at (`CS` `03e3e26783a5799b`): with `x` from 0 to 1 by that angle and
 /// two numbers `a` and `b`, a ray's level is three times `(x - a) / (b - a)`
@@ -1429,6 +1471,8 @@ pub struct Hooks {
     /// Changed only with `LARP_REFL_KEEP_RAYS=1` (`apps/larp` `hooks.rs`
     /// `reflection_rays`).
     pub ray_cancelling: Option<RayCancelling>,
+    /// Changed only with `LARP_FAR_SUN_TURNS`.
+    pub sun_maps: Option<SunMaps>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2200,6 +2244,56 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x358_EBB7, &[0xC5, 0xFA, 0x10, 0x15, 0xA5, 0xF5, 0x1D, 0x05]),
         ],
     }),
+    sun_maps: Some(SunMaps {
+        // push r15, r14, r13, r12.
+        views: Function {
+            rva: 0x7B_4FC0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        // push rsi, rdi, rbx; sub rsp, 30h.
+        tasks: Function { rva: 0x200_DDE0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
+        mask: 0x84D_E7DA,
+        lit: 0x84D_DA00,
+        tick: 0xABC_E29C,
+        mask_at: 0x4A04,
+        count_at: 0x49E8,
+        extra: 0x84D_DF20,
+        asked: 0x84D_DBDC,
+        marked: [0x84D_DF25, 0x84D_DF24],
+        code: &[
+            // mov al, [r12+3260h]; shl al, 6; sar al, 7; and al, [the byte];
+            // mov [rsi+4A04h], al.
+            (
+                0x7B_5163,
+                &[
+                    0x41, 0x8A, 0x84, 0x24, 0x60, 0x32, 0x00, 0x00, 0xC0, 0xE0, 0x06, 0xC0, 0xF8, 0x07, 0x22, 0x05, 0x63,
+                    0x96, 0xD2, 0x07, 0x88, 0x86, 0x04, 0x4A, 0x00, 0x00,
+                ],
+            ),
+            // test [the flags], 1; mov rsi, rcx; je; cmp dword [rsi+49E8h], 0.
+            (
+                0x200_DDE7,
+                &[
+                    0xF6, 0x05, 0x12, 0xFC, 0x4C, 0x06, 0x01, 0x48, 0x89, 0xCE, 0x74, 0x75, 0x83, 0xBE, 0xE8, 0x49, 0x00,
+                    0x00, 0x00,
+                ],
+            ),
+            // In a map's task: movzx eax, byte [r14+rax+4A04h]; bt eax, ecx.
+            (0x111_C5AD, &[0x41, 0x0F, 0xB6, 0x84, 0x06, 0x04, 0x4A, 0x00, 0x00, 0x0F, 0xA3, 0xC8]),
+            // cmp byte [extra], 1; jne; cmp edi, 4; mov [asked], edi;
+            // setl [map 4's mark]; cmp edi, 3; setl al; mov rcx, (four maps,
+            // 1.0f); mov [map 3's mark], al.
+            (
+                0x98_06E7,
+                &[
+                    0x80, 0x3D, 0x32, 0xD8, 0xB5, 0x07, 0x01, 0x0F, 0x85, 0xDF, 0x00, 0x00, 0x00, 0x83, 0xFF, 0x04, 0x89,
+                    0x3D, 0xDF, 0xD4, 0xB5, 0x07, 0x0F, 0x9C, 0x05, 0x20, 0xD8, 0xB5, 0x07, 0x83, 0xFF, 0x03, 0x0F, 0x9C,
+                    0xC0, 0x48, 0xB9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F, 0x88, 0x05, 0x0B, 0xD8, 0xB5, 0x07,
+                ],
+            ),
+        ],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2318,6 +2412,28 @@ mod tests {
             at + disp + 4 + i32::from_le_bytes(disp4) as usize
         };
         assert_eq!([to(0, 12), to(1, 4), to(2, 4)], [0x876_E160, 0x876_E160, 0x876_E164]);
+    }
+
+    /// The code compared before the sun maps are touched names the very
+    /// places the table gives.
+    #[test]
+    fn the_sun_maps_places_are_those_the_titles_code_names() {
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.sun_maps)
+            .expect("the build's entry");
+        let dword = |i: usize, at: usize| u32::from_le_bytes(s.code[i].1[at..at + 4].try_into().unwrap()) as usize;
+        // From the end of the instruction: `rest` bytes follow the displacement.
+        let aimed = |i: usize, at: usize, rest: usize| s.code[i].0 + at + 4 + rest + dword(i, at);
+        assert_eq!(aimed(0, 16, 0), s.mask);
+        assert_eq!(dword(0, 22), s.mask_at);
+        assert_eq!(aimed(1, 2, 1), s.lit);
+        assert_eq!(dword(1, 14), s.count_at);
+        assert_eq!(dword(2, 5), s.mask_at);
+        assert_eq!(aimed(3, 2, 1), s.extra);
+        assert_eq!(aimed(3, 18, 0), s.asked);
+        assert_eq!([aimed(3, 47, 0), aimed(3, 25, 0)], s.marked);
+        assert_eq!(s.code[1].0, s.tasks.rva + s.tasks.entry.len());
+        assert_eq!(Some(s.tick), HOOKS[0].wcheap.map(|w| w.watched_rings.live_counter));
     }
 
     #[test]

@@ -11960,6 +11960,7 @@ impl Host {
         let due = crate::texevents::due();
         let slots = due.len();
         if !due.is_empty() {
+            let _long = crate::framecause::watch(crate::framecause::What::Slots);
             let began = std::time::Instant::now();
             for handle in due {
                 crate::descriptor::mirror_now(handle);
@@ -12100,6 +12101,7 @@ impl Host {
         let _slots = crate::submitzones::enter(crate::submitzones::Place::TexSlots);
         let mut lap = Lap::start();
         let slots = drained.mirrors.len();
+        let _long = crate::framecause::watch(crate::framecause::What::Slots);
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
@@ -13583,6 +13585,7 @@ impl Host {
             let recorded = unsafe {
                 (|| -> windows::core::Result<()> {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let _long = crate::framecause::watch(crate::framecause::What::ListOpened);
                         allocator.Reset()?;
                         list.Reset(allocator, None)
                     })?;
@@ -13804,8 +13807,10 @@ impl Host {
             // compare's own root signature.
             let recorded = unsafe {
                 (|| -> windows::core::Result<ID3D12CommandList> {
+                    let long = crate::framecause::watch(crate::framecause::What::ListOpened);
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    drop(long);
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote to the compared copies, first.
                     let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
@@ -13974,8 +13979,10 @@ impl Host {
         // the texture; the fence and the event are ours.
         let ran = unsafe {
             (|| -> windows::core::Result<()> {
+                let long = crate::framecause::watch(crate::framecause::What::ListOpened);
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
+                drop(long);
                 for (sub, footprint) in parts {
                     let to = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::transmute_copy(&buffer),
@@ -14119,8 +14126,10 @@ impl Host {
         // event are this thread's.
         let ran = unsafe {
             (|| -> windows::core::Result<u64> {
+                let long = crate::framecause::watch(crate::framecause::What::ListOpened);
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                drop(long);
                 for (shadow, lo, hi, at) in &pieces {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
@@ -14612,8 +14621,10 @@ impl Host {
             // fence and event are ours, under the submission lock.
             let ran = unsafe {
                 (|| -> windows::core::Result<()> {
+                    let long = crate::framecause::watch(crate::framecause::What::ListOpened);
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    drop(long);
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
@@ -19973,6 +19984,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
+            let _long = crate::framecause::watch(crate::framecause::What::UploadBuffer);
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -21205,6 +21217,7 @@ impl Meter {
             crate::reflex::line();
             crate::list::record_priority_line();
             crate::cardzones::report();
+            crate::pathlite::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             self.cpu.report(cpu);
@@ -24696,6 +24709,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain placed creation in a live WRITE_BACK L0 heap and full map.
         let made = unsafe {
+            let _long = crate::framecause::watch(crate::framecause::What::PlacedBuffer);
             self.device
                 .CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
                 .and_then(|()| {
@@ -24798,6 +24812,7 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
+            let _long = crate::framecause::watch(crate::framecause::What::CardBuffer);
             let created = match kind {
                 Kind::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
@@ -24886,6 +24901,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
+            let _long = crate::framecause::watch(crate::framecause::What::CardBuffer);
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -24920,6 +24936,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a plain reserved buffer; the out pointer is ours.
         let made = unsafe {
+            let _long = crate::framecause::watch(crate::framecause::What::CardBuffer);
             device.CreateReservedResource2(
                 &desc,
                 D3D12_BARRIER_LAYOUT_UNDEFINED,
@@ -24958,6 +24975,11 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
+            let _long = crate::framecause::watch(if placement.is_some() {
+                crate::framecause::What::PlacedBuffer
+            } else {
+                crate::framecause::What::CardBuffer
+            });
             if let Some((heap, offset)) = placement {
                 device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
             } else {
@@ -25015,8 +25037,10 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
+        let long = crate::framecause::watch(crate::framecause::What::CardHeap);
         // SAFETY: plain creation.
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        drop(long);
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
@@ -25063,8 +25087,10 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
+        let long = crate::framecause::watch(crate::framecause::What::CardHeap);
         // SAFETY: valid heap description on live D3D12 device.
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        drop(long);
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {
@@ -25109,6 +25135,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let _long = crate::framecause::watch(crate::framecause::What::PlacedBuffer);
         // SAFETY: plain creation in a live heap.
         let made =
             unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };

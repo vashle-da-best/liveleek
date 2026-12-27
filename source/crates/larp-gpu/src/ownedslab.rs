@@ -672,7 +672,10 @@ fn make(kind: CopyKind) -> Option<ID3D12Heap> {
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+    let made = {
+        let _long = crate::framecause::watch(crate::framecause::What::CardHeap);
+        unsafe { host.device.CreateHeap(&desc, &mut heap) }
+    };
     let Some(heap) = made.as_ref().ok().and(heap) else {
         // Said once for each pool.
         static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];

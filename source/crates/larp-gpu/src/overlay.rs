@@ -21,7 +21,7 @@ pub mod panels;
 pub mod warmup;
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,15 +145,18 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and where its
+/// painter says ([`show_box`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Box = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+/// In the order they are drawn: the pipelines' progress over the mods' box.
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Box, Place::Top];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -174,7 +177,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -240,9 +243,54 @@ pub(crate) fn show_at_top(panel: Panel) {
     put(Place::Top, panel);
 }
 
+/// Shows, from the next present on, the picture `painter` paints for the
+/// output, where it says with [`place_box`] (alpha-blended over normal and FG
+/// presents). A place of its own: the pipelines' progress comes and goes at the top.
+pub fn show_box(painter: Painter) {
+    put_content(Place::Box, Content::Painted(painter));
+}
+
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows no box from the next present on.
+pub fn hide_box() {
+    take_away(Place::Box);
+}
+
+/// Where the picture of [`show_box`] goes, as its left and top
+/// pixel; its painter says so each time it paints. A corner panel that it
+/// would cover goes to the right of it while it shows.
+pub fn place_box(left: u32, top: u32, width: u32) {
+    BOX_AT.store(u64::from(left) << 32 | u64::from(top), Ordering::Release);
+    BOX_ENDS.store(left + width, Ordering::Release);
+}
+
+/// The right edge of what [`place_box`] placed.
+static BOX_ENDS: AtomicU32 = AtomicU32::new(0);
+
+/// The corner panel's left and top pixel, clear of the box.
+fn corner_at(inner: (u32, u32), outer: (u32, u32), inset: u32) -> (u32, u32) {
+    let (x, y) = panels::place(inner, outer, inset);
+    let ends = BOX_ENDS.load(Ordering::Acquire);
+    if SLOTS[Place::Box as usize].shown.load(Ordering::Acquire) { (beside(x, inner.0, ends, inset, outer.0), y) } else { (x, y) }
+}
+
+/// `x`, or beyond `ends` by `inset` if a panel `w` wide would start before it and still fits there.
+fn beside(x: u32, w: u32, ends: u32, inset: u32, outer: u32) -> u32 {
+    if x < ends && ends + inset + w <= outer { ends + inset } else { x }
+}
+
+/// [`place_box`]'s left and top.
+static BOX_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The box's left and top pixel on an output of `outer`, kept inside it.
+fn box_at(inner: (u32, u32), outer: (u32, u32)) -> (u32, u32) {
+    let at = BOX_AT.load(Ordering::Acquire);
+    let (x, y) = ((at >> 32) as u32, at as u32);
+    (x.min(outer.0 - inner.0), y.min(outer.1 - inner.1))
 }
 
 /// Runs `job` on the overlay's own thread, in the order given: the work of
@@ -1127,7 +1175,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     /// A place's picture drawn on the overlay's thread, for `output`,
     /// waiting for the present to take it; `encoded` its rows in the
@@ -1140,9 +1188,9 @@ mod copy {
         encoded: Vec<u8>,
     }
 
-    static READY: [Mutex<Option<Ready>>; 3] = [const { Mutex::new(None) }; 3];
+    static READY: [Mutex<Option<Ready>>; 4] = [const { Mutex::new(None) }; 4];
     /// A picture of the place is being drawn on the overlay's thread.
-    static MAKING: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+    static MAKING: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
 
     /// `panel` drawn for `place` on an output `width` x `height`, made
     /// `squeeze_by` as wide and high, and how far it stands in from the
@@ -1154,7 +1202,7 @@ mod copy {
                 (s > 0).then_some(())?;
                 (raster(panel, Look::menu(s)), 0)
             }
-            Place::Corner | Place::Top => {
+            Place::Corner | Place::Top | Place::Box => {
                 let look = Look::corner(corner_scale(height));
                 let (w, h) = size(panel, &look);
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1240,7 +1288,8 @@ mod copy {
         // The corner's panel (the performance panel, made anew four times a
         // second) is drawn on the overlay's thread: the present takes the
         // last finished picture and goes on with the one it has meanwhile.
-        let made = if place == Place::Corner && crate::perf_flags::overlay_off_present() {
+        // So are the top's and the mods' menu box, which is large.
+        let made = if place != Place::Middle && crate::perf_flags::overlay_off_present() {
             let ready = {
                 let mut ready = READY[place as usize].lock().unwrap_or_else(|e| e.into_inner());
                 match ready.take() {
@@ -1337,8 +1386,9 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+            Place::Corner => super::corner_at((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Box => super::box_at((f.Width, f.Height), (width, height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1376,7 +1426,9 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Corner => super::corner_at((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Top => ((width - f.Width) / 2, (14 * height).div_ceil(941).min(height - f.Height)),
+            Place::Box => super::box_at((f.Width, f.Height), (width, height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
@@ -1390,6 +1442,14 @@ pub(crate) use copy::Held;
 #[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn a_corner_panel_goes_beside_the_menu_box() {
+        assert_eq!(super::beside(20, 400, 990, 20, 3440), 1010);
+        // Already clear of it, or no room beside it.
+        assert_eq!(super::beside(3000, 400, 990, 20, 3440), 3000);
+        assert_eq!(super::beside(20, 400, 990, 20, 1300), 20);
+    }
 
     #[test]
     fn off_present_runs_jobs_in_order_off_the_caller() {

@@ -1,11 +1,31 @@
 {
   "schema": 1,
-  "revision": 1,
+  "revision": 4,
   "mods": [
+    {
+      "id": "vise",
+      "asset": "^VISE-Runner-Bundle-.*windows-x64\\.zip$",
+      "kind": "extract-root"
+    },
     {
       "id": "menyoo-dx12",
       "asset": "^Menyoo-DX12-.*windows-x64\\.zip$",
       "files": { "dxgi.dll": "mods/MenyooDX12.dll", "menyooStuff/": "mods/menyooStuff/" }
+    },
+    {
+      "id": "leonida-shiftworks",
+      "assets": { "^lsw-chrome\\.zip$": "mods/lsw-chrome/" }
+    },
+    {
+      "id": "local-achievements",
+      "assets": { "^local_achievements\\.pak$": "mods/" }
+    },
+    {
+      "id": "custom-gta6-radio",
+      "assets": {
+        "^vice_fm_cover\\.ztd$": "mods/loose/gta6-custom-radio/stream/",
+        "^spootify_fm_cover\\.ztd$": "mods/loose/gta6-custom-radio/stream/"
+      }
     },
     {
       "id": "sirwhy-radio-gta-vi",
@@ -24,6 +44,55 @@
     {
       "id": "xel-framework",
       "blocked": "This is a multiplayer server's framework, not a mod for the game."
+    },
+    {
+      "id": "scarlett-server",
+      "blocked": "This is a dedicated multiplayer server package, not a client mod for the game."
+    },
+    {
+      "id": "verity-online",
+      "asset": "^Duomp\\.zip$",
+      "kind": "mods"
+    },
+    {
+      "id": "grass",
+      "asset": "^SawgrassLauncher\\.exe$",
+      "kind": "companion",
+      "companionMode": "handoff"
+    },
+    {
+      "id": "6mp-smp-launcher",
+      "asset": "^SMP-Launcher-.*\\.exe$",
+      "kind": "companion",
+      "companionMode": "handoff"
+    },
+    {
+      "id": "brokestar-mp",
+      "asset": "^Brokestar-Launcher-.*\\.zip$",
+      "kind": "companion",
+      "companionMode": "handoff"
+    },
+    {
+      "id": "vi-mp",
+      "asset": "^VI-MP-v.*windows-x64\\.zip$",
+      "kind": "companion",
+      "companionMode": "handoff"
+    },
+    {
+      "id": "frame-generation-but-better",
+      "asset": "windows-x64\\.exe$",
+      "kind": "companion",
+      "companionMode": "before"
+    },
+    {
+      "id": "gta-vi-total-pain-mod",
+      "asset": "Setup\\.exe$",
+      "kind": "installer"
+    },
+    {
+      "id": "leonidacord",
+      "asset": "^LeonidaCord-Setup\\.exe$",
+      "kind": "installer"
     }
   ]
 }

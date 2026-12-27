@@ -264,7 +264,8 @@ namespace Liveleek {
         static bool In(string now,string section) { return section==null || (now!=null && now.Equals(section,StringComparison.OrdinalIgnoreCase)); }
         /// Where the key's value stands in `text`, whatever its line ends: without the quotes some
         /// files put round it, and without a comment after it (a ; or # with a space before it).
-        static bool Value(string text,string section,string key,out int at,out int length) {
+        /// TOML also takes '...', and only a text in quotes: any other value there is not found.
+        static bool Value(string text,string section,string key,out int at,out int length,bool toml=false) {
             string now=null; at=length=0;
             for(int start=0;start<=text.Length;) {
                 int end=text.IndexOfAny(new[]{'\r','\n'},start); if(end<0) end=text.Length;
@@ -273,7 +274,12 @@ namespace Liveleek {
                 else if(In(now,section) && Entry(line,key,out int from)) {
                     int first=from, last=line.Length;
                     while(first<last && Char.IsWhiteSpace(line[first])) first++;
-                    int quote=first<last && line[first]=='"' ? line.IndexOf('"',first+1) : -1;
+                    char mark=first<last ? line[first] : ' ';
+                    int quote=mark=='"' || toml && mark=='\'' ? line.IndexOf(mark,first+1) : -1;
+                    if(toml) {
+                        string rest=quote<0 ? "x" : line.Substring(quote+1).TrimStart();
+                        if(rest.Length>0 && rest[0]!='#' || mark=='"' && line.IndexOf('\\',first,quote-first)>=0) return false;
+                    }
                     if(quote>0) { first++; last=quote; }
                     else {
                         for(int i=Math.Max(first,from+1);i<last;i++) if((line[i]==';' || line[i]=='#') && Char.IsWhiteSpace(line[i-1])) { last=i; break; }
@@ -289,13 +295,13 @@ namespace Liveleek {
             return false;
         }
         /// The value as `Value` finds it; null when the key is not there.
-        internal static string Get(string text,string section,string key) {
-            return Value(text,section,key,out int at,out int length) ? text.Substring(at,length).Trim() : null;
+        internal static string Get(string text,string section,string key,bool toml=false) {
+            return Value(text,section,key,out int at,out int length,toml) ? text.Substring(at,length).Trim() : null;
         }
         /// The text with only the key's value replaced: line ends, quotes and what follows the
         /// value stay as they are. Null when the key is not there.
-        internal static string Change(string text,string section,string key,string value) {
-            if(!Value(text,section,key,out int at,out int length)) return null;
+        internal static string Change(string text,string section,string key,string value,bool toml=false) {
+            if(!Value(text,section,key,out int at,out int length,toml) || toml && value.IndexOfAny(new[]{'"','\'','\\'})>=0) return null;
             // An empty value after "key =" is written the way the line is: "key = value".
             bool spaced=length==0 && at>=2 && text[at-1]=='=' && text[at-2]==' ';
             return text.Substring(0,at)+(spaced ? " " : "")+value+text.Substring(at+length);
@@ -319,6 +325,96 @@ namespace Liveleek {
                 lines.Add("["+section+"]"); lines.Add(added); lines.Add("");
             }
             return String.Join("\n",lines);
+        }
+        /// Unambiguous player-name keys across INI/CFG/CONF/TOML multiplayer mod configs.
+        static readonly HashSet<string> ExplicitNameKeys=new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "player_name","playername","username","user_name","nickname","nick_name","nick",
+            "display_name","displayname","gamertag","gamer_tag","callsign"
+        };
+        /// Sections where a generic `name` key refers to the local player (for multiplayer mods).
+        static readonly HashSet<string> PlayerSections=new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "vimp","coop","co-op","multiplayer","mp","online","player","user","profile",
+            "client","account","general","settings","network","identity"
+        };
+        /// Sections whose keys describe servers, resources, UI, or presets — never the local player.
+        internal static readonly HashSet<string> SkipSections=new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "server","servers","dedicated","host","package","dependencies","dev-dependencies",
+            "build-dependencies","workspace","resource","fxmanifest","mod","meta","metadata",
+            "theme","themes","skin","ui","hud","keybinds","keys","controls","hotkeys",
+            "audio","graphics","display","camera","vehicle","vehicles","weapon","weapons","ped","spawn"
+        };
+        /// Dynamically locates an existing player-name key inside INI/CFG/CONF/TOML text of a multiplayer mod.
+        /// Priority 1: unambiguous keys (`player_name`, `username`, `nickname`, `display_name`, `gamertag`, ...) in any non-excluded section.
+        /// Priority 2: generic `name` in root or a safe player/MP section.
+        internal static bool FindNameKey(string text,bool toml,out string section,out string key,out string value) {
+            section=null; key=null; value=null;
+            if(String.IsNullOrEmpty(text)) return false;
+            string now=null;
+            string fallbackSection=null, fallbackKey=null, fallbackValue=null; bool hasFallback=false;
+            for(int start=0;start<=text.Length;) {
+                int end=text.IndexOfAny(new[]{'\r','\n'},start); if(end<0) end=text.Length;
+                string line=text.Substring(start,end-start);
+                if(Heading(line,out string name)) now=name;
+                else {
+                    string t=line.TrimStart();
+                    if(t.Length>0 && t[0]!='#' && t[0]!=';') {
+                        int equals=line.IndexOf('=');
+                        if(equals>0) {
+                            string k=line.Substring(0,equals).Trim();
+                            bool skipSec=now!=null && SkipSections.Contains(now);
+                            if(!skipSec && ExplicitNameKeys.Contains(k) && (!toml || Get(text,now,k,true)!=null)) {
+                                section=now; key=k; value=Get(text,now,k,toml) ?? ""; return true;
+                            }
+                            if(!hasFallback && (!toml || Get(text,now,k,true)!=null) && k.Equals("name",StringComparison.OrdinalIgnoreCase) && (now==null || PlayerSections.Contains(now))) {
+                                hasFallback=true; fallbackSection=now; fallbackKey=k; fallbackValue=Get(text,now,k,toml) ?? "";
+                            }
+                        }
+                    }
+                }
+                if(end==text.Length) break;
+                start=end+1;
+            }
+            if(hasFallback) { section=fallbackSection; key=fallbackKey; value=fallbackValue; return true; }
+            return false;
+        }
+    }
+
+    /// Reads and updates an unambiguous player-name string property inside a JSON/JSONC file
+    /// in place, preserving formatting, indentation, comments, and line endings (1.3.63). Only one at
+    /// the top or of a player object counts: in a list of cars "displayName" is a car's.
+    internal static class ModJsonName {
+        static readonly Regex Field=new Regex(@"^(player_?name|user_?name|nick_?name|display_?name|gamer_?tag)$",RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+        static readonly HashSet<string> Players=new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "player","user","profile","client" };
+        internal static bool Find(string text,out string key,out string value) { return Look(text,out key,out value,out _,out _); }
+        static bool Look(string text,out string key,out string value,out int at,out int length) {
+            key=value=null; at=length=0;
+            if(String.IsNullOrEmpty(text)) return false;
+            byte[] data=Encoding.UTF8.GetBytes(text);
+            var reader=new System.Text.Json.Utf8JsonReader(data,new System.Text.Json.JsonReaderOptions { CommentHandling=System.Text.Json.JsonCommentHandling.Skip, AllowTrailingCommas=true });
+            var inside=new List<string>(); string name=null; // the objects round this place; null: a list
+            try {
+                while(reader.Read()) switch(reader.TokenType) {
+                    case System.Text.Json.JsonTokenType.PropertyName: name=reader.GetString(); break;
+                    case System.Text.Json.JsonTokenType.StartObject: inside.Add(name ?? ""); name=null; break;
+                    case System.Text.Json.JsonTokenType.StartArray: inside.Add(null); name=null; break;
+                    case System.Text.Json.JsonTokenType.EndObject: case System.Text.Json.JsonTokenType.EndArray: inside.RemoveAt(inside.Count-1); break;
+                    default:
+                        if(reader.TokenType==System.Text.Json.JsonTokenType.String && name!=null && Field.IsMatch(name) &&
+                            (inside.Count==1 || Players.Contains(inside[inside.Count-1])) && !inside.Any(x=>x==null || ModIni.SkipSections.Contains(x))) {
+                            int start=(int)reader.TokenStartIndex+1;
+                            key=name; value=reader.GetString();
+                            at=Encoding.UTF8.GetCharCount(data,0,start); length=Encoding.UTF8.GetCharCount(data,start,reader.ValueSpan.Length);
+                            return true;
+                        }
+                        name=null; break;
+                }
+            } catch(System.Text.Json.JsonException) { } catch(InvalidOperationException) { }
+            return false;
+        }
+        /// The text with the name `Find` finds replaced; null when there is none.
+        internal static string Change(string text,string value) {
+            if(!Look(text,out _,out _,out int at,out int length)) return null;
+            return text.Substring(0,at)+System.Text.Json.JsonEncodedText.Encode(value).ToString()+text.Substring(at+length);
         }
     }
 
@@ -350,6 +446,11 @@ namespace Liveleek {
             // VI-MP/VI-MP f2a8e9ad client/vimp.cpp iniText: VIMP_NAME wins over vimp.ini. With
             // neither, the mod shows the others this PC's own name (GetComputerNameA).
             new ModNameRule { Mod="vi-mp", Env="VIMP_NAME" },
+            // Radicle mirror of VI-MP in the PortWatch catalog uses the exact same VIMP_NAME variable.
+            new ModNameRule { Mod="vimp-vimp", Env="VIMP_NAME" },
+            // SMP-Development/SMP-Launcher src/main.rs L202 & tools/PortableLauncher.cs L244:
+            // reads SMP_NICKNAME when no local override is saved and passes it to the game.
+            new ModNameRule { Mod="6mp-smp-launcher", Env="SMP_NICKNAME" },
             // Satanas1275/Kerosene-multiplayer 3cda8833 src/config.rs ("name" | "username") and
             // src/game.rs valid_name: 2 to 20 of A-Z a-z 0-9 _ . - (no space).
             new ModNameRule { Mod="kerosene-multiplayer", Anchor="Multi.asi", Beside="Multi/settings.ini", Key="name", Fit=name=>name.Length<2 ? null : name.Replace(' ','_') },
@@ -360,6 +461,22 @@ namespace Liveleek {
             // <the DLL's folder>\duomp\online.ini, name=, the first 20 printable ASCII characters.
             new ModNameRule { Mod="verity-online", Anchor="duomp.dll", Beside="duomp/online.ini", Key="name" },
         };
+        static readonly Regex MpSlugHint=new Regex(@"(?i)(multiplayer|co-?op|online|(^|[-_ ])mp($|[-_ ])|vimp|duomp|6mp|smp|sawgrass|brokestar|revived)");
+        internal static bool IsLikelyMultiplayer(string id,string name,string category) {
+            if(String.Equals(category,"multiplayer",StringComparison.OrdinalIgnoreCase)) return true;
+            return MpSlugHint.IsMatch((id ?? "")+" "+(name ?? ""));
+        }
+        /// Config files that belong to dedicated servers, controls, or visuals — skipped by dynamic name discovery.
+        internal static readonly Regex NotNameFile=new Regex(@"(?i)(^|/)((dedicated[-_]?)?server([-_.]?config)?|keybinds?|controls?|hotkeys?|themes?|reshade(preset)?|cargo|resource|fxmanifest|package|mod)\.[a-z0-9]+$");
+        internal static bool IsJsonPlace(string place) {
+            string ext=Path.GetExtension(place ?? "");
+            return ext.Equals(".json",StringComparison.OrdinalIgnoreCase) || ext.Equals(".jsonc",StringComparison.OrdinalIgnoreCase);
+        }
+        internal static bool IsIniLikePlace(string place) {
+            string ext=Path.GetExtension(place ?? "");
+            return ext.Equals(".ini",StringComparison.OrdinalIgnoreCase) || ext.Equals(".cfg",StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".conf",StringComparison.OrdinalIgnoreCase) || ext.Equals(".toml",StringComparison.OrdinalIgnoreCase);
+        }
         internal static ModNameRule For(string mod) { return Rules.FirstOrDefault(x=>x.Mod==mod); }
         /// Variables for the game's start: one for each mod that is on and reads its name from one.
         internal static Dictionary<string,string> Environment(ModProfile p,string name) {
@@ -425,28 +542,131 @@ namespace Liveleek {
                 return true;
             }
         }
+        /// Dynamically discovered player-name key inside an installed mod's live\ or tools\ config file (1.3.63).
+        internal sealed class DynamicNameTarget {
+            internal string FullPath, Place, Section, Key, Current;
+            internal bool IsJson, InLive;
+        }
+        bool ModLooksMultiplayer(ProfileMod mod,Func<string,bool> hint=null) {
+            if(hint!=null && hint(mod.Id)) return true;
+            var lib=Library(mod.Id,mod.Version);
+            return ModNames.IsLikelyMultiplayer(mod.Id,mod.Name,lib?.Category);
+        }
+        /// Scans a multiplayer mod's config files (in profile live\ and companion tools\<id>\) for an existing
+        /// player-name key (`player_name`, `username`, `nickname`, `display_name`, `gamertag`, or
+        /// `name` in safe multiplayer sections). Never creates files; only matches files on disk.
+        internal DynamicNameTarget DiscoverNameTarget(ModProfile p,ProfileMod mod,Func<string,bool> isMultiplayerHint=null) {
+            if(p==null || mod==null) return null;
+            // A "username" of any other mod is a sign-in or a thing's name, not the player's.
+            if(!ModLooksMultiplayer(mod,isMultiplayerHint)) return null;
+            var candidates=new List<(string full,string place,bool inLive)>();
+            string live=Live(p.Id);
+            foreach(var cfg in Configs(p,mod.Id)) {
+                if(ModNames.NotNameFile.IsMatch(cfg.Place)) continue;
+                if(!ModNames.IsIniLikePlace(cfg.Place) && !ModNames.IsJsonPlace(cfg.Place)) continue;
+                candidates.Add((At(live,cfg.Place),cfg.Place,true));
+            }
+            // Also scan companion app tools\<id>\ folder (top-level + 1 level deep) for launcher configs
+            // like larp-coop-launcher.ini, config.ini, settings.json, etc.
+            string toolsDir=Path.Combine(ProfileFolder(p.Id),"tools",mod.Id);
+            if(Directory.Exists(toolsDir)) {
+                var dirs=new List<string>{ toolsDir };
+                try { dirs.AddRange(Directory.GetDirectories(toolsDir).Take(16)); } catch(IOException) { } catch(UnauthorizedAccessException) { }
+                foreach(string dir in dirs) {
+                    IEnumerable<FileInfo> files;
+                    try { files=new DirectoryInfo(dir).EnumerateFiles().Take(80); } catch(IOException) { continue; } catch(UnauthorizedAccessException) { continue; }
+                    foreach(var info in files) {
+                        if(!Plain(info) || info.Length>ConfigLimit) continue;
+                        string rel=Path.GetRelativePath(ProfileFolder(p.Id),info.FullName).Replace('\\','/');
+                        if(ModNames.NotNameFile.IsMatch(rel) || NotSettings.IsMatch(info.Name)) continue;
+                        if(!ModNames.IsIniLikePlace(rel) && !ModNames.IsJsonPlace(rel)) continue;
+                        candidates.Add((info.FullName,rel,false));
+                    }
+                }
+            }
+            foreach(var c in candidates) {
+                var info=new FileInfo(c.full);
+                if(!Plain(info) || info.Length>ConfigLimit) continue;
+                ModConfigText read;
+                try { read=ModConfigText.Decode(File.ReadAllBytes(c.full)); }
+                catch(IOException) { continue; } catch(UnauthorizedAccessException) { continue; } catch(InvalidDataException) { continue; }
+                if(ModNames.IsJsonPlace(c.place)) {
+                    if(ModJsonName.Find(read.Raw,out string jkey,out string jval))
+                        return new DynamicNameTarget { FullPath=c.full, Place=c.place, Key=jkey, Current=jval, IsJson=true, InLive=c.inLive };
+                } else {
+                    if(ModIni.FindNameKey(read.Raw,IsToml(c.place),out string sec,out string ikey,out string ival))
+                        return new DynamicNameTarget { FullPath=c.full, Place=c.place, Section=sec, Key=ikey, Current=ival, IsJson=false, InLive=c.inLive };
+                }
+            }
+            return null;
+        }
+        static bool IsToml(string place) { return place.EndsWith(".toml",StringComparison.OrdinalIgnoreCase); }
+        /// Nobody has read this mod's source, so the file as it was before the first write is kept in config-backups\.
+        internal bool WriteDynamicName(ModProfile p,DynamicNameTarget target,string name,bool again=true) {
+            if(target==null || String.IsNullOrEmpty(name)) return false;
+            lock(gate) {
+                var info=new FileInfo(target.FullPath);
+                if(!Plain(info) || info.Length>ConfigLimit) return false;
+                byte[] before=File.ReadAllBytes(target.FullPath); var read=ModConfigText.Decode(before);
+                string updated;
+                if(target.IsJson) {
+                    if(ModJsonName.Find(read.Raw,out string _,out string cur) && cur==name) return false;
+                    updated=ModJsonName.Change(read.Raw,name);
+                    if(updated==null) return false;
+                } else {
+                    if(ModIni.Get(read.Raw,target.Section,target.Key,IsToml(target.Place))==name) return false;
+                    updated=ModIni.Change(read.Raw,target.Section,target.Key,name,IsToml(target.Place));
+                    if(updated==null) return false;
+                }
+                byte[] after=read.EncodeRaw(updated);
+                if(after.AsSpan().SequenceEqual(before)) return false;
+                RefuseReadOnly(target.FullPath);
+                PlacedFile placed=null; bool untouched=false;
+                if(target.InLive && Placed(p.Id).TryGetValue(target.Place,out placed))
+                    untouched=again && placed.Copy && !Changed(target.FullPath,placed);
+                if(ConfigBackups(p.Id,target.Place).Count==0) KeepVersion(p.Id,target.Place,before,false);
+                Replace(target.FullPath,after);
+                if(untouched) Unchanged(p.Id,target.Place,target.FullPath,placed);
+                return true;
+            }
+        }
         /// Before a start: every mod of the profile that is on and keeps its name in a file gets
-        /// `name`. Returns the mods whose file was changed; `failed` gets those whose file could
-        /// not be read or written, which keep the name they had and do not stop the others.
-        internal List<string> WriteNames(ModProfile p,string name,List<string> failed=null) {
+        /// `name` — using explicit verified rules first, then dynamic config discovery for any
+        /// other multiplayer or co-op mod (1.3.63). Returns the mods whose file was changed;
+        /// `failed` gets those whose file could not be read or written.
+        internal List<string> WriteNames(ModProfile p,string name,List<string> failed=null,Func<string,bool> isMultiplayerHint=null) {
             var changed=new List<string>();
             name=Launcher.UsableName(name);
-            if(name==null) return changed;
-            foreach(var rule in ModNames.Rules.Where(x=>x.Anchor!=null)) {
-                var mod=p.Find(rule.Mod);
-                if(mod==null || !mod.Enabled) continue;
-                try { if(WriteName(p,rule,name)) changed.Add(mod.Name); }
+            if(p==null || name==null) return changed;
+            foreach(var mod in p.Mods.Where(x=>x.Enabled)) {
+                var rule=ModNames.For(mod.Id);
+                try {
+                    if(rule!=null && rule.Anchor!=null) {
+                        if(WriteName(p,rule,name)) changed.Add(mod.Name);
+                    } else if(rule==null) {
+                        var dyn=DiscoverNameTarget(p,mod,isMultiplayerHint);
+                        if(dyn!=null && WriteDynamicName(p,dyn,name)) changed.Add(mod.Name);
+                    }
+                }
                 catch(Exception e) when(ModCatalog.Ordinary(e) || e is InvalidOperationException || e is ArgumentException) { if(failed!=null) failed.Add(mod.Name); }
             }
             return changed;
         }
         /// The mods of the profile that are on and hold a name in a file of their own now. The
         /// launcher does not take it out again: only the player knows what should stand there.
-        internal List<string> NamesHeld(ModProfile p) {
+        internal List<string> NamesHeld(ModProfile p,Func<string,bool> isMultiplayerHint=null) {
             var held=new List<string>();
-            if(p!=null) foreach(var rule in ModNames.Rules.Where(x=>x.Anchor!=null)) {
-                var mod=p.Find(rule.Mod);
-                try { if(mod!=null && mod.Enabled && !String.IsNullOrEmpty(ReadName(p,rule))) held.Add(mod.Name); }
+            if(p==null) return held;
+            foreach(var mod in p.Mods.Where(x=>x.Enabled)) {
+                var rule=ModNames.For(mod.Id);
+                try {
+                    if(rule!=null && rule.Anchor!=null) {
+                        if(!String.IsNullOrEmpty(ReadName(p,rule))) held.Add(mod.Name);
+                    } else if(rule==null) {
+                        var dyn=DiscoverNameTarget(p,mod,isMultiplayerHint);
+                        if(dyn!=null && !String.IsNullOrEmpty(dyn.Current)) held.Add(mod.Name);
+                    }
+                }
                 catch(Exception e) when(ModCatalog.Ordinary(e)) { }
             }
             return held;
@@ -460,7 +680,9 @@ namespace Liveleek {
         /// Lists the open mod's settings files and reads one: `place`, or the first.
         internal void Config(string id,string place) {
             var p=Active; var list=new List<ModConfigFile>(); string text=null, problem=null;
-            if(p!=null && p.Find(id)!=null) {
+            // The worker holds the files, and the window must not wait for it. The page asks again when it is done.
+            if(Busy) { place=null; problem="Wait for the mod that is installing now."; }
+            else if(p!=null && p.Find(id)!=null) {
                 try {
                     list=Store.Configs(p,id);
                     if(place==null || !list.Any(x=>x.Place==place)) place=list.Count>0 ? list[0].Place : null;
@@ -471,6 +693,7 @@ namespace Liveleek {
         }
         ModProfile ConfigProfile(string id) {
             if(running()) throw new InvalidOperationException("Close the game first: the mod may have this file open.");
+            if(Busy) throw new InvalidOperationException("Wait for the mod that is installing now.");
             var p=Active;
             if(p==null || p.Find(id)==null) throw new InvalidOperationException("That mod is not in this profile.");
             return p;
@@ -493,28 +716,47 @@ namespace Liveleek {
             Config(id,place);
             Tell("Put back "+place.Substring(place.LastIndexOf('/')+1)+" as the mod shipped it. Your version is kept in the profile's config-backups folder.");
         }
+        internal bool IsMultiplayerMod(string id) {
+            var cat=Catalog.Find(id);
+            if(cat!=null) return ModNames.IsLikelyMultiplayer(cat.Id,cat.Name,cat.Category);
+            return ModNames.IsLikelyMultiplayer(id,null,null);
+        }
         /// Puts the player name of Settings in the mod's own settings file now.
         internal void ConfigName(string id) {
             var p=ConfigProfile(id); var rule=ModNames.For(id);
             string name=Launcher.UsableName(settings());
-            if(rule==null || rule.Anchor==null) throw new InvalidOperationException("This mod keeps no name in a settings file.");
             if(name==null) throw new InvalidOperationException("Set your player name first: Settings, Launch.");
-            if(rule.As(name)==null) throw new InvalidOperationException("This mod does not take a name that short.");
-            string place=Store.NamePlace(p,rule);
-            if(place==null || !File.Exists(Path.Combine(Store.Live(p.Id),place.Replace('/','\\')))) throw new InvalidOperationException("The mod has not made its settings file yet. Start the game with it once, then try again.");
-            bool wrote=Store.WriteName(p,rule,name,settings().NameInMods);
+            string shown; bool wrote;
+            if(rule!=null) {
+                if(rule.Anchor==null) throw new InvalidOperationException("This mod keeps no name in a settings file.");
+                if(rule.As(name)==null) throw new InvalidOperationException("This mod does not take a name that short.");
+                string place=Store.NamePlace(p,rule);
+                if(place==null || !File.Exists(Path.Combine(Store.Live(p.Id),place.Replace('/','\\')))) throw new InvalidOperationException("The mod has not made its settings file yet. Start the game with it once, then try again.");
+                wrote=Store.WriteName(p,rule,name,settings().NameInMods);
+                shown=rule.As(name);
+            } else {
+                var mod=p.Find(id);
+                var dyn=Store.DiscoverNameTarget(p,mod,IsMultiplayerMod);
+                if(dyn==null) throw new InvalidOperationException("This mod keeps no name in a settings file.");
+                wrote=Store.WriteDynamicName(p,dyn,name,settings().NameInMods);
+                shown=name;
+            }
             string open; lock(gate) open=configPlace;
             Config(id,open);
-            Tell(wrote ? "The mod now shows you as "+rule.As(name)+"." : "The mod already has that name.");
+            Tell(wrote ? "The mod now shows you as "+shown+"." : "The mod already has that name.");
         }
         /// For Detail: the settings files, once the page has asked for them, and how the mod
-        /// gets the player's name, if it is one whose way of keeping it is known.
+        /// gets the player's name, if it is known or dynamically detected in its config files.
         object ConfigView(string id,ModProfile p) {
             var s=settings(); string name=Launcher.UsableName(s);
             var rule=ModNames.For(id); object names=null;
-            if(rule!=null && p!=null && p.Find(id)!=null) {
+            var mod=p==null || Busy ? null : p.Find(id);
+            if(rule!=null && mod!=null) {
                 string place=rule.Anchor==null ? null : Store.NamePlace(p,rule), fits=name==null ? null : rule.As(name);
                 names=new { variable=rule.Env, place, now=rule.Anchor==null ? null : Store.ReadName(p,rule), yours=name ?? "", fits, follows=s.NameInMods };
+            } else if(mod!=null && mod.Enabled) {
+                var dyn=Store.DiscoverNameTarget(p,mod,IsMultiplayerMod);
+                if(dyn!=null) names=new { variable=(string)null, place=dyn.Place, now=dyn.Current, yours=name ?? "", fits=name, follows=s.NameInMods };
             }
             lock(gate) return new {
                 files=configs==null ? null : configs.Select(x=>new { place=x.Place, shipped=x.Shipped, changed=x.Changed, size=ModStore.Size(x.Size) }).ToArray(),

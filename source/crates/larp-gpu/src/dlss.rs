@@ -2230,9 +2230,10 @@ mod steps_tests {
 /// found. RR changes no title shader: the title's own reflection denoiser and
 /// probe history run as they are (so Darner #1161, which repairs probe history
 /// its RR patch set damaged, has nothing to repair here; 1.3.45 plan V4).
+/// Off while a light of our own stands in for the title's (`crate::pathlite`).
 pub(crate) fn ray_reconstruction_wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_RAY_RECONSTRUCTION"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_RAY_RECONSTRUCTION") && !crate::pathlite::on())
 }
 
 /// NGX's capability parameters for Ray Reconstruction, read with Super

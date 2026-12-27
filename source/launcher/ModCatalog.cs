@@ -31,7 +31,11 @@ namespace Liveleek {
         public string Url { get; set; }
         public string Sha256 { get; set; }
         public long Size { get; set; }
+        /// Its SHA-256 was compared with one its host published. Null: there was none, or an older launcher took it.
+        public bool? Compared { get; set; }
     }
+    /// The very version that was asked for is not to be had any more.
+    internal sealed class ModGone : IOException { internal ModGone(string message) : base(message) { } }
     internal sealed class ModRelease { public string Tag, Notes, At; public bool Pre; public List<ModAsset> Assets=new List<ModAsset>(); }
 
     /// The mods PortWatch lists, their releases on the code hosts, and downloads. Everything
@@ -86,6 +90,17 @@ namespace Liveleek {
 
         internal List<CatalogMod> All { get { lock(gate) return mods; } }
         internal CatalogMod Find(string id) { lock(gate) return id!=null && byId.TryGetValue(id,out var mod) ? mod : null; }
+        // What the pages of this list say of other mods, each read when it is first asked for.
+        ModNeeds.Index names; Dictionary<string,List<ModSaid>> saidOf=new Dictionary<string,List<ModSaid>>(StringComparer.Ordinal);
+        /// Another number for every list or set of recipes read, for whoever keeps something worked out from it.
+        internal int Stamp { get; private set; }
+        internal List<ModSaid> Said(string id) {
+            CatalogMod mod; List<CatalogMod> list; ModNeeds.Index index; Dictionary<string,List<ModSaid>> memo;
+            lock(gate) { if(id==null || !byId.TryGetValue(id,out mod)) return new List<ModSaid>(); if(saidOf.TryGetValue(id,out var have)) return have; list=mods; index=names; memo=saidOf; }
+            index??=new ModNeeds.Index(list); var said=ModNeeds.Read(mod,index);
+            // A list that came in the meantime has a memo of its own.
+            lock(gate) { if(memo==saidOf) names=index; return memo[id]=said; }
+        }
         internal ModRecipe Recipe(string id) { lock(gate) return recipes.For(id); }
 
         internal static HttpResponseMessage Get(string url,TimeSpan timeout,string etag=null,string accept=null) {
@@ -144,7 +159,7 @@ namespace Liveleek {
             Tidy();
             try {
                 string json=Cached(RecipesUrl,"mod-recipes.json",TimeSpan.FromHours(force?1:24),4<<20);
-                if(json!=null) { var newer=ModRecipes.Parse(json); lock(gate) if(newer.Revision>recipes.Revision) recipes=newer; }
+                if(json!=null) { var newer=ModRecipes.Parse(json); lock(gate) if(newer.Revision>recipes.Revision) { recipes=newer; Stamp++; } }
             } catch(Exception e) when(Ordinary(e)) { }
         }
         internal void ReadList(bool force) { Take(ReadFeed(force)); Read=DateTime.UtcNow; }
@@ -174,6 +189,7 @@ namespace Liveleek {
             lock(gate) {
                 mods=read; byId=new Dictionary<string,CatalogMod>(StringComparer.Ordinal);
                 foreach(var mod in read) byId[mod.Id]=mod;
+                names=null; saidOf=new Dictionary<string,List<ModSaid>>(StringComparer.Ordinal); Stamp++;
             }
         }
 
@@ -225,6 +241,20 @@ namespace Liveleek {
 
         static string CacheName(string text) { return Convert.ToHexString(SHA256.HashData(Install.Utf8.GetBytes(text))).Substring(0,24).ToLowerInvariant(); }
 
+        readonly Dictionary<string,List<ModRelease>> releaseMemo=new Dictionary<string,List<ModRelease>>(StringComparer.Ordinal);
+        /// Already-cached release metadata on disk (0 network calls), used to refine card badges.
+        internal List<ModRelease> CachedReleases(CatalogMod mod) {
+            if(mod==null || mod.Forge=="reshade" || mod.Branch!=null) return null;
+            string key=mod.Forge+"|"+mod.Repo;
+            lock(gate) if(releaseMemo.TryGetValue(key,out var got)) return got;
+            string path=Path.Combine(folder,"releases",CacheName(key)+".json");
+            if(!File.Exists(path)) return null;
+            try {
+                var parsed=ParseReleases(File.ReadAllText(path),mod.Forge=="gitlab");
+                lock(gate) releaseMemo[key]=parsed;
+                return parsed;
+            } catch(Exception e) when(Ordinary(e)) { return null; }
+        }
         /// The releases of `mod`, newest first.
         internal List<ModRelease> Releases(CatalogMod mod,bool force=false) {
             string key="releases\\"+CacheName(mod.Forge+"|"+mod.Repo)+".json";
@@ -245,7 +275,9 @@ namespace Liveleek {
                 default: url=Host(mod)+"/api/v1/repos/"+mod.Repo+"/releases?limit=30"; break;
             }
             string json=Cached(url,key,TimeSpan.FromMinutes(20),16<<20,mod.Forge=="github"?"application/vnd.github+json":"application/json",force);
-            return json==null ? new List<ModRelease>() : ParseReleases(json,mod.Forge=="gitlab");
+            var list=json==null ? new List<ModRelease>() : ParseReleases(json,mod.Forge=="gitlab");
+            lock(gate) releaseMemo[mod.Forge+"|"+mod.Repo]=list;
+            return list;
         }
         static string Host(CatalogMod mod) { return new Uri(mod.Page).GetLeftPart(UriPartial.Authority); }
         internal static List<ModRelease> ParseReleases(string json,bool gitlab) {
@@ -300,7 +332,7 @@ namespace Liveleek {
                 var sha=Regex.Match(pinned[0].Name,"[0-9a-f]{40}"); if(sha.Success && sha.Value.StartsWith(tag,StringComparison.Ordinal)) return BranchRelease(mod,sha.Value);
             }
             var found=Releases(mod).FirstOrDefault(x=>x.Tag==tag) ?? Releases(mod,true).FirstOrDefault(x=>x.Tag==tag);
-            if(found==null) throw new InvalidDataException(mod.Name+" "+tag+" is no longer offered by its author.");
+            if(found==null) throw new ModGone(mod.Name+" "+tag+" is no longer offered by its author.");
             return found;
         }
 
@@ -317,7 +349,7 @@ namespace Liveleek {
                 using(var first=CancellationTokenSource.CreateLinkedTokenSource(cancel)) {
                     first.CancelAfter(TimeSpan.FromSeconds(60));
                     using(var response=Http.SendAsync(new HttpRequestMessage(HttpMethod.Get,Reroute==null ? new Uri(asset.Url) : Reroute(asset.Url)),HttpCompletionOption.ResponseHeadersRead,first.Token).GetAwaiter().GetResult()) {
-                        if(response.StatusCode==HttpStatusCode.NotFound) throw new InvalidDataException(asset.Name+" is no longer offered by its author.");
+                        if(response.StatusCode==HttpStatusCode.NotFound) throw new ModGone(asset.Name+" is no longer offered by its author.");
                         if(!response.IsSuccessStatusCode) throw new HttpRequestException(Said(response));
                         long total=response.Content.Headers.ContentLength??asset.Size, done=0;
                         if(total>LargestDownload) throw new InvalidDataException(asset.Name+" is larger than Liveleek downloads.");
@@ -357,7 +389,7 @@ namespace Liveleek {
         /// a zip at its end (ReShade's), into `into`. An entry that would leave the folder refuses the whole file.
         internal static List<string> Unpack(string archivePath,string into,CancellationToken cancel) {
             if(!ZipExtension(archivePath) && ArchiveExtension(archivePath)) return UnpackWithTar(archivePath,into,cancel);
-            const long most=16L<<30; const int files=200000;
+            const int files=200000;
             var names=new List<string>(); long total=0;
             using(var file=new FileStream(archivePath,FileMode.Open,FileAccess.Read,FileShare.Read))
             using(var archive=new ZipArchive(file.Length>0 && ZipExtension(archivePath) ? file : After(file),ZipArchiveMode.Read)) {
@@ -371,7 +403,7 @@ namespace Liveleek {
                         if(name.Split('/').Contains("..") || name.StartsWith("/",StringComparison.Ordinal) || name.Contains(":")) throw new InvalidDataException("This zip has a file that would leave its folder. Nothing was installed.");
                         continue; // a name Windows cannot hold
                     }
-                    total+=entry.Length; if(total>most) throw new InvalidDataException("This mod is larger than Liveleek installs.");
+                    total+=entry.Length; if(total>MostUnpacked) throw new InvalidDataException(TooLarge);
                     string target=Path.Combine(into,name.Replace('/','\\'));
                     Directory.CreateDirectory(Path.GetDirectoryName(target));
                     using(var input=entry.Open()) using(var output=new FileStream(target,FileMode.Create,FileAccess.Write,FileShare.None,1<<16)) {
@@ -383,8 +415,27 @@ namespace Liveleek {
             }
             return names;
         }
+        const string HasLink="This archive contains a link to another folder or file. Nothing was installed.", TooLarge="This mod is larger than Liveleek installs.";
+        /// The most one download may unpack to; only ModTests changes it.
+        internal static long MostUnpacked=16L<<30;
+        /// What unpacking leaves free on the drive, or half of what was free where that is less.
+        const long KeepFree=512L<<20;
+        /// The free space of a drive; only ModTests changes it.
+        internal static Func<string,long> FreeOn=root=>new DriveInfo(root).AvailableFreeSpace;
+        /// Windows tells nothing of a network path: then there is no limit but the drive's own.
+        static long Free(string folder) {
+            try { return FreeOn(Path.GetPathRoot(Path.GetFullPath(folder))); } catch(Exception e) when(e is ArgumentException || e is IOException || e is UnauthorizedAccessException) { return Int64.MaxValue; }
+        }
+        /// The files under `folder`. A link in it is refused, not followed: what is behind it is the player's.
+        internal static IEnumerable<FileInfo> Walk(string folder) {
+            foreach(var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos()) {
+                if((entry.Attributes & FileAttributes.ReparsePoint)!=0) throw new InvalidDataException(HasLink);
+                if(entry is FileInfo file) yield return file;
+                else foreach(var below in Walk(entry.FullName)) yield return below;
+            }
+        }
         static List<string> UnpackWithTar(string archivePath,string into,CancellationToken cancel) {
-            const long most=16L<<30; const int maxFiles=200000;
+            const int maxFiles=200000;
             string tar=Path.Combine(Environment.SystemDirectory,"tar.exe");
             if(!File.Exists(tar)) tar="tar.exe";
             // Pass 1: inspect member list before writing a single byte to disk.
@@ -401,30 +452,46 @@ namespace Liveleek {
                 }
                 if(++count>maxFiles) throw new InvalidDataException("This archive has too many files.");
             }
+            // The names do not say what an entry is. A link would lead what is unpacked, or what is
+            // read back, out of the folder: refused before anything is written, and looked for again after.
+            foreach(string line in RunTar(tar,new[]{"-tvf",archivePath},cancel).Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries))
+                if("lhbcps".IndexOf(line[0])>=0) throw new InvalidDataException(HasLink);
             // Pass 2: extract cleanly into staging directory and validate extracted files.
             Directory.CreateDirectory(into);
-            RunTar(tar,new[]{"-xf",archivePath,"-C",into},cancel);
+            long least=Math.Min(KeepFree,Free(into)/2);
+            Action small=()=>{
+                long there=0; foreach(var file in Walk(into)) { file.Refresh(); if(file.Exists) there+=file.Length; }
+                if(there>MostUnpacked) throw new InvalidDataException(TooLarge);
+                if(Free(into)<least) throw new InvalidDataException("This mod does not fit on the drive. Nothing was installed.");
+            };
+            RunTar(tar,new[]{"-xf",archivePath,"-C",into},cancel,small);
             var names=new List<string>(); long total=0;
-            foreach(string path in Directory.EnumerateFiles(into,"*",SearchOption.AllDirectories)) {
+            foreach(var info in Walk(into)) {
                 cancel.ThrowIfCancellationRequested();
-                var info=new FileInfo(path);
-                if((info.Attributes & FileAttributes.ReparsePoint)!=0)
-                    throw new InvalidDataException("This archive contains a symbolic link. Nothing was installed.");
                 total+=info.Length;
-                if(total>most) throw new InvalidDataException("This mod is larger than Liveleek installs.");
-                string rel=Path.GetRelativePath(into,path).Replace('\\','/');
+                if(total>MostUnpacked) throw new InvalidDataException(TooLarge);
+                string rel=Path.GetRelativePath(into,info.FullName).Replace('\\','/');
                 if(ModPaths.Safe(rel)) names.Add(rel);
             }
             return names;
         }
-        static string RunTar(string tar,string[] args,CancellationToken cancel) {
+        /// `look` is called again and again while it runs; what it throws ends tar.
+        static string RunTar(string tar,string[] args,CancellationToken cancel,Action look=null) {
             var psi=new System.Diagnostics.ProcessStartInfo(tar) { UseShellExecute=false, CreateNoWindow=true, RedirectStandardOutput=true, RedirectStandardError=true, StandardOutputEncoding=Install.Utf8, StandardErrorEncoding=Install.Utf8 };
             foreach(string a in args) psi.ArgumentList.Add(a);
             using(var p=System.Diagnostics.Process.Start(psi) ?? throw new IOException("Windows archive tool (tar.exe) could not start.")) {
                 var outTask=p.StandardOutput.ReadToEndAsync();
                 var errTask=p.StandardError.ReadToEndAsync();
+                var since=System.Diagnostics.Stopwatch.StartNew(); long next=0;
                 while(!p.WaitForExit(50)) {
-                    if(cancel.IsCancellationRequested) { try { p.Kill(true); } catch { } cancel.ThrowIfCancellationRequested(); }
+                    try {
+                        cancel.ThrowIfCancellationRequested();
+                        if(look==null || since.ElapsedMilliseconds<next) continue;
+                        // Often while the folder is small, and never most of the time.
+                        long began=since.ElapsedMilliseconds;
+                        try { look(); } catch(IOException) { } catch(UnauthorizedAccessException) { } // a file tar is busy with
+                        next=since.ElapsedMilliseconds+Math.Min(5000,(since.ElapsedMilliseconds-began)*10);
+                    } catch { try { p.Kill(true); p.WaitForExit(5000); } catch { } throw; }
                 }
                 string stdout=outTask.GetAwaiter().GetResult(), stderr=errTask.GetAwaiter().GetResult();
                 if(p.ExitCode!=0) throw new InvalidDataException("Could not unpack "+Path.GetFileName(args[1])+": "+(String.IsNullOrWhiteSpace(stderr) ? "archive format error." : stderr.Trim()));

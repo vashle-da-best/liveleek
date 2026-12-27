@@ -38,6 +38,8 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+mod mod_keys;
+pub mod mod_menu_hub;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod stands;
@@ -70,6 +72,7 @@ pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
 pub use larp_gpu::mips;
 pub use larp_gpu::slotfree;
+pub use larp_gpu::smallwins;
 #[cfg(feature = "diagnostics")]
 pub use larp_gpu::tableslots;
 pub use larp_gpu::rootsize;

@@ -3733,6 +3733,7 @@ fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
+        let _long = crate::framecause::watch(crate::framecause::What::Texture);
         if let Some((place, placement)) = &in_pool {
             let made = match place {
                 crate::poolheap::Where::Placed(pool_heap, offset) => {

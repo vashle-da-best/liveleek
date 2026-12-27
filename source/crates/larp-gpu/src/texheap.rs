@@ -503,6 +503,7 @@ pub(crate) fn texture(
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
+        let _long = crate::framecause::watch(crate::framecause::What::Texture);
         larp_d3d12ma_texture(
             allocator.0,
             host.device.as_raw(),

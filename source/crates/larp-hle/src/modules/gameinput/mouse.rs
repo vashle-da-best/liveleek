@@ -718,7 +718,7 @@ struct Bindings {
     flight: FlightBinds,
 }
 
-fn parse_vk(name: &str) -> Option<u8> {
+pub(super) fn parse_vk(name: &str) -> Option<u8> {
     let s = name.trim().to_ascii_uppercase();
     if s.len() == 1 {
         let b = s.as_bytes()[0];
@@ -3157,6 +3157,18 @@ pub fn handle_window_message(
             if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
+            if crate::mod_menu_hub::is_open() {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc) } != 0 {
+                    let cw = (rc.right - rc.left).max(0) as u32;
+                    let ch = (rc.bottom - rc.top).max(0) as u32;
+                    if crate::mod_menu_hub::handle_mouse_click(x, y, cw, ch) {
+                        return true;
+                    }
+                }
+            }
             if !owns_capture(target) {
                 if super::maps_keys() && set_capture(hwnd, true) {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -3282,7 +3294,10 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
+                // Not Ctrl+F8 and its like, which mods use (Meritline's Ctrl+Shift+F8).
                 } else if wparam == 0x77 /* VK_F8 */
+                    // SAFETY: a plain query of this thread's keys.
+                    && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } >= 0
                     && crate::vehicle::auto_center_hook_active()
                 {
                     let next = crate::vehicle::cycle_auto_center();

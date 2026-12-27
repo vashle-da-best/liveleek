@@ -220,7 +220,7 @@ fn features_room(auto: u64, rr: bool, fg: bool) -> u64 {
 }
 
 fn rr_wanted() -> bool {
-    larp_core::switch::on("LARP_RAY_RECONSTRUCTION")
+    larp_core::switch::on("LARP_RAY_RECONSTRUCTION") && !crate::pathlite::on()
 }
 
 /// `LARP_FRAME_GENERATION` asks for generated pictures (anything but unset,

@@ -182,7 +182,8 @@ namespace Liveleek {
         /// The title folder the runtime uses in the data folder: the id in the game folder's
         /// manifest, 00000000 when that has none (run.rs), and the title's own while no game
         /// folder is chosen yet.
-        string SavesTitle() {
+        string SavesTitle() { return SavesTitle(install,profile); }
+        static string SavesTitle(Install install,Profile profile) {
             try {
                 if(install.GameExe(profile).Length==0) return SaveSearch.Title;
                 return Path.GetFileName(Path.GetDirectoryName(install.SettingsFile(profile)));
@@ -200,12 +201,14 @@ namespace Liveleek {
         /// Play refuses while saves are missing that a copy cut short left in a backup, and while
         /// the folder used in place is not there: the game would start from the beginning in a new,
         /// empty folder.
-        internal void RefuseBrokenSaves() {
-            string used=install.Data(profile);
+        internal void RefuseBrokenSaves() { RefuseBrokenSaves(install,profile); }
+        /// Also asked by --play, which has no window (QuickPlay).
+        internal static void RefuseBrokenSaves(Install install,Profile profile) {
+            string used=install.Data(profile); bool shared=!String.IsNullOrWhiteSpace(profile.DataBeforeUse);
             // Two games on one folder replace each other's saves, and in place the other may be that build's own.
-            if(SavesShared) SaveSearch.RefuseRunning();
-            if(SavesShared && !Directory.Exists(used)) throw new InvalidOperationException("The folder Liveleek uses for saves is not there: "+used+". Connect its drive, or open Game files, Saves from another build, and go back to Liveleek's own folder.");
-            string broken=SaveSearch.CutShort(Path.Combine(used,SavesTitle()));
+            if(shared) SaveSearch.RefuseRunning();
+            if(shared && !Directory.Exists(used)) throw new InvalidOperationException("The folder Liveleek uses for saves is not there: "+used+". Connect its drive, or open Game files, Saves from another build, and go back to Liveleek's own folder.");
+            string broken=SaveSearch.CutShort(Path.Combine(used,SavesTitle(install,profile)));
             if(broken!=null) throw new InvalidOperationException(broken);
         }
 

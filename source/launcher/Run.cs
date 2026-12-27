@@ -24,53 +24,72 @@ namespace Liveleek {
                     var companions=Mods.ActiveCompanions();
                     var handoff=companions.FirstOrDefault(x=>x.Mode=="handoff");
                     if(handoff!=null) {
-                        StartCompanionProcess(handoff.ExePath,false);
-                        activityText="Started "+handoff.Name+" (mod profile prepared for handoff).";
+                        StartCompanion(install,profile,Mods.Active,Mods.Store,handoff,false)?.Dispose();
+                        activityText="Started "+handoff.Name+(handoff.Isolate ? " cleanly (single-player mods isolated)." : " (mod profile prepared for co-op).");
                         message.Text=activityText;
                         return;
                     }
                     var started=new List<Process>();
                     foreach(var comp in companions.Where(x=>x.Mode=="before")) {
-                        var p=StartCompanionProcess(comp.ExePath,true);
+                        var p=StartCompanion(install,profile,Mods.Active,Mods.Store,comp,true);
                         if(p!=null && comp.CloseWithGame) started.Add(p);
                         else p?.Dispose();
                     }
                     if(companions.Any(x=>x.Mode=="before")) System.Threading.Thread.Sleep(1200);
                     companionChildren=started;
                 }
-                StartGame(install.StartInfo(profile),"liveleek-",null);
+                var start=install.StartInfo(profile);
+                if(profile.ModsEnabled && Mods.Active!=null) Mods.Store.Began(Mods.Active);
+                StartGame(start,"liveleek-",null);
                 if(webBackend) webMinimizeRequested=true; else WindowState=FormWindowState.Minimized;
             });
         }
         List<Process> companionChildren;
         internal void LaunchModTool(string id,bool installer) {
-            if(!installer) PrepareMods();
+            // The game has the profile's files open: what changed since waits for the next start.
+            if(!installer && !Mods.GameRuns) PrepareMods();
             var tool=Mods.ResolveTool(id,installer);
             if(installer) {
                 Process.Start(new ProcessStartInfo(tool.ExePath) { WorkingDirectory=Path.GetDirectoryName(tool.ExePath), UseShellExecute=true })?.Dispose();
                 activityText="Opened installer for "+tool.Name+".";
             } else {
-                StartCompanionProcess(tool.ExePath,false)?.Dispose();
+                var app=Mods.ActiveCompanions().FirstOrDefault(x=>x.Id==id) ?? throw new InvalidOperationException(tool.Name+" is not installed as a companion app.");
+                StartCompanion(install,profile,Mods.Active,Mods.Store,app,false)?.Dispose();
                 activityText="Started "+tool.Name+".";
             }
             message.Text=activityText;
         }
-        Process StartCompanionProcess(string exePath,bool skipIfRunning) {
-            if(String.IsNullOrEmpty(exePath) || !File.Exists(exePath)) throw new FileNotFoundException("Companion executable is missing: "+exePath);
-            string procName=Path.GetFileNameWithoutExtension(exePath);
-            if(skipIfRunning && Process.GetProcessesByName(procName).Length>0) return null;
-            var psi=new ProcessStartInfo(exePath) {
-                WorkingDirectory=Path.GetDirectoryName(exePath),
-                UseShellExecute=false
-            };
-            string live=Mods.Store.LiveFor(profile.ModProfile);
-            if(!String.IsNullOrEmpty(live)) psi.EnvironmentVariables["LARP_MOD_PROFILE"]=live;
-            if(!String.IsNullOrEmpty(install.Runtime)) psi.EnvironmentVariables["LIVELEEK_RUNTIME_EXE"]=install.Runtime;
+        /// How a companion app is started, by the window and by --play alike.
+        internal static ProcessStartInfo CompanionStart(Install install,Profile profile,ModProfile active,ModStore store,ModStore.CompanionEntry app) {
+            if(String.IsNullOrEmpty(app.ExePath) || !File.Exists(app.ExePath)) throw new FileNotFoundException("Companion executable is missing: "+app.ExePath);
+            var psi=new ProcessStartInfo(app.ExePath) { WorkingDirectory=Path.GetDirectoryName(app.ExePath), UseShellExecute=false };
+            var env=psi.EnvironmentVariables;
+            // Multiplayer launchers (6MP, Sawgrass, VI:MP, Brokestar) manage their own server-verified
+            // files: menus and scripts of the profile could conflict with them, or get the player kicked.
+            string live=app.Isolate ? null : store.LiveFor(profile.ModProfile);
+            if(String.IsNullOrEmpty(live)) env.Remove("LARP_MOD_PROFILE"); else env["LARP_MOD_PROFILE"]=live;
+            // With a profile the runtime looks in no shared mods folder, and a co-op launcher pointed at
+            // Liveleek (larp-coop) puts its own mod in bin\mods, perhaps only after this start.
+            if(app.Coop && !String.IsNullOrEmpty(live) && (!env.ContainsKey("LARP_MODS_DIR") || String.IsNullOrEmpty(env["LARP_MODS_DIR"]))) env["LARP_MODS_DIR"]=Path.Combine(install.Bin,"mods");
+            if(!String.IsNullOrEmpty(install.Runtime)) env["LIVELEEK_RUNTIME_EXE"]=install.Runtime;
+            string playerName=UsableName(profile);
+            if(profile.ModsEnabled && profile.NameInMods && !String.IsNullOrEmpty(playerName)) {
+                env[NameKey]=playerName;
+                foreach(var pair in ModNames.Environment(active,playerName)) env[pair.Key]=pair.Value;
+            }
             try {
                 string gameExe=install.GameExe(profile);
-                if(!String.IsNullOrEmpty(gameExe)) psi.EnvironmentVariables["LARP_GAME_DIR"]=Path.GetDirectoryName(gameExe);
+                if(!String.IsNullOrEmpty(gameExe)) env["LARP_GAME_DIR"]=Path.GetDirectoryName(gameExe);
             } catch { }
-            return Process.Start(psi);
+            return psi;
+        }
+        internal static Process StartCompanion(Install install,Profile profile,ModProfile active,ModStore store,ModStore.CompanionEntry app,bool skipIfRunning) {
+            var psi=CompanionStart(install,profile,active,store,app);
+            return skipIfRunning && Process.GetProcessesByName(Path.GetFileNameWithoutExtension(app.ExePath)).Length>0 ? null : Process.Start(psi);
+        }
+        /// Closes the apps that go with the game.
+        internal static void CloseCompanions(List<Process> apps) {
+            foreach(var app in apps) { try { if(!app.HasExited) { app.CloseMainWindow(); if(!app.WaitForExit(3000)) app.Kill(); } } catch { } finally { app.Dispose(); } }
         }
         /// A program that the game started can outlive it and hold its output open. Play goes on writing
         /// that down; the benchmark waits this long for it.
@@ -167,7 +186,7 @@ namespace Liveleek {
                     int code=process.ExitCode;
                     closeLog("Liveleek capture: the game's process ended with code "+code+" ("+CrashJudge.Hex(code)+").");
                     var toClose=companionChildren; companionChildren=null;
-                    if(toClose!=null) foreach(var cp in toClose) { try { if(!cp.HasExited) { cp.CloseMainWindow(); if(!cp.WaitForExit(3000)) cp.Kill(); } } catch { } finally { cp.Dispose(); } }
+                    if(toClose!=null) CloseCompanions(toClose);
                     Action judge=CrashEnded(session,code);
                     Action then=ended==null ? null : ended(code);
                     if(!IsDisposed && IsHandleCreated)
@@ -224,6 +243,7 @@ namespace Liveleek {
         }
     }
     internal static class Program {
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern uint SetErrorMode(uint mode);
         [STAThread]
         static int Main(string[] args) {
             try {
@@ -247,6 +267,12 @@ namespace Liveleek {
                 // The runtime also answers the wizard and the setup page before a game start; a copy
                 // that fails here is tried again, and said, at the start of the game.
                 try { install.PlaceCompatRuntime(); } catch(IOException) { } catch(UnauthorizedAccessException) { }
+                if(args.Length==2 && (args[0]=="--self-test" || args[0]=="--classic-self-test" || args[0]=="--web-self-test" || args[0]=="--web-preview" || args[0]=="--fallback-test" || args[0]=="--fallback-window-test" || args[0]=="--full-window-test" || args[0]=="--preview")) {
+                    ViseBridge.SuppressRegistration=true;
+                    // The tests' programs are text files. Windows may show a box for one and wait for someone to
+                    // press OK; so it only answers that the file cannot be started.
+                    SetErrorMode(1);
+                }
                 if(args.Length==2 && args[0]=="--self-test") { Test(install,args[1]); return 0; }
                 string temporary=TemporaryFolder.Ready(install);
                 string zoom=args.FirstOrDefault(x=>x.StartsWith("--zoom=")); int percent;
@@ -263,6 +289,16 @@ namespace Liveleek {
                 if(args.Length==2 && (args[0]=="--fallback-window-test" || args[0]=="--full-window-test")) { FallbackTests.RealWindow(args[1],args[0]=="--full-window-test"); return 0; }
                 if(args.Length==2 && args[0]=="--web-preview") { WebPreview.Write(args[1]); return 0; }
                 var p=install.Load(out string notice);
+                // It writes another program's files: no fault there stops this start.
+                if(!(args.Length>=2 && args[0]=="--preview")) try { ViseBridge.Sync(install,p); } catch(Exception e) when(!(e is OutOfMemoryException)) { }
+                // Direct headless launch used by VISE Manager's PLAY.cmd (and shortcuts): prepares the
+                // active mod profile + dynamic multiplayer names + Liveleek settings and starts larp.exe.
+                // Falls through to open the Liveleek window, with the reason, when it cannot start.
+                if((args.Length==1 || (args.Length==2 && args[1]=="--direct")) && args[0]=="--play") {
+                    if(QuickPlay(install,p,args.Length==2,out string why)) return 0;
+                    notice=TemporaryFolder.With(notice,why);
+                    args=new string[0];
+                }
                 // Asked before anything can write the profile: no profile yet is a first launch (tour).
                 // The installer writes one for the graphics card it found, so a logs folder counts
                 // too: the first start of the game makes it.
@@ -305,11 +341,66 @@ namespace Liveleek {
                 }
                 return 0;
             } catch(Exception error) {
-                if(args.Length>=2 && args[0].StartsWith("--"))
+                if(ErrorToFile(args))
                     File.WriteAllText(args[1]+".error.txt",error.ToString());
                 else MessageBox.Show(error.Message,"Liveleek",MessageBoxButtons.OK,MessageBoxIcon.Error);
                 return 1;
             }
+        }
+        /// The test commands name a file for their report, and an error goes beside it. --play is a player's start.
+        internal static bool ErrorToFile(string[] args) { return args.Length>=2 && args[0].StartsWith("--") && args[0]!="--play"; }
+        /// Headless launch for `Liveleek.exe --play` (invoked by VISE Manager's PLAY.cmd).
+        /// Returns true if the game (or handoff companion) was launched or is already running;
+        /// false when it cannot start, so that the caller opens the Liveleek window. `why` is said there.
+        internal static bool QuickPlay(Install install,Profile p,bool direct,out string why) {
+            why=null;
+            if(Install.RuntimeProcesses.Any(SaveSearch.ProcessNames().Contains))
+                foreach(string name in Install.RuntimeProcesses)
+                foreach(Process existing in Process.GetProcessesByName(name)) {
+                    using(existing) { if(!existing.HasExited) return true; }
+                }
+            var startedBefore=new List<Process>();
+            try {
+                Launcher.RefuseBrokenSaves(install,p);
+                var store=new ModStore(install.Root);
+                ModProfile active=null;
+                if(p.ModsEnabled && !String.IsNullOrEmpty(p.ModProfile)) {
+                    active=store.Profiles().FirstOrDefault(x=>x.Id==p.ModProfile);
+                    if(active!=null) {
+                        if(store.WrongVise(active)) return false; // the window gets the right one (ModManager.Mend)
+                        try { store.Sync(active); }
+                        catch(Exception e) { why="The mod profile "+active.Name+" could not be prepared. "+e.Message; return false; }
+                        ViseBridge.Sync(install,p,store);
+                        string uname=Launcher.UsableName(p);
+                        if(p.NameInMods && uname!=null) store.WriteNames(active,uname);
+                        var plan=store.Make(active);
+                        var handoff=direct ? null : plan.Companions.FirstOrDefault(x=>x.Mode=="handoff");
+                        if(handoff!=null) { Launcher.StartCompanion(install,p,active,store,handoff,false)?.Dispose(); return true; }
+                        foreach(var comp in plan.Companions.Where(x=>x.Mode=="before")) {
+                            var proc=Launcher.StartCompanion(install,p,active,store,comp,true);
+                            if(proc!=null && comp.CloseWithGame) startedBefore.Add(proc);
+                            else proc?.Dispose();
+                        }
+                        if(plan.Companions.Any(x=>x.Mode=="before")) System.Threading.Thread.Sleep(1200);
+                    }
+                }
+                var start=install.StartInfo(p);
+                if(active!=null) store.Began(active);
+                string logPath=Path.Combine(install.Logs(p),"liveleek-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".log");
+                using(var writer=new StreamWriter(new FileStream(logPath,FileMode.CreateNew,FileAccess.Write,FileShare.ReadWrite),new System.Text.UTF8Encoding(false),32*1024))
+                using(var proc=new Process { StartInfo=start }) {
+                    var gate=new object();
+                    proc.OutputDataReceived+=(s,e)=>{ if(e.Data!=null) lock(gate) try { writer.WriteLine(e.Data); } catch(IOException) { } };
+                    proc.ErrorDataReceived+=(s,e)=>{ if(e.Data!=null) lock(gate) try { writer.WriteLine(e.Data); } catch(IOException) { } };
+                    proc.Start();
+                    proc.BeginOutputReadLine(); proc.BeginErrorReadLine();
+                    proc.WaitForExit();
+                }
+                return true;
+            } catch(Exception e) when(!(e is OutOfMemoryException)) {
+                // Blocked by virus protection, or it asks for administrator rights: the window says so.
+                why="The game could not be started. "+e.Message; return false;
+            } finally { Launcher.CloseCompanions(startedBefore); }
         }
         // The launcher's window is Microsoft Edge WebView2 (Photino); .NET is bundled and the
         // runtime's VC++ DLLs ship in bin/, so WebView2 is the one thing a PC may lack (the

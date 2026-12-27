@@ -505,20 +505,28 @@ pub(in crate::pipeline) fn defers(p: &Arc<Pending>) -> bool {
     matches!(mode, Mode::Used | Mode::UsedOnly)
 }
 
+/// An ask for a pipeline not made yet, from [`ask_began`] on: timed for the
+/// long frames' line until it is over (`crate::framecause`).
+pub(in crate::pipeline) struct Ask {
+    early: Option<Instant>,
+    _wait: crate::framecause::Watch,
+}
+
 /// At a draw's or dispatch's ask (`super::ready`): if `p` is a deferred one
 /// not made yet, when the ask began. (Its making goes as any first ask's:
 /// the urgent threads under `LARP_FIRST_DRAW=verify`, else this thread.)
-pub(in crate::pipeline) fn ask_began(p: &Pending) -> Option<Instant> {
+pub(in crate::pipeline) fn ask_began(p: &Pending) -> Ask {
+    let _wait = crate::framecause::watch(crate::framecause::What::PipelineWait);
     if p.deferred.load(Relaxed) && mode() != Mode::Report && p.asked.load(Relaxed) == u64::MAX {
         // Drawn now: its siblings move up the queue at their classing.
         note_drawn(p);
     }
-    (p.deferred.load(Relaxed) && !p.made_is_some()).then(Instant::now)
+    Ask { early: (p.deferred.load(Relaxed) && !p.made_is_some()).then(Instant::now), _wait }
 }
 
 /// The ask that [`ask_began`] timed is over.
-pub(in crate::pipeline) fn ask_ended(began: Option<Instant>) {
-    let Some(began) = began else { return };
+pub(in crate::pipeline) fn ask_ended(ask: Ask) {
+    let Some(began) = ask.early else { return };
     let us = began.elapsed().as_micros() as u64;
     let ph = phase() as usize;
     ASKED_EARLY[ph].fetch_add(1, Relaxed);

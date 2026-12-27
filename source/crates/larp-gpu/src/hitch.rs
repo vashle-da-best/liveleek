@@ -226,7 +226,7 @@ fn is_hitch(ms: f64, usual: f64) -> bool {
 
 /// The time of a frame at 30 a second.
 const SMOOTH_MS: f64 = 33.4; // 30 a second exactly is 33.33
-const FELT_MS: f64 = 50.0;
+pub(crate) const FELT_MS: f64 = 50.0;
 /// The shortest longest frame that is said with what it held.
 const TOLD_MS: f64 = 90.0;
 
@@ -321,19 +321,30 @@ fn count_frame(now: Instant) {
     let used = crate::cardmem::last_used();
     let mut all = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((began, card_then, used_then)) = all.begun.replace((now, card, used)) {
+        let took = now.saturating_duration_since(began);
+        let ms = took.as_secs_f64() * 1e3;
         all.frame(Longest {
-            ms: now.saturating_duration_since(began).as_secs_f64() * 1e3,
+            ms,
             stay,
             execute,
             card: [0, 1].map(|i| card[i].saturating_sub(card_then[i])),
             used: used as i64 - used_then as i64,
         });
+        drop(all);
+        if crate::smallwins::on(crate::smallwins::Win::FrameCause) {
+            let frame = crate::framecause::Frame {
+                took,
+                stay: stay.map(|(place, us)| (crate::submitzones::name(place), Duration::from_micros(us))),
+                execute: execute.map(|(us, lists)| (Duration::from_micros(us), lists)),
+            };
+            crate::framecause::frame(now, &frame, ms > FELT_MS);
+        }
     }
 }
 
 /// At a title frame's begin.
 pub(crate) fn frame_begun() {
-    let line = crate::cpuline::on();
+    let line = crate::cpuline::on() || crate::smallwins::on(crate::smallwins::Win::FrameCause);
     if !line && !on() {
         return;
     }

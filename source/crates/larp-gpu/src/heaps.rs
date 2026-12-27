@@ -535,7 +535,10 @@ fn create(device: &ID3D12Device, kind: Kind, attempt: Option<u64>) -> Option<(ID
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = {
+        let _long = crate::framecause::watch(crate::framecause::What::Heap);
+        unsafe { device.CreateHeap(&desc, &mut heap) }
+    };
     let Some(heap) = made.as_ref().ok().and(heap) else {
         let error = made.err().map(|e| e.code());
         if let Some(attempt) = attempt {
@@ -1164,7 +1167,10 @@ fn place(
     let Some((heap, number, at)) = take(device, kind, len, may_make) else { return Existing::NoRoom };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = {
+        let _long = crate::framecause::watch(crate::framecause::What::PlacedBuffer);
+        unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) }
+    };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         give(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();

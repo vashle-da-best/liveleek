@@ -142,7 +142,8 @@ pub(crate) struct Shadow {
     /// CPU-side mirror of the bytes last queued to the card for a dynamically
     /// updated `bufobj` shadow (`uploaded.is_some()`), lazily allocated on its
     /// first `Upload::Written` so static buffer objects pay zero RAM. Accessed
-    /// only under `OWNED_SENDS` so updates stay strictly serialized with sends.
+    /// only under `OWNED_SENDS` so updates stay strictly serialized with sends;
+    /// with the uploads apart (`owned_upload_changes`) its own lock does that.
     bufobj_mirror: Mutex<Option<Vec<u8>>>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
@@ -5189,6 +5190,21 @@ pub(crate) enum OwnedSpans {
 }
 
 impl OwnedSpans {
+    /// The spans `[a, b)` one after the other in upload memory from `offset`.
+    fn packed(spans: &[(usize, usize)], offset: u64) -> OwnedSpans {
+        if let &[(a, b)] = spans {
+            return OwnedSpans::Single { at: a as u64, offset, len: (b - a) as u64 };
+        }
+        let mut parts = Vec::with_capacity(spans.len());
+        let mut off = offset;
+        for &(a, b) in spans {
+            let n = (b - a) as u64;
+            parts.push((a as u64, off, n));
+            off += n;
+        }
+        OwnedSpans::Parts(parts)
+    }
+
     pub(crate) fn copy_count(&self) -> usize {
         match self {
             OwnedSpans::Single { .. } => 1,
@@ -5287,16 +5303,27 @@ fn bufobj_dirty_spans(prev: &[u8], cur: &[u8], out: &mut Vec<(usize, usize)>) {
     while pos < len {
         let end = (pos + BUFOBJ_DIFF_BLOCK).min(len);
         if prev[pos..end] != cur[pos..end] {
-            if let Some(last) = out.last_mut()
-                && pos <= last.1 + BUFOBJ_DIFF_BLOCK
-            {
-                last.1 = end;
-            } else {
-                out.push((pos, end));
-            }
+            dirty_block(out, pos, end);
         }
         pos = end;
     }
+    collapse_dirty(out, len);
+}
+
+/// The block `[pos, end)` differs, the blocks before it seen already: joined
+/// to the last span if at most one block lies between.
+fn dirty_block(out: &mut Vec<(usize, usize)>, pos: usize, end: usize) {
+    if let Some(last) = out.last_mut()
+        && pos <= last.1 + BUFOBJ_DIFF_BLOCK
+    {
+        last.1 = end;
+    } else {
+        out.push((pos, end));
+    }
+}
+
+/// One span over all if they are many or most of the `len` bytes.
+fn collapse_dirty(out: &mut Vec<(usize, usize)>, len: usize) {
     if out.len() > 1 {
         let dirty_bytes: usize = out.iter().map(|&(a, b)| b - a).sum();
         if out.len() > BUFOBJ_MAX_SPANS || dirty_bytes.saturating_mul(4) >= len.saturating_mul(3) {
@@ -5306,6 +5333,51 @@ fn bufobj_dirty_spans(prev: &[u8], cur: &[u8], out: &mut Vec<(usize, usize)>) {
             out.push((first, last));
         }
     }
+}
+
+/// Bytes read and compared at a time by [`read_changes`]: they stay in the
+/// first-level cache from the read to the compare.
+const BUFOBJ_WALK: usize = 16 << 10;
+
+/// The walk's memory, on 64 bytes.
+#[repr(align(64))]
+struct WalkBytes([u8; BUFOBJ_WALK]);
+
+/// Brings `mirror` to the bytes `read` gives (`read(at, into)`: those from
+/// `at` on; false if they cannot be read) and leaves in `out` the spans that
+/// changed, as [`bufobj_dirty_spans`] of the bytes before and after would.
+/// Each byte is read once, compared and kept from that one read, since the
+/// title may be writing: what `mirror` has in the spans is what goes up.
+/// False at the first bytes that cannot be read; `mirror` is then part old,
+/// part new.
+fn read_changes(
+    mirror: &mut [u8],
+    walk: &mut WalkBytes,
+    out: &mut Vec<(usize, usize)>,
+    mut read: impl FnMut(usize, &mut [u8]) -> bool,
+) -> bool {
+    out.clear();
+    let len = mirror.len();
+    let mut at = 0;
+    while at < len {
+        let n = BUFOBJ_WALK.min(len - at);
+        let (now, had) = (&mut walk.0[..n], &mut mirror[at..at + n]);
+        if !read(at, now) {
+            return false;
+        }
+        if *now != *had {
+            for (i, (now, had)) in now.chunks(BUFOBJ_DIFF_BLOCK).zip(had.chunks_mut(BUFOBJ_DIFF_BLOCK)).enumerate() {
+                if now != had {
+                    had.copy_from_slice(now);
+                    let pos = at + i * BUFOBJ_DIFF_BLOCK;
+                    dirty_block(out, pos, pos + now.len());
+                }
+            }
+        }
+        at += n;
+    }
+    collapse_dirty(out, len);
+    true
 }
 
 /// The uploads waiting, and the upload memory they are cut from.
@@ -5385,14 +5457,29 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    // (Held to the end: until the upload is queued.)
+    let mut left_class = None;
     if matches!(why, Upload::Written)
         && let Some(object) = &shadow.uploaded
     {
         if object.in_class() && (BUFOBJ_DIFF_MIN..=BUFOBJ_DIFF_MAX).contains(&shadow.len) {
-            owned_upload_bufobj_written(shadow, object);
+            use crate::smallwins::{Count, Win, count, on};
+            let began = crate::cpuline::on().then(std::time::Instant::now);
+            let (apart, one_walk) = (on(Win::UploadsApart), on(Win::UploadOneWalk));
+            let waited = if apart || one_walk {
+                owned_upload_changes(shadow, object, apart, one_walk)
+            } else {
+                owned_upload_bufobj_written(shadow, object)
+            };
+            if let Some(began) = began {
+                count(Count::Uploads, 1);
+                count(Count::UploadBytes, shadow.len);
+                count(Count::UploadNs, began.elapsed().as_nanos() as u64);
+                count(Count::UploadWaitNs, waited);
+            }
             return;
         }
-        clear_bufobj_mirror(shadow);
+        left_class = whole_upload_begins(&shadow.bufobj_mirror, crate::smallwins::on(crate::smallwins::Win::UploadsApart));
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
@@ -5400,6 +5487,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
+                drop(left_class);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -5419,6 +5507,19 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     }
 }
 
+/// An object that left the class goes up whole: its mirror is let go. With the
+/// uploads `apart` ([`owned_upload_changes`]) the mirror's lock comes back
+/// held, for the caller to keep until its upload is queued: one of the other
+/// kind, whose thread found the object in the class still, could else read
+/// before this one and be queued behind it, with older bytes. Without
+/// `apart`, [`OWNED_SENDS`] keeps that order alone, and is taken before the
+/// mirror's lock: nothing is held.
+fn whole_upload_begins(mirror: &Mutex<Option<Vec<u8>>>, apart: bool) -> Option<std::sync::MutexGuard<'_, Option<Vec<u8>>>> {
+    let mut held = mirror.lock().unwrap_or_else(|e| e.into_inner());
+    drop_mirror(&mut held);
+    apart.then_some(held)
+}
+
 /// Incremental upload for a GPU-read-only `bufobj` shadow on `Upload::Written`.
 ///
 /// The first `Upload::Written` after `Upload::First` uploads the full buffer
@@ -5429,15 +5530,18 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 /// `OWNED_SENDS` push happen under the same `OWNED_SENDS` lock section, so
 /// concurrent uploads remain strictly ordered. Any read or staging failure
 /// clears the mirror so the next upload falls back to a full resync.
-fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) {
+///
+/// Returns the nanoseconds it waited for the lock ([`owned_sends_lock`]).
+fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) -> u64 {
     thread_local! {
         static DIFF_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> =
             const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
     let len = shadow.len as usize;
     let mut made: Option<crate::staging::Made> = None;
+    let mut waited = 0;
     loop {
-        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sends = owned_sends_lock(&mut waited);
         let outcome = DIFF_SCRATCH.with(|cell| {
             let (cur, spans) = &mut *cell.borrow_mut();
             cur.resize(len, 0);
@@ -5495,18 +5599,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
             } else {
                 into.fill(0);
             }
-            let owned_spans = if spans.len() == 1 {
-                OwnedSpans::Single { at: spans[0].0 as u64, offset, len: dirty_len as u64 }
-            } else {
-                let mut parts = Vec::with_capacity(spans.len());
-                let mut off = offset;
-                for &(a, b) in spans.iter() {
-                    let n = (b - a) as u64;
-                    parts.push((a as u64, off, n));
-                    off += n;
-                }
-                OwnedSpans::Parts(parts)
-            };
+            let owned_spans = OwnedSpans::packed(spans, offset);
             crate::bufobj::sent_partial(object, cur, dirty_len as u64);
             sends.sends.push(OwnedSend {
                 copy: shadow.clone(),
@@ -5525,7 +5618,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
             Ok(_) => {
                 drop(sends);
                 drop(made);
-                return;
+                return waited;
             }
             Err(want) => {
                 drop(sends);
@@ -5535,11 +5628,197 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                     None => {
                         clear_bufobj_mirror(shadow);
                         no_upload(shadow);
-                        return;
+                        return waited;
                     }
                 }
             }
         }
+    }
+}
+
+/// [`OWNED_SENDS`], the wait for it added to `waited` (nanoseconds; timed
+/// only where another thread has it).
+fn owned_sends_lock(waited: &mut u64) -> std::sync::MutexGuard<'static, Sends> {
+    use std::sync::TryLockError;
+    match OWNED_SENDS.try_lock() {
+        Ok(sends) => sends,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let began = std::time::Instant::now();
+            let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            *waited += began.elapsed().as_nanos() as u64;
+            sends
+        }
+    }
+}
+
+/// [`owned_upload_bufobj_written`] with either or both of two savings, the
+/// same bytes going up (`crate::smallwins`).
+///
+/// `apart` (`Win::UploadsApart`): title memory is read and compared under the
+/// object's own lock, its mirror's, which is held until the upload is queued;
+/// [`OWNED_SENDS`], which every upload of any buffer and the submission wait
+/// for, is held for the cut and for the push alone. What that keeps:
+/// - Two uploads of one object are queued in the order they read: both hold
+///   the mirror from the read to the push. A close outside this way
+///   ([`owned_upload`], an object that left the class) holds it as long
+///   ([`whole_upload_begins`]).
+/// - The first upload of a copy ([`first_sends`]) holds [`OWNED_SENDS`] from
+///   before the copy can be found until it is queued. With no mirror yet the
+///   lock is taken once and let go before the read, so the read comes after
+///   that upload; a mirror is only there after an upload that did so.
+/// - A close has its upload queued when it returns, and a submission that
+///   takes the queue after that has it.
+/// - A piece cut and not yet pushed keeps its arena (`crate::staging`: it
+///   waits until a submission takes it), and only this thread writes it.
+///
+/// So the mirror's lock comes before [`OWNED_SENDS`] here, and after it
+/// without `apart`: which of the two holds is the same for the whole run.
+///
+/// `one_walk` (`Win::UploadOneWalk`): the bytes are read and compared piece by
+/// piece ([`read_changes`]), not read whole into memory of their own, compared
+/// whole and compared again block by block.
+fn owned_upload_changes(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>, apart: bool, one_walk: bool) -> u64 {
+    struct Scratch {
+        walk: Box<WalkBytes>,
+        whole: Vec<u8>,
+        spans: Vec<(usize, usize)>,
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch {
+            walk: Box::new(WalkBytes([0; BUFOBJ_WALK])),
+            whole: Vec::new(),
+            spans: Vec::new(),
+        });
+    }
+    let len = shadow.len as usize;
+    let title = |at: usize, into: &mut [u8]| crate::host::read_title((shadow.start as usize + at) as *const u8, into);
+    let mut made: Option<crate::staging::Made> = None;
+    let mut waited = 0;
+    loop {
+        // (Held through the loop's body without `apart`.)
+        let mut all = (!apart).then(|| owned_sends_lock(&mut waited));
+        let mut mirror = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
+        if mirror.as_ref().is_some_and(|m| m.len() != len) {
+            drop_mirror(&mut mirror);
+        }
+        if apart && mirror.is_none() {
+            drop(owned_sends_lock(&mut waited));
+        }
+        // (`Err`: the upload memory wanted, or none if the host made none.)
+        let queued: Result<(), Option<crate::staging::Want>> = SCRATCH.with(|cell| {
+            let Scratch { walk, whole, spans } = &mut *cell.borrow_mut();
+            let had = mirror.is_some();
+            // Where the bytes to send are: the mirror, or without one `whole`.
+            let readable = match mirror.as_deref_mut() {
+                Some(m) if one_walk => read_changes(m, walk, spans, title),
+                Some(m) => {
+                    room_for(whole, len);
+                    let readable = title(0, whole);
+                    if readable {
+                        bufobj_dirty_spans(m, whole, spans);
+                        for &(a, b) in spans.iter() {
+                            m[a..b].copy_from_slice(&whole[a..b]);
+                        }
+                    }
+                    readable
+                }
+                // Read straight into the new mirror, if there is room for one.
+                None if try_reserve_bufobj_mirror_bytes(len as u64) => title(0, mirror.insert(vec![0; len])),
+                None => {
+                    room_for(whole, len);
+                    title(0, whole)
+                }
+            };
+            if !readable {
+                // Zeros, as a page not readable reads, and the next one whole.
+                drop_mirror(&mut mirror);
+                whole.clear();
+                whole.resize(len, 0);
+            }
+            if !readable || !had {
+                spans.clear();
+                spans.push((0, len));
+            }
+            let bytes: &[u8] = mirror.as_deref().unwrap_or(whole);
+            let dirty: usize = spans.iter().map(|&(a, b)| b - a).sum();
+            if dirty > 0 {
+                let piece = loop {
+                    let mut cutting = all.take().unwrap_or_else(|| owned_sends_lock(&mut waited));
+                    let want = match cutting.staging.cut_from(dirty as u64, &mut made) {
+                        Ok(piece) => {
+                            all = (!apart).then_some(cutting);
+                            break piece;
+                        }
+                        Err(want) => want,
+                    };
+                    drop(cutting);
+                    if !apart {
+                        return Err(Some(want));
+                    }
+                    // Made with the object's own lock held alone, which only
+                    // its closes wait for: the spans found stay good.
+                    drop(made.take());
+                    made = Some(want.make().ok_or(None)?);
+                };
+                let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                // SAFETY: mapped upload memory of `dirty` bytes at least, this piece's alone.
+                let into = unsafe { std::slice::from_raw_parts_mut(data, dirty) };
+                let mut to = 0;
+                for &(a, b) in spans.iter() {
+                    into[to..to + (b - a)].copy_from_slice(&bytes[a..b]);
+                    to += b - a;
+                }
+                let send = OwnedSend { copy: shadow.clone(), upload, spans: OwnedSpans::packed(spans, offset), arena };
+                // (Told before a submission can take it, as in the other way.)
+                crate::bufobj::sent_partial(object, bytes, dirty as u64);
+                let mut sends = all.take().unwrap_or_else(|| owned_sends_lock(&mut waited));
+                sends.sends.push(send);
+                OWNED_WAITING.store(true, Ordering::Release);
+            } else {
+                crate::bufobj::sent_partial(object, bytes, 0);
+            }
+            // (Memory for a large object is not kept for small ones.)
+            if whole.capacity() > (1 << 20) && len.saturating_mul(4) < whole.capacity() {
+                *whole = Vec::new();
+            }
+            Ok(())
+        });
+        let Err(want) = queued else {
+            drop(mirror);
+            drop(made);
+            return waited;
+        };
+        // Upload memory must be made first, with no lock held (or could not
+        // be made). The mirror has bytes that were not sent: without it all
+        // go up next time.
+        drop_mirror(&mut mirror);
+        drop(mirror);
+        drop(all);
+        drop(made.take());
+        match want.and_then(crate::staging::Want::make) {
+            Some(m) => made = Some(m),
+            None => {
+                no_upload(shadow);
+                return waited;
+            }
+        }
+    }
+}
+
+/// `whole` made `len` bytes long, whatever they are. Without room it is made
+/// anew: a vector that grows copies what it has first.
+fn room_for(whole: &mut Vec<u8>, len: usize) {
+    if whole.capacity() < len {
+        *whole = vec![0; len];
+    }
+    whole.resize(len, 0);
+}
+
+/// The mirror under its lock let go, with its share of the budget.
+fn drop_mirror(mirror: &mut Option<Vec<u8>>) {
+    if let Some(old) = mirror.take() {
+        release_bufobj_mirror_bytes(old.len() as u64);
     }
 }
 
@@ -7768,7 +8047,9 @@ mod buffer_index_tests {
 
 #[cfg(test)]
 mod bufobj_diff_tests {
-    use super::{BUFOBJ_DIFF_BLOCK, BUFOBJ_MAX_SPANS, bufobj_dirty_spans, try_reserve_mirror_in};
+    use super::{
+        BUFOBJ_DIFF_BLOCK, BUFOBJ_MAX_SPANS, BUFOBJ_WALK, WalkBytes, bufobj_dirty_spans, read_changes, try_reserve_mirror_in,
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
@@ -7845,6 +8126,158 @@ mod bufobj_diff_tests {
         let mut rebuilt = prev;
         apply_spans(&mut rebuilt, &cur, &spans);
         assert_eq!(rebuilt, cur);
+    }
+
+    /// The one walk against the two passes, on the title's bytes at random:
+    /// the same spans, the mirror brought to the bytes, and what goes up out
+    /// of the mirror brings a copy of the old bytes to the new ones.
+    #[test]
+    fn the_one_walk_finds_the_same_spans_and_brings_the_mirror_to_the_bytes() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let mut walk = Box::new(WalkBytes([0; BUFOBJ_WALK]));
+        let (mut old_way, mut new_way) = (Vec::new(), Vec::new());
+        for case in 0..600 {
+            let len = 1 + next() % (5 * BUFOBJ_WALK);
+            let prev: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut cur = prev.clone();
+            for _ in 0..next() % 50 {
+                let at = next() % len;
+                // Also over the border of two pieces of the walk.
+                let at = if next() % 4 == 0 { (at.max(1).next_multiple_of(BUFOBJ_WALK) - 1).min(len - 1) } else { at };
+                let n = (1 + next() % 700).min(len - at);
+                cur[at..at + n].iter_mut().for_each(|b| *b ^= next() as u8);
+            }
+            let mut mirror = prev.clone();
+            let mut read = 0;
+            assert!(read_changes(&mut mirror, &mut walk, &mut new_way, |at, into| {
+                assert_eq!(at, read, "each byte once, in order");
+                read += into.len();
+                into.copy_from_slice(&cur[at..at + into.len()]);
+                true
+            }));
+            assert_eq!(read, len);
+            bufobj_dirty_spans(&prev, &cur, &mut old_way);
+            assert_eq!(new_way, old_way, "case {case}");
+            assert!(mirror == cur, "case {case}");
+            let mut copy = prev;
+            apply_spans(&mut copy, &mirror, &new_way);
+            assert!(copy == cur, "case {case}");
+        }
+    }
+
+    /// An upload of a whole object that left the class keeps the others of the
+    /// object out until it is queued, and only where they go by this lock.
+    #[test]
+    fn a_whole_upload_holds_the_mirror_only_with_the_uploads_apart() {
+        let mirror = std::sync::Mutex::new(None);
+        let held = super::whole_upload_begins(&mirror, true);
+        assert!(held.as_ref().is_some_and(|m| m.is_none()) && mirror.try_lock().is_err());
+        drop(held);
+        assert!(super::whole_upload_begins(&mirror, false).is_none());
+        assert!(mirror.try_lock().is_ok());
+    }
+
+    #[test]
+    fn a_walk_over_bytes_that_cannot_be_read_says_so() {
+        let mut walk = Box::new(WalkBytes([0; BUFOBJ_WALK]));
+        let mut mirror = vec![1; 3 * BUFOBJ_WALK];
+        let mut asked = 0;
+        assert!(!read_changes(&mut mirror, &mut walk, &mut Vec::new(), |at, _| {
+            asked += 1;
+            at < BUFOBJ_WALK
+        }));
+        assert_eq!(asked, 2);
+    }
+
+    /// The order the uploads apart keep, on a buffer of the test's: threads
+    /// change it and close it, reading, comparing and queueing under the
+    /// object's lock, the queue's own lock held for the push alone. Played in
+    /// the queue's order the uploads give the buffer's last bytes.
+    #[test]
+    fn uploads_read_apart_are_queued_in_the_order_they_read() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicU8;
+        const LEN: usize = 3 * BUFOBJ_WALK;
+        let title: Vec<AtomicU8> = (0..LEN).map(|_| AtomicU8::new(0)).collect();
+        let mirror = Mutex::new(vec![0u8; LEN]);
+        let queue: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for thread in 0..4usize {
+                let (title, mirror, queue) = (&title, &mirror, &queue);
+                s.spawn(move || {
+                    let mut walk = Box::new(WalkBytes([0; BUFOBJ_WALK]));
+                    let mut spans = Vec::new();
+                    for turn in 0..150usize {
+                        // (Written by all of them, at places all of them write.)
+                        for i in 0..20 {
+                            title[(turn * 977 + i * 3001) % LEN].store((turn * 4 + thread) as u8, Ordering::Relaxed);
+                        }
+                        let mut mirror = mirror.lock().unwrap();
+                        assert!(read_changes(&mut mirror, &mut walk, &mut spans, |at, into| {
+                            into.iter_mut().zip(&title[at..]).for_each(|(b, t)| *b = t.load(Ordering::Relaxed));
+                            true
+                        }));
+                        let sends: Vec<_> = spans.iter().map(|&(a, b)| (a, mirror[a..b].to_vec())).collect();
+                        queue.lock().unwrap().extend(sends);
+                    }
+                });
+            }
+        });
+        let mut copy = vec![0u8; LEN];
+        for (at, bytes) in queue.into_inner().unwrap() {
+            copy[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        let last: Vec<u8> = title.iter().map(|b| b.load(Ordering::Relaxed)).collect();
+        assert!(copy == last);
+    }
+
+    /// Prints what a close costs both ways, processor alone. Run in release:
+    /// `cargo test --release -p larp-gpu --lib benchmark_the_walk -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn benchmark_the_walk_of_a_closed_buffer() {
+        for len in [16 << 10, 128 << 10, 1 << 20, 4 << 20] {
+            let objects = ((32 << 20) / len).max(2);
+            let title: Vec<Vec<u8>> = (0..objects).map(|i| (0..len).map(|j| (i * 7 + j * 31) as u8).collect()).collect();
+            for changed in [0, 1, 20] {
+                let mut mirrors = title.clone();
+                let (mut walk, mut whole, mut spans) = (Box::new(WalkBytes([0; BUFOBJ_WALK])), Vec::new(), Vec::new());
+                let mut best = [f64::MAX; 2];
+                for _ in 0..7 {
+                    for (way, best) in best.iter_mut().enumerate() {
+                        for m in &mut mirrors {
+                            for i in 0..changed {
+                                m[i * len / 20] ^= 1;
+                            }
+                        }
+                        let began = std::time::Instant::now();
+                        for (now, had) in title.iter().zip(&mut mirrors) {
+                            if way == 0 {
+                                whole.resize(len, 0);
+                                whole.copy_from_slice(now);
+                                bufobj_dirty_spans(had, &whole, &mut spans);
+                                for &(a, b) in &spans {
+                                    had[a..b].copy_from_slice(&whole[a..b]);
+                                }
+                            } else {
+                                read_changes(had, &mut walk, &mut spans, |at, into| {
+                                    into.copy_from_slice(&now[at..at + into.len()]);
+                                    true
+                                });
+                            }
+                        }
+                        *best = best.min(began.elapsed().as_secs_f64() * 1e6 / objects as f64);
+                    }
+                }
+                println!("{:>5} KB, {changed:>2} blocks changed: {:.2} us in two passes, {:.2} us in one walk", len >> 10, best[0], best[1]);
+            }
+        }
     }
 
     #[test]

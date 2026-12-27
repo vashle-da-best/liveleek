@@ -41,6 +41,31 @@ With adaptive texture pressure enabled, Liveleek can temporarily lower streaming
 - A cold cache or a driver change can trigger shader and pipeline work. Check **Activity** and leave the cache in place between launches. For a bug report, include the build number, GPU and driver, profile, RT/upscaler/FG settings, and a log from the affected session. Remove private paths or account details before sharing.
 - For a baseline on older RTX cards, try Series S at 1080p, automatic budgets and frame generation off. If a long session slows down, save the log with the time when the drop started. Release notes list the current memory and verification limits.
 
+## If Windows Defender removes Liveleek
+
+Liveleek is not signed, and every update is a program Windows has not seen before. Defender sometimes takes that for a virus and moves `Liveleek.exe` or `bin\larp.exe` to quarantine, usually right after an update. Liveleek then does not open, or says a file is missing.
+
+**Stop it happening: exclude the Liveleek folder**
+
+1. Open **Windows Security** from the Start menu and select **Virus & threat protection**.
+2. Under **Virus & threat protection settings**, select **Manage settings**.
+3. Scroll down to **Exclusions** and select **Add or remove exclusions**.
+4. Select **Add an exclusion → Folder** and choose your Liveleek folder, the one with `Liveleek.exe` in it.
+
+Choose only that folder, never a whole drive or your Downloads folder, and leave Defender switched on. If you move Liveleek, remove the old exclusion and add the new folder.
+
+**Get a removed file back**
+
+1. In **Windows Security → Virus & threat protection**, select **Protection history**.
+2. Open the entry and check that the file it names is inside your Liveleek folder and that you got Liveleek from its own GitHub releases page.
+3. Select **Actions → Restore**. Add the exclusion as well, or it can be removed again.
+
+If the entry cannot be restored, run **Install-Liveleek.exe** from the latest release and point it at your install. It puts missing files back and keeps your settings, saves and caches.
+
+**What this means for mods.** Defender no longer checks anything in an excluded folder, and that includes the mods Liveleek downloads into it. Only install mods you trust. To check one yourself, right-click its download outside the Liveleek folder and select **Scan with Microsoft Defender**. If Defender names a mod's file and not one of Liveleek's own, don't restore it until its author has confirmed the file is theirs.
+
+Another antivirus program has its own list of exclusions or exceptions. Windows Security's list does not apply to it.
+
 ## Crashes
 
 If the game crashes, the launcher opens a window that says why as far as it can tell. It offers a small log with user names and private paths removed. You can copy it, open a report on GitHub with it, or close the window. Nothing is sent by itself.

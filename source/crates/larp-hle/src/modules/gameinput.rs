@@ -539,6 +539,11 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
+/// The virtual key of a name as `controls.ini` has it.
+pub(crate) fn key_code(name: &str) -> Option<u8> {
+    mouse::parse_vk(name)
+}
+
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
 /// press shows the next size or hides the panel.
 /// The title is not given the key.
@@ -1051,7 +1056,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (mut pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -1071,13 +1076,26 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let keys = perf_key(keys);
+        let mut keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
+        // The box with Kerosene's and VISE's menus: the shoulder buttons are its own while it shows.
+        let taken = crate::mod_menu_hub::poll(buttons, LEFT_SHOULDER | RIGHT_SHOULDER, blocked);
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= !taken;
+        }
+        if crate::mod_menu_hub::is_active() {
+            // F4, and with the box open Tab (Ctrl+Tab switches; alone it would open the weapon wheel).
+            let open = crate::mod_menu_hub::is_open();
+            keys.retain(|k| k.virtual_key != 0x73 && !(open && k.virtual_key == 0x09));
+        }
+        if let Some(key) = crate::mod_keys::taken(|vk| keys.iter().any(|k| k.virtual_key == vk)) {
+            keys.retain(|k| k.virtual_key != key);
+        }
         if !blocked {
-            let a_held = pads.iter().flatten().any(|p| p.buttons & A != 0);
-            larp_gpu::overlay::warmup::notify_continue_pressed(a_held);
+            larp_gpu::overlay::warmup::notify_continue_pressed(buttons & A != 0);
         }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();

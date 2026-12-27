@@ -349,6 +349,7 @@ namespace Liveleek {
             while(main.Controls.Count>0) main.Controls[0].Dispose();
             main.Padding=name=="Play"?Padding.Empty:new Padding(Px(28),Px(22),Px(28),Px(18));
             Control body;
+            if(name=="Play" || name=="Mods") Mods.Mend();
             switch(name) {
                 case "Settings": body=Settings(); break;
                 case "Setup": body=Setup(); break;

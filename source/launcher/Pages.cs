@@ -132,7 +132,16 @@ namespace Liveleek {
             PathRow(t,"NVIDIA DLLs",profile.Dlss,v=>profile.Dlss=v);
             PathRow(t,"AMD FSR DLLs",profile.Fsr,v=>profile.Fsr=v);
             PathRow(t,"Controls INI",profile.Controls,v=>profile.Controls=v,true);
+            DefenderRow(t);
             return Page("Game files","Relative paths follow Liveleek when you move it. A blank pipeline path follows the shader cache.",Scrolling(t));
+        }
+        /// What to do about Windows Defender taking Liveleek's own files: said here because the way is in
+        /// Windows Security, which the launcher neither opens nor changes. The long form is in
+        /// docs/liveleek-launcher.md, "If Windows Defender removes Liveleek".
+        internal const string DefenderAdvice="Liveleek is not signed, so Windows Defender can remove its files after an update. To prevent that, open Windows Security > Virus & threat protection > Manage settings > Add or remove exclusions, and add this Liveleek folder only. Defender then no longer checks the mods in it either. To get a file back, use Protection history > Restore.";
+        void DefenderRow(TableLayoutPanel t) {
+            WideRow(t,"Windows Defender",Label(DefenderAdvice,9.25f,false,Theme.Muted),
+                Action("Copy folder",()=>Apply(()=>{ CrashClipboard(install.Root); message.Text="Liveleek folder copied"; })));
         }
         /// The data folder the box on Game files shows (SavesChanged).
         string filesData;

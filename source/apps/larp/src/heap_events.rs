@@ -7,11 +7,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
 use larp_hle::heapfeed::{self, Event};
+use larp_hle::smallwins::{self, Win};
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -187,6 +188,8 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
     if !heapfeed::on() {
         return original(address, len);
     }
+    smallwins::count(smallwins::Count::WriteBacks, 1);
+    smallwins::count(smallwins::Count::WriteBackBytes, len as u64);
     if let Some((t, image)) = TABLE.get() {
         if len > 0 {
             heapfeed::written(address, len, Event::WriteBack);
@@ -200,7 +203,38 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
+    // (Asked again: a feed that ended meanwhile leaves the title its own.)
+    if WRITE_BACK_SKIPPED.load(Ordering::Relaxed) && heapfeed::on() {
+        smallwins::count(smallwins::Count::WriteBacksSkipped, 1);
+        return write_back_result(address, len);
+    }
     original(address, len)
+}
+
+/// Whether [`written_back`] leaves the title's loop out while the feed is on
+/// ([`Win::SkipWriteBack`]).
+///
+/// The loop pushes the range's cache lines to memory for a card that does not
+/// look into the processor's caches. This one's reads of our memory do, as all
+/// of Direct3D 12's on a PC, and with the feed on it reads the layer's copy,
+/// filled by the processor, not the title's memory. A line written back stays
+/// in the cache; the copy that follows reads it there as before.
+///
+/// Found by skuzadev (vodka, `LARP_SKIP_TITLE_CLWB`, GPL-3.0); the check of
+/// the code and the second question to the feed are written anew here.
+static WRITE_BACK_SKIPPED: AtomicBool = AtomicBool::new(false);
+
+/// All of the function [`written_back`] stands in for:
+/// `lea rax, [rdx + rcx - 1]; and rcx, -64; nop`, then for each line up to
+/// rax `clwb [rcx]; add rcx, 64; cmp rcx, rax; jbe`, and `ret`: it does
+/// nothing else, and gives what [`write_back_result`] does.
+const WRITE_BACK_CODE: [u8; 30] = [
+    0x48, 0x8D, 0x44, 0x0A, 0xFF, 0x48, 0x83, 0xE1, 0xC0, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x66, 0x0F, 0xAE, 0x31,
+    0x48, 0x83, 0xC1, 0x40, 0x48, 0x39, 0xC1, 0x76, 0xF3, 0xC3,
+];
+
+fn write_back_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -1535,6 +1569,20 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     };
     let _ = TABLE.set((events, base));
     let e = &events;
+    // Before the detours: they change the function's first bytes.
+    if smallwins::on(Win::SkipWriteBack) {
+        // SAFETY: the build's image, mapped at `base`; code of its own.
+        let found = unsafe { ((base + e.writeback.rva) as *const [u8; WRITE_BACK_CODE.len()]).read_unaligned() };
+        if found == WRITE_BACK_CODE {
+            WRITE_BACK_SKIPPED.store(true, Ordering::Relaxed);
+            tracing::info!("hook: the title's cache write-backs are left out while the graphics heap is fed ({})", Win::SkipWriteBack.name());
+        } else {
+            tracing::warn!(
+                "hook: the title's cache write-back at title+{:#x} is other code than known ({found:02x?}); it runs as before",
+                e.writeback.rva
+            );
+        }
+    }
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until
     // the feed is told the hooks are in, each placed hook only calls the
@@ -1612,7 +1660,38 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{push_card_range, CARD_RANGES};
+    use super::{push_card_range, write_back_result, CARD_RANGES, WRITE_BACK_CODE};
+
+    /// The code compared is a loop over the range's lines and nothing else,
+    /// and it leaves the value given in its place.
+    #[test]
+    fn the_write_back_left_out_does_nothing_else() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic::*, OpAccess, Register};
+        let code: Vec<_> = Decoder::with_ip(64, &WRITE_BACK_CODE, 0, DecoderOptions::NONE).into_iter().collect();
+        assert_eq!(code.iter().map(|i| i.mnemonic()).collect::<Vec<_>>(), [Lea, And, Nop, Clwb, Add, Cmp, Jbe, Ret]);
+        assert_eq!(code[6].near_branch_target(), code[3].ip(), "back to the write-back of the next line");
+        // Only rcx and rax are written, and no memory.
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        for i in &code[..7] {
+            for r in info.info(i).used_registers() {
+                if matches!(r.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                    assert!([Register::RCX, Register::RAX].contains(&r.register().full_register()), "{:?}", i.mnemonic());
+                }
+            }
+        }
+        assert_eq!((code[0].memory_base(), code[0].memory_index()), (Register::RDX, Register::RCX));
+        assert_eq!(code[0].memory_displacement64() as i64, -1);
+        assert_eq!(write_back_result(0x1000, 0x80), 0x107F);
+        assert_eq!(write_back_result(0, 0), u64::MAX);
+    }
+
+    /// Against the title's file: `LARP_TEST_TITLE` names it.
+    #[test]
+    #[ignore = "reads the title's file, named by LARP_TEST_TITLE"]
+    fn the_write_back_is_the_title_files() {
+        let read = crate::subrender::waves::tests::title_file();
+        assert_eq!(read(0x4E4_B670, WRITE_BACK_CODE.len()), WRITE_BACK_CODE);
+    }
 
     const INPUTS: [(usize, usize); 5] = [
         (0x1000, 0x100),

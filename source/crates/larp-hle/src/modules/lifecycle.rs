@@ -676,11 +676,24 @@ fn end() {
 /// that moment (`mouse::peek_found_nothing`).
 pub extern "system" fn PeekMessageA(message: *mut wm::MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32 {
     // SAFETY: the title's own arguments, forwarded.
-    let found = unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) };
+    let mut found = unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) };
+    // The mods' menu box takes its keys here, before the window's procedures: Kerosene has put
+    // one of its own in front of ours, and would open by itself.
+    // SAFETY: a message the system has just written there.
+    while found != 0 && remove & wm::PM_REMOVE != 0 && unsafe { is_menu_box_key(&*message) } {
+        // SAFETY: as above.
+        found = unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) };
+    }
     if found == 0 {
         crate::modules::gameinput::mouse::peek_found_nothing(hwnd as usize, min, max);
     }
     found
+}
+
+fn is_menu_box_key(m: &wm::MSG) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
+    // SAFETY: a plain query of this thread's keys.
+    crate::mod_menu_hub::key_message(m.message, m.wParam, m.lParam, || unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0)
 }
 
 /// The one export the title's ANSI message API set is answered for: the rest of that set stays

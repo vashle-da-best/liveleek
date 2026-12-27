@@ -12,15 +12,28 @@ namespace Liveleek {
         internal readonly HashSet<string> Imports=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         internal readonly HashSet<string> Exports=new HashSet<string>(StringComparer.Ordinal);
         internal bool Valid, X64;
+        /// Its text names ViceHook.dll and what that offers: it asks for ViceHook while it runs, which the import table does not show.
+        internal bool AsksHook;
+        /// It works only beside a ViceHook; and it is a page of Kerosene's menu, which Kerosene starts.
+        internal bool Hooked => AsksHook || Addon || Imports.Contains("ViceHook.dll");
+        internal bool Addon => Exports.Contains("kerosene_addon_init");
 
         internal static PeInfo Read(string path) {
             var info=new PeInfo();
             try {
                 using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))
-                using(var r=new BinaryReader(file)) info.Parse(file,r);
+                using(var r=new BinaryReader(file)) {
+                    info.Parse(file,r);
+                    if(path.EndsWith(".asi",StringComparison.OrdinalIgnoreCase) && file.Length<=128L<<20) {
+                        file.Position=0; string all=Encoding.Latin1.GetString(r.ReadBytes((int)file.Length));
+                        info.AsksHook=Holds(all,"ViceHook.dll") && Holds(all,"scriptRegister");
+                    }
+                }
             } catch(Exception e) when(e is IOException || e is ArgumentException || e is UnauthorizedAccessException) { }
             return info;
         }
+        /// As plain text or as UTF-16.
+        static bool Holds(string all,string text) { return all.Contains(text,StringComparison.OrdinalIgnoreCase) || all.Contains(String.Join("\0",text.ToCharArray()),StringComparison.OrdinalIgnoreCase); }
         void Parse(FileStream file,BinaryReader r) {
             Func<long,byte[]> at4=pos=>{ file.Position=pos; return r.ReadBytes(4); };
             Func<long,uint> u32=pos=>{ var b=at4(pos); return b.Length==4 ? BitConverter.ToUInt32(b,0) : 0; };
@@ -61,10 +74,13 @@ namespace Liveleek {
         public string Asset { get; set; }
         /// Optional install kind override ("companion", "installer", "extract-root", etc.).
         public string Kind { get; set; }
-        /// For companion recipes: "before" or "handoff".
+        /// For companion recipes: "before" or "handoff"; without one it waits for the player ("manual").
         public string CompanionMode { get; set; }
         /// "from" (a file, or a folder ending in /) to its place in the profile's folder.
         public Dictionary<string,string> Files { get; set; }
+        /// Other files of the release the mod is not whole without: a pattern of the name -> the folder
+        /// (ending in /) in the profile's folder. An archive is unpacked there.
+        public Dictionary<string,string> Assets { get; set; }
         public List<string> Needs { get; set; }
         /// Why it cannot be installed by a launcher, said to the player.
         public string Blocked { get; set; }
@@ -83,8 +99,8 @@ namespace Liveleek {
         internal static ModRecipes Parse(string json) {
             var read=new JsonCodec().Deserialize<ModRecipes>(json);
             if(read==null || read.Schema!=Format || read.Mods==null) throw new InvalidDataException("Not a list of mod recipes this Liveleek reads.");
-            foreach(var recipe in read.Mods) if(recipe!=null && recipe.Files!=null)
-                foreach(string place in recipe.Files.Values) if(!ModPaths.Safe(place.TrimEnd('/'),true)) throw new InvalidDataException("A mod recipe leaves the profile's folder.");
+            foreach(var recipe in read.Mods) if(recipe!=null)
+                foreach(string place in (recipe.Files??new Dictionary<string,string>()).Values.Concat((recipe.Assets??new Dictionary<string,string>()).Values)) if(!ModPaths.Safe(place.TrimEnd('/'),true)) throw new InvalidDataException("A mod recipe leaves the profile's folder.");
             return read;
         }
     }
@@ -110,7 +126,7 @@ namespace Liveleek {
         /// file in the release -> place in the profile's folder ('/' separated).
         internal readonly Dictionary<string,string> Files=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         internal readonly SortedSet<string> Needs=new SortedSet<string>(StringComparer.Ordinal);
-        /// Its .asi imports ViceHook.dll and the release ships none: it goes beside whichever ViceHook the profile has.
+        /// Its .asi needs ViceHook.dll and the release ships none: it goes beside whichever ViceHook the profile has.
         internal bool WantsViceHook;
         /// True when this release ships standalone mods/ViceHook.dll.
         internal bool HasViceHook;
@@ -120,14 +136,14 @@ namespace Liveleek {
         internal string ToolExe;
         /// For external installers: relative path (under tools/<id>/installer/) to the .exe/.msi.
         internal string InstallerFile;
-        /// For companion apps: "before" or "handoff".
+        /// For companion apps: "before", "handoff" or "manual".
         internal string CompanionMode;
         /// Loadable files the rules did not place, said to the player.
         internal readonly List<string> LeftOut=new List<string>();
         /// Why it cannot be installed; null when it can.
         internal string Refused;
 
-        internal const string Vise="vise", ReShade="reshade";
+        internal const string Vise="vise", ReShade="reshade", Kerosene="kerosene";
         /// The names the runtime loads from the profile's folder: PROXIES in apps/larp/src/mod_profile.rs.
         internal static readonly string[] Proxies={"dxgi.dll","d3d12.dll","d3d11.dll","version.dll","winmm.dll","dinput8.dll","dsound.dll","winhttp.dll","wininet.dll","hid.dll","xinput1_4.dll","xinput1_3.dll","xinput9_1_0.dll"};
         static readonly string[] Anchors={"mods","plugins","scripts","packages","profiles","reshade-shaders"};
@@ -160,7 +176,9 @@ namespace Liveleek {
             if(mode==null && recipe!=null && !String.IsNullOrEmpty(recipe.Blocked)) { layout.Refused=recipe.Blocked; return layout; }
             if(mode==ModInstallKind.ServerOnly) { layout.Refused="This entry is a dedicated server or non-Windows package, not a game client mod."; return layout; }
             if(mode!=null) {
-                layout.ByOverride(id,files,mode,defaultCompanionMode);
+                if(id==Vise && mode==ModInstallKind.ExtractRoot) { layout.InstallKind=mode; layout.ByRoot(files); }
+                else layout.ByOverride(id,files,look,mode,defaultCompanionMode);
+                if(id==Vise && mode!=ModInstallKind.ExtractRoot && !IsVise(layout.Files.Values)) layout.Refused="VISE only works from the top of the profile's folder. Set \"Install as\" back to Auto.";
                 if(recipe!=null && recipe.Needs!=null) foreach(string need in recipe.Needs) layout.Needs.Add(need);
                 if(!ModInstallKind.IsTool(mode)) layout.FindNeeds(id,look);
                 layout.HasViceHook=layout.Files.Values.Any(v=>v.Equals("mods/ViceHook.dll",StringComparison.OrdinalIgnoreCase));
@@ -172,22 +190,28 @@ namespace Liveleek {
             if(recipe!=null && recipe.Needs!=null) foreach(string need in recipe.Needs) layout.Needs.Add(need);
             layout.FindNeeds(id,look);
             layout.HasViceHook=layout.Files.Values.Any(v=>v.Equals("mods/ViceHook.dll",StringComparison.OrdinalIgnoreCase));
-            layout.InstallKind=InferKind(id,layout);
+            layout.InstallKind=InferKind(id,layout.Files.Values);
             if(layout.Refused==null && !layout.Files.Values.Any(v=>Loadable(v) || IsProxy(Name(v))))
                 layout.Refused=layout.Files.Count==0 ? Why(files) : "This release has data files but nothing the game can load.";
             return layout;
         }
-        static string InferKind(string id,ModLayout layout) {
+        /// Whether these are VISE's files. Its Manager, a program of its own, once came in its place.
+        internal static bool IsVise(IEnumerable<string> places) { return places.Contains("vise_core.dll",StringComparer.OrdinalIgnoreCase); }
+        /// What a mod is by where its files go; also for a library entry of a launcher that kept no kind.
+        internal static string InferKind(string id,ICollection<string> places) {
             if(id==Vise) return ModInstallKind.ExtractRoot;
-            if(layout.Files.Values.Any(v=>v.StartsWith("packages/",StringComparison.OrdinalIgnoreCase))) return ModInstallKind.VisePackage;
-            if(layout.Files.Values.Any(v=>Ext(v)==".addon64" || v.StartsWith("reshade-shaders/",StringComparison.OrdinalIgnoreCase) || (v.IndexOf('/')<0 && IsProxy(v)))) return ModInstallKind.Proxy;
-            if(layout.Files.Values.Any(v=>v.StartsWith("plugins/",StringComparison.OrdinalIgnoreCase))) return ModInstallKind.VisePlugin;
-            if(layout.Files.Values.Any(v=>v.StartsWith("scripts/",StringComparison.OrdinalIgnoreCase) && Ext(v)==".luau")) return ModInstallKind.ViseScript;
-            if(layout.Files.Values.Any(v=>v.StartsWith("mods/stream/",StringComparison.OrdinalIgnoreCase) || v.StartsWith("mods/textures/",StringComparison.OrdinalIgnoreCase))) return ModInstallKind.ExtractStream;
+            if(places.Any(v=>v.StartsWith("packages/",StringComparison.OrdinalIgnoreCase))) return ModInstallKind.VisePackage;
+            if(places.Any(v=>Ext(v)==".addon64" || v.StartsWith("reshade-shaders/",StringComparison.OrdinalIgnoreCase) || (v.IndexOf('/')<0 && IsProxy(v)))) return ModInstallKind.Proxy;
+            if(places.Any(v=>v.StartsWith("plugins/",StringComparison.OrdinalIgnoreCase))) return ModInstallKind.VisePlugin;
+            if(places.Any(v=>v.StartsWith("scripts/",StringComparison.OrdinalIgnoreCase) && Ext(v)==".luau")) return ModInstallKind.ViseScript;
+            if(places.Any(v=>v.StartsWith("mods/stream/",StringComparison.OrdinalIgnoreCase) || v.StartsWith("mods/textures/",StringComparison.OrdinalIgnoreCase))) return ModInstallKind.ExtractStream;
             return ModInstallKind.Mods;
         }
-        static readonly Regex SkipToolExe=new Regex(@"(?i)(unins\d*|uninstall|crashpad|crashreporter|elevate|updater|vc_redist|webview2|dotnet|dxsetup)",RegexOptions.CultureInvariant);
-        void ByOverride(string id,List<string> files,string mode,string defaultCompanionMode) {
+        static readonly Regex SkipToolExe=new Regex(@"(?i)(unins\d*|uninstall|crashpad|crashreporter|elevate|updater|vc_redist|webview2|dotnet|dxsetup|[-_]server(\.exe)?$)",RegexOptions.CultureInvariant);
+        static readonly Regex Setup=new Regex(@"(?i)(setup|(?<!un)install)|\.msi$",RegexOptions.CultureInvariant);
+        /// A setup program, by its file's name.
+        internal static bool IsSetup(string path) { string e=Ext(path); return (e==".exe" || e==".msi") && Setup.IsMatch(Name(path)); }
+        void ByOverride(string id,List<string> files,Func<string,PeInfo> look,string mode,string defaultCompanionMode) {
             InstallKind=mode;
             string top=CommonTop(files);
             if(mode==ModInstallKind.Companion) {
@@ -200,12 +224,12 @@ namespace Liveleek {
                 }
                 if(exes.Count==0) { Refused="No Windows executable (.exe) was found for this companion app."; return; }
                 string flatId=Regex.Replace(id??"","[^a-z0-9]","").ToLowerInvariant();
-                var chosen=exes.OrderBy(x=>SkipToolExe.IsMatch(Name(x.Rel))?1:0)
+                var chosen=exes.OrderBy(x=>SkipToolExe.IsMatch(Name(x.Rel)) || IsSetup(x.Rel)?1:0)
                     .ThenBy(x=>x.Rel.Split('/').Length)
                     .ThenByDescending(x=>flatId.Length>=3 && Regex.Replace(Name(x.Rel).ToLowerInvariant(),"[^a-z0-9]","").Contains(flatId)?1:0)
                     .ThenBy(x=>x.Rel.Length).First();
                 ToolExe=chosen.Place;
-                CompanionMode=String.IsNullOrEmpty(defaultCompanionMode) ? "before" : defaultCompanionMode;
+                CompanionMode=String.IsNullOrEmpty(defaultCompanionMode) ? "manual" : defaultCompanionMode;
                 return;
             }
             if(mode==ModInstallKind.Installer) {
@@ -217,10 +241,19 @@ namespace Liveleek {
                     if(Ext(at)==".exe" || Ext(at)==".msi") setups.Add((place,at));
                 }
                 if(setups.Count==0) { Refused="No installer (.exe or .msi) was found in this release."; return; }
-                var chosen=setups.OrderByDescending(x=>Ext(x.Rel)==".msi" || Regex.IsMatch(Name(x.Rel),"(?i)setup|install")?1:0)
+                var chosen=setups.OrderByDescending(x=>IsSetup(x.Rel)?1:0)
                     .ThenBy(x=>x.Rel.Split('/').Length).ThenBy(x=>x.Rel.Length).First();
                 InstallerFile=chosen.Place;
                 return;
+            }
+            // These three keep a mod's own folders; the chosen one is for what the rules find loose.
+            // The "Extract archive" kinds are literal, as their names say.
+            string into=mode==ModInstallKind.Mods ? "mods/" : mode==ModInstallKind.VisePlugin ? "plugins/" : mode==ModInstallKind.ViseScript ? "scripts/" : null;
+            if(into!=null) {
+                if(into!="mods/") Needs.Add(Vise);
+                ByRules(files,look,into);
+                if(Files.Count>0) return;
+                LeftOut.Clear(); // Nothing the game loads by itself: the files as they are.
             }
             var usable=files.Where(x=>!Scripts.Contains(Ext(x)) && !Papers.Contains(Ext(x))).ToList();
             if(usable.Count==0) { Refused="This release has no files to extract for the selected install type."; return; }
@@ -228,17 +261,14 @@ namespace Liveleek {
             foreach(string file in usable) {
                 string at=Below(file,top);
                 if(at.Length==0 || Name(at).Equals("README.txt",StringComparison.OrdinalIgnoreCase)) continue;
+                if(into!=null) { if(!ViseOwn(file)) Files[file]=at.IndexOf('/')>=0 && Anchors.Contains(at.Split('/')[0],StringComparer.OrdinalIgnoreCase) ? at : into+at; continue; }
                 switch(mode) {
                     case ModInstallKind.ExtractRoot:
                         Files[file]=at; break;
-                    case ModInstallKind.Mods:
                     case ModInstallKind.ExtractMods:
                         Files[file]="mods/"+stripPrefix(at,"mods/"); break;
-                    case ModInstallKind.VisePlugin:
                     case ModInstallKind.ExtractPlugins:
                         Files[file]="plugins/"+stripPrefix(at,"plugins/"); Needs.Add(Vise); break;
-                    case ModInstallKind.ViseScript:
-                        Files[file]="scripts/"+stripPrefix(at,"scripts/"); Needs.Add(Vise); break;
                     case ModInstallKind.VisePackage:
                         Files[file]="packages/"+id+"/"+at; Needs.Add(Vise); break;
                     case ModInstallKind.Proxy:
@@ -256,6 +286,12 @@ namespace Liveleek {
                 }
             }
             if(Files.Count==0) Refused="Nothing could be placed with that install type.";
+        }
+
+        /// Puts another file of the release, unpacked in the folder `part`, under `to` (ModRecipe.Assets).
+        internal void Beside(string part,List<string> names,string to) {
+            string top=CommonTop(names);
+            foreach(string name in names.Where(x=>!Scripts.Contains(Ext(x)))) { string at=Below(name,top); Files[part+"/"+name]=at.StartsWith(to,StringComparison.OrdinalIgnoreCase) ? at : to+at; }
         }
 
         static string Why(List<string> files) {
@@ -302,7 +338,7 @@ namespace Liveleek {
 
         /// Which of several builds in one release: 0 for a folder named after this family of
         /// launchers, 1 for no name, 2 for one named after another launcher.
-        static int Build(string folder) {
+        internal static int Build(string folder) {
             if(Regex.IsMatch(folder,"(?i)(^|[^a-z])(larp|larpcity|cnf|liveleek)([^a-z]|$)")) return 0;
             return Regex.IsMatch(folder,"(?i)victory|darner|foxhound|pengvin|kelvaroq|revive|(^|[^a-z])vodka([^a-z]|$)") ? 2 : 1;
         }
@@ -326,7 +362,8 @@ namespace Liveleek {
             return null;
         }
 
-        void ByRules(List<string> all,Func<string,PeInfo> look) {
+        /// `into`: the folder the player chose for the files that lie in none of their own.
+        void ByRules(List<string> all,Func<string,PeInfo> look,string into=null) {
             bool hadVise=all.Any(x=>Name(x).Equals("vise_core.dll",StringComparison.OrdinalIgnoreCase));
             if(all.Any(ViseOwn)) Needs.Add(Vise);
             var files=all.Where(x=>!ViseOwn(x) && !Scripts.Contains(Ext(x)) && !Papers.Contains(Ext(x)) &&
@@ -351,14 +388,15 @@ namespace Liveleek {
                     // A stand-in DLL at the top is part of the mod, but not an xinput1_4.dll that
                     // comes with a mods\ folder: that one only loads mods\, as the runtime does itself.
                     else if(at.IndexOf('/')<0 && IsProxy(at) && !(at.Equals("xinput1_4.dll",StringComparison.OrdinalIgnoreCase) && files.Any(x=>Under(x,root) && Below(x,root).StartsWith("mods/",StringComparison.OrdinalIgnoreCase)))) Files[file]=at.ToLowerInvariant();
+                    else if(into!=null && at.IndexOf('/')<0 && !IsProxy(at) && !Reading(at)) Files[file]=LooseIn(at,into,into)+at;
                 }
-            } else Loose(files,look);
+            } else Loose(files,look,into);
             foreach(string file in files)
                 if(!Files.ContainsKey(file) && Loadable(file) && !file.Split('/').Any(NotTheMod.Contains) && !(IsProxy(Name(file)) && Files.Count>0)) LeftOut.Add(file);
         }
 
         /// No folder laid out as the game's: the loadable files nearest the top, with what is beside them.
-        void Loose(List<string> files,Func<string,PeInfo> look) {
+        void Loose(List<string> files,Func<string,PeInfo> look,string into) {
             var found=files.Where(x=>Loadable(x) && !Folder(x).Split('/').Any(NotTheMod.Contains)).ToList();
             if(found.Count==0) return;
             var asi=found.Where(x=>Ext(x)!=".dll").ToList();
@@ -368,7 +406,8 @@ namespace Liveleek {
             // Only DLLs, with a program at that level or above it: the DLLs are the program's.
             if(asi.Count==0 && !here.Any(x=>IsProxy(Name(x))) && files.Any(x=>Ext(x)==".exe" && (Folder(x).Equals(home,StringComparison.OrdinalIgnoreCase) || Under(home,Folder(x))))) return;
             string place;
-            if(here.Any(x=>Ext(x)==".addon64") || here.Any(x=>Ext(x)==".dll" && IsProxy(Name(x)))) place="";
+            if(into!=null) place=into;
+            else if(here.Any(x=>Ext(x)==".addon64") || here.Any(x=>Ext(x)==".dll" && IsProxy(Name(x)))) place="";
             else if(here.Any(x=>Ext(x)==".luau") && !here.Any(x=>Ext(x)==".asi")) place="scripts/";
             else if(here.Any(x=>Ext(x)==".asi" && ForVise(look(x)))) place="plugins/";
             else place="mods/";
@@ -377,10 +416,14 @@ namespace Liveleek {
             foreach(string file in files.Where(x=>Under(x,home) && !twice.Contains(x))) {
                 string at=Below(file,home);
                 if(at.Split('/').Take(at.Split('/').Length-1).Any(NotTheMod.Contains)) continue;
-                if(at.IndexOf('/')<0 && (Ext(at)==".txt" && Regex.IsMatch(at,"(?i)readme|licen[cs]e|notice|changelog|install|credits") || Ext(at)=="")) continue;
-                Files[file]=(Ext(at)==".luau" && at.IndexOf('/')<0 ? "scripts/" : place)+at;
+                if(at.IndexOf('/')<0 && Reading(at)) continue;
+                Files[file]=LooseIn(at,place,into)+at;
             }
         }
+        /// A text for the player, not a file of the mod.
+        static bool Reading(string name) { return Ext(name)==".txt" && Regex.IsMatch(name,"(?i)readme|licen[cs]e|notice|changelog|install|credits") || Ext(name)==""; }
+        /// VISE looks for scripts in scripts\ only, so a loose one goes there unless the player said mods\.
+        static string LooseIn(string at,string place,string into) { return Ext(at)==".luau" && at.IndexOf('/')<0 && into!="mods/" ? "scripts/" : place; }
 
         /// An .asi VISE has to load: written for VISE's own SDK, or for ScriptHook-VI, which VISE runs.
         static bool ForVise(PeInfo pe) { return pe!=null && (pe.Exports.Contains("vise_plugin_init") || pe.Imports.Contains("ScriptHookVI.dll")); }
@@ -390,11 +433,25 @@ namespace Liveleek {
                 (x.StartsWith("scripts/",StringComparison.OrdinalIgnoreCase) && Ext(x)==".luau"))) Needs.Add(Vise);
             if(id!=ReShade && Files.Values.Any(x=>Ext(x)==".addon64" || Ext(x)==".fx" || Ext(x)==".fxh")) Needs.Add(ReShade);
             Needs.Remove(id);
-            if(Files.Values.Any(x=>Name(x).Equals("ViceHook.dll",StringComparison.OrdinalIgnoreCase))) return;
-            foreach(var pair in Files.Where(x=>Ext(x.Value)==".asi" && x.Value.StartsWith("mods/",StringComparison.OrdinalIgnoreCase))) {
-                var pe=look(pair.Key);
-                if(pe!=null && pe.Imports.Contains("ViceHook.dll")) { WantsViceHook=true; return; }
+            WantsViceHook=Asks(id,Files.Values,place=>look(Files.First(x=>x.Value==place).Key),Needs);
+        }
+        /// Whether a mod with these files works only beside a ViceHook it does not ship. Also adds
+        /// Kerosene to `needs` for a page of its menu. Not for .dll files: those seen wait for
+        /// ViceHook themselves, and work from mods\ (x3GPS, x3Inferno).
+        internal static bool Asks(string id,IEnumerable<string> places,Func<string,PeInfo> look,ICollection<string> needs) {
+            if(places.Any(x=>Name(x).Equals("ViceHook.dll",StringComparison.OrdinalIgnoreCase))) return false;
+            bool hooked=false;
+            foreach(string place in places.Where(x=>Ext(x)==".asi" && x.StartsWith("mods/",StringComparison.OrdinalIgnoreCase))) {
+                var pe=look(place); if(pe==null) continue;
+                hooked|=pe.Hooked;
+                if(pe.Addon && id!=Kerosene && !needs.Contains(Kerosene)) needs.Add(Kerosene);
             }
+            return hooked;
+        }
+        /// Kerosene or a build of it under another name, as the runtime tells it.
+        internal static bool IsKerosene(string place) {
+            string n=Name(place).ToLowerInvariant();
+            return n.EndsWith(".asi",StringComparison.Ordinal) && (n.StartsWith("kerosene",StringComparison.Ordinal) || n.StartsWith("ezkerosene",StringComparison.Ordinal));
         }
     }
 
@@ -408,13 +465,26 @@ namespace Liveleek {
             if(ModInstallKind.IsTool(installKind)) return ToolExt.IsMatch(name);
             return StandardExt.IsMatch(name);
         }
+        /// A file that can be the mod itself; settings alone are not.
+        internal static bool Ordinary(string name) { return Usable(name) && ModLayout.Ext(name)!=".ini"; }
+        static readonly Regex OtherSystem=new Regex(@"(?i)(^|[-_. ])(linux|pengvin|macos|darwin|osx)([-_. ]|\d|$)|\.(elf|so|deb|rpm|dmg|appimage|flatpak|dylib)$",RegexOptions.CultureInvariant);
+        /// Whether a release has files for another system and none for Windows.
+        internal static bool NoWindowsBuild(IEnumerable<string> names) {
+            var all=names.ToList();
+            return all.Any(OtherSystem.IsMatch) && !all.Any(x=>!OtherSystem.IsMatch(x) && (Usable(x) || Usable(x,ModInstallKind.Companion)));
+        }
+        /// Files of the release that were not taken and may matter to the player: no checksums, sources,
+        /// programs, or builds for another system or launcher.
+        internal static IEnumerable<string> Unused(IEnumerable<string> names,ICollection<string> taken) {
+            return names.Where(x=>!taken.Contains(x) && !Never.IsMatch(x) && !OtherSystem.IsMatch(x) && ModLayout.Ext(x)!=".exe" && ModLayout.Ext(x)!=".msi" && ModLayout.Build(x)!=2);
+        }
         static readonly Regex Words=new Regex("[A-Za-z]{4,}|[A-Za-z0-9]{6,}",RegexOptions.CultureInvariant);
 
         internal static int Score(string name,string mod,string installKind=null) {
             string n=name.ToLowerInvariant(); int score=0;
             if(ModInstallKind.IsTool(installKind)) {
                 if(installKind==ModInstallKind.Installer && (n.EndsWith(".msi",StringComparison.Ordinal) || Regex.IsMatch(n,"setup|install"))) score+=20;
-                else if(installKind==ModInstallKind.Companion && n.EndsWith(".exe",StringComparison.Ordinal) && !Regex.IsMatch(n,"setup|install")) score+=14;
+                else if(installKind==ModInstallKind.Companion && n.EndsWith(".exe",StringComparison.Ordinal)) score+=ModLayout.IsSetup(n) ? -40 : 14;
                 if(ModCatalog.ArchiveExtension(n)) score+=10;
                 else if(n.EndsWith(".exe",StringComparison.Ordinal) || n.EndsWith(".msi",StringComparison.Ordinal)) score+=8;
             } else {
@@ -422,11 +492,14 @@ namespace Liveleek {
                 else if(ModCatalog.ArchiveExtension(n)) score+=5;
                 else if(n.EndsWith(".asi",StringComparison.Ordinal)) score+=4;
                 else if(n.EndsWith(".addon64",StringComparison.Ordinal)) score+=1;
+                if(Regex.IsMatch(n,"runner[-_ ]?bundle")) score+=20;
                 if(Regex.IsMatch(n,"standalone|importer|devkit|-sdk")) score-=30;
+                if(Regex.IsMatch(n,"(^|[-_. ])manager([-_. ]|$)")) score-=25;
                 if(Regex.IsMatch(n,"setup|installer|update|lite")) score-=8;
             }
             if(Regex.IsMatch(n,"(^|[^a-z])(larp|larpcity|cnf|liveleek)([^a-z]|$)")) score+=30;
             if(Regex.IsMatch(n,"victory|darner|foxhound|pengvin|kelvaroq|revive")) score-=40;
+            if(Regex.IsMatch(n,"(^|[-_. ])(chromium|runtimes)([-_. ]|$)")) score-=40;
             if(Regex.IsMatch(n,"win|x64")) score+=3;
             if(n.Contains("vodka")) score+=1;
             string flat=Regex.Replace(n,"[^a-z0-9]","");

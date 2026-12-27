@@ -53,6 +53,9 @@ mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
+mod framecause;
+pub mod smallwins;
+mod slotsahead;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
@@ -82,6 +85,7 @@ mod rrguide;
 mod rrlayout;
 mod rrsave;
 mod rrrays;
+mod pathlite;
 mod hitch;
 pub mod capture;
 pub mod console;
@@ -123,6 +127,11 @@ pub mod listcount;
 mod loopreport;
 pub mod object;
 pub mod overlay;
+
+/// The frame being made and the draws run so far, to tell a menu from the world.
+pub fn frames_and_draws() -> (u64, u64) {
+    (frame::current(), draw::drawn())
+}
 mod output_mode;
 pub mod pipeline;
 mod primitive;

@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 114] = [
+const RUNTIME_ONLY: [&str; 130] = [
     // How the card's time is measured, and when and how frame generation's
     // pictures are made and shown: none of the title's pipelines.
     "LARP_CARD_TIMES_RESOLVE",
@@ -176,6 +176,12 @@ const RUNTIME_ONLY: [&str; 114] = [
     // Which reflection rays the title cancels: numbers in its data
     // (`apps/larp` `hooks.rs` `reflection_rays`).
     "LARP_REFL_KEEP_RAYS",
+    "LARP_FAR_SUN_TURNS", // Which sun shadow maps the title draws (`apps/larp` `sunturns.rs`).
+    // Which of the title's passes are sent, and a pass of the layer's own in
+    // their place (`crate::pathlite`).
+    "LARP_PATH_TRACING",
+    "LARP_PT_LEAVE_OUT",
+    "LARP_PT_DIFFUSE",
     // A benchmark run and what the launcher sets differently for one: the
     // same pipelines, so it goes by the ordinary run's manifest and leaves
     // that good for the next one. The modules a mod profile stands in for
@@ -184,7 +190,10 @@ const RUNTIME_ONLY: [&str; 114] = [
     "LARP_DATA_DIR",
     "LARP_CONTROLS_INI",
     "LARP_NO_MODS",
+    "LARP_MOD_HOLD_KEYS",
     "LARP_MOD_PROFILE",
+    "LARP_UNIFIED_MOD_MENU",
+    "LARP_VICEPATCH_TITLE",
     "LARP_SKIP_INTRO",
     // Whether cached textures go before detail: card memory, not pipelines.
     "LARP_CACHE_BEFORE_DETAIL",
@@ -198,6 +207,16 @@ const RUNTIME_ONLY: [&str; 114] = [
     // Which code decodes the sound.
     "LARP_OPUS_SIMD",
     "LARP_XMA_IMDCT",
+    // Processor time only (`crate::smallwins`).
+    "LARP_SMALL_WINS",
+    "LARP_SKIP_WRITEBACK",
+    "LARP_CONTEXT_STORES",
+    "LARP_PICKS_IN_PLACE",
+    "LARP_SLOTS_AHEAD",
+    "LARP_SKIP_TASK_SLEEP",
+    "LARP_UPLOADS_APART",
+    "LARP_UPLOAD_ONE_WALK",
+    "LARP_FRAME_CAUSE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -808,6 +827,18 @@ mod tests {
             ("LARP_PIECES_SEARCH", "sort"),
             ("LARP_PLACING_TURN", "1"),
             ("LARP_STANDS", "0"),
+            ("LARP_SMALL_WINS", "1"),
+            ("LARP_SKIP_WRITEBACK", "1"),
+            ("LARP_CONTEXT_STORES", "1"),
+            ("LARP_PICKS_IN_PLACE", "1"),
+            ("LARP_SLOTS_AHEAD", "1"),
+            ("LARP_SKIP_TASK_SLEEP", "1"),
+            ("LARP_UPLOADS_APART", "1"),
+            ("LARP_UPLOAD_ONE_WALK", "1"),
+            ("LARP_FRAME_CAUSE", "1"),
+            ("LARP_PATH_TRACING", "lite"),
+            ("LARP_PT_LEAVE_OUT", "asks"),
+            ("LARP_PT_DIFFUSE", "flat"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }

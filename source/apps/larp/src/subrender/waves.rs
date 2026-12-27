@@ -48,6 +48,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use larp_gpu::listcount::KINDS as ASKED;
+use larp_hle::modules::waits;
+use larp_hle::smallwins::{self, Win};
 
 use super::first;
 
@@ -776,7 +778,9 @@ extern "system-unwind" fn task(task: usize, context: usize, compute: usize) -> u
     // (Said anew at each task: an exception may have ended the one before.)
     larp_gpu::listcount::counting(id == LIGHTING);
     larp_hle::split_task(id == LIGHTING, clock().saturating_sub(BEGAN.load(Ordering::Relaxed)));
+    waits::in_task(true);
     let result = run(task, context, compute);
+    waits::in_task(false);
     larp_hle::split_task(false, 0);
     larp_gpu::listcount::counting(false);
     if let Some(slot) = slot {
@@ -788,6 +792,55 @@ extern "system-unwind" fn task(task: usize, context: usize, compute: usize) -> u
     result
 }
 
+/// Where the `Sleep(0)` of a recording task returns to: a phase's function
+/// begins with a call of one that takes a flag byte and, having taken it,
+/// goes on to `Sleep(0)`. The thread gives up its time slice there, in the
+/// middle of a task whose lists the render thread waits for.
+const TASK_SLEEP: usize = 0x98_6B03;
+/// The code that says so.
+const TASK_SLEEP_CODE: [(usize, &[u8]); 3] = [
+    // push rsi; push rdi; sub rsp, 0x28; mov rsi, rcx; mov ecx, 1; call 0x11FA20;
+    // then, at TASK_SLEEP: mov edx, [rsi + 8]; mov rcx, rsi; mov r8b, 1
+    (
+        0x98_6AF0,
+        &[
+            0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0xB9, 0x01, 0x00, 0x00, 0x00, 0xE8, 0x1D, 0x8F, 0x79, 0xFF,
+            0x8B, 0x56, 0x08, 0x48, 0x89, 0xF1, 0x41, 0xB0, 0x01,
+        ],
+    ),
+    // After its load of the TLS array (9 bytes, which the loader may have
+    // rewritten): lea rdx, [flags]; mov r8b, 1; mov rax, [rax]; mov [rax + 0xFF0], ecx;
+    // mov ecx, ecx; xor eax, eax; lock cmpxchg [rcx + rdx], r8b; je 0x4FB0E90; ret
+    (
+        0x11_FA29,
+        &[
+            0x48, 0x8D, 0x15, 0xEC, 0xA6, 0x87, 0x09, 0x41, 0xB0, 0x01, 0x48, 0x8B, 0x00, 0x89, 0x88, 0xF0, 0x0F, 0x00, 0x00, 0x89,
+            0xC9, 0x31, 0xC0, 0xF0, 0x44, 0x0F, 0xB0, 0x04, 0x11, 0x0F, 0x84, 0x44, 0x14, 0xE9, 0x04, 0xC3,
+        ],
+    ),
+    // xor ecx, ecx; jmp [Sleep]
+    (0x4FB_0E90, &[0x31, 0xC9, 0x48, 0xFF, 0x25, 0xFF, 0x2C, 0x7E, 0x01]),
+];
+
+/// Leaves the recording tasks' `Sleep(0)` out ([`Win::TaskSleep`]) if the code
+/// at `base` is that one. Call where [`TASK`] is hooked, which says when a
+/// thread is in a task.
+fn leave_out_sleep(base: usize) {
+    if !smallwins::on(Win::TaskSleep) {
+        return;
+    }
+    // SAFETY: the build's image, mapped at `base`; offsets inside its code.
+    match differs(&TASK_SLEEP_CODE, |at, len| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec()) {
+        None => {
+            waits::leave_out_task_sleep(TASK_SLEEP);
+            tracing::info!("hook: recording tasks: their Sleep(0) at title+{TASK_SLEEP:#x} is left out ({})", Win::TaskSleep.name());
+        }
+        Some((at, found)) => {
+            tracing::warn!("hook: recording tasks: title+{at:#x} has other code than known ({found:02x?}); their Sleep(0) stays");
+        }
+    }
+}
+
 /// [`task`] where nothing is timed: only the layer is told of the lighting.
 extern "system-unwind" fn task_told(task: usize, context: usize, compute: usize) -> usize {
     // SAFETY: as in [`task`].
@@ -796,7 +849,9 @@ extern "system-unwind" fn task_told(task: usize, context: usize, compute: usize)
     let run: extern "system-unwind" fn(usize, usize, usize) -> usize =
         unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + RUN_TASK) };
     larp_hle::split_task(id == LIGHTING, 0);
+    waits::in_task(true);
     let result = run(task, context, compute);
+    waits::in_task(false);
     larp_hle::split_task(false, 0);
     result
 }
@@ -817,7 +872,7 @@ pub(super) fn differs(code: &[(usize, &'static [u8])], read: impl Fn(usize, usiz
 /// `recording_threads` and before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     let (timed, split) = (larp_hle::cpuline::on(), larp_hle::split_asked());
-    if !timed && !split {
+    if !timed && !split && !smallwins::on(Win::TaskSleep) {
         return;
     }
     const UNTIMED: &str = "the waves of recording tasks are not timed (LARP_CPU_LINE)";
@@ -825,7 +880,8 @@ pub fn install(blake3_hex: &str, base: usize) {
     let without = match (timed, split) {
         (true, true) => format!("{UNTIMED}, and {PLAIN}"),
         (true, false) => UNTIMED.to_owned(),
-        _ => PLAIN.to_owned(),
+        (false, true) => PLAIN.to_owned(),
+        (false, false) => format!("their Sleep(0) stays ({} has no effect)", Win::TaskSleep.name()),
     };
     if larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender).is_none_or(|s| s.run_phases != RUN_PHASES) {
         tracing::info!("hook: none for this build (recording tasks): {without}");
@@ -841,7 +897,10 @@ pub fn install(blake3_hex: &str, base: usize) {
         // SAFETY: a direct call just compared, no title code runs yet, and a
         // function of ours with the signature of the one it named.
         match unsafe { larp_loader::call_site(base + TASK.0, &TASK.1, task_told as *const () as usize) } {
-            Ok(_) => tracing::info!("hook: recording tasks: the lighting's told to the layer (LARP_SUBRENDER_SPLIT)"),
+            Ok(_) => {
+                tracing::info!("hook: recording tasks: told to the layer, untimed (LARP_SUBRENDER_SPLIT, {})", Win::TaskSleep.name());
+                leave_out_sleep(base);
+            }
             Err(e) => tracing::warn!("hook: recording tasks: run_task at title+{:#x} not placed: {e}; {without}", TASK.0),
         }
         return;
@@ -864,13 +923,14 @@ pub fn install(blake3_hex: &str, base: usize) {
             return;
         }
     }
+    leave_out_sleep(base);
     larp_hle::cpuline::on_line(line);
     larp_hle::cpuline::on_line(kinds_line);
     tracing::info!("hook: recording tasks: each wave and its tasks timed for the processor lines (LARP_CPU_LINE)");
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
@@ -1238,10 +1298,40 @@ pub(super) mod tests {
         let read = title_file();
         assert_eq!(differs(&CODE, &read), None);
         assert_eq!(differs(&first::CODE, &read), None);
+        assert_eq!(differs(&TASK_SLEEP_CODE, &read), None);
+    }
+
+    /// The call returns to [`TASK_SLEEP`], the flag's function goes on to the
+    /// last piece, and any other byte of the three refuses.
+    #[test]
+    fn the_tasks_sleep_is_reached_from_the_place_it_returns_to() {
+        let code = |at: usize| TASK_SLEEP_CODE.iter().find(|c| c.0 == at).unwrap().1;
+        let to = |from: usize, code: &[u8], rel: usize| {
+            (from + rel + 4).wrapping_add_signed(i32::from_le_bytes(code[rel..rel + 4].try_into().unwrap()) as isize)
+        };
+        let phase = code(0x98_6AF0);
+        let call = TASK_SLEEP - 5 - 0x98_6AF0;
+        assert_eq!(phase[call], 0xE8);
+        assert_eq!(to(0x98_6AF0, phase, call + 1) + 9, 0x11_FA29);
+        let flag = code(0x11_FA29);
+        let je = flag.len() - 7;
+        assert_eq!(flag[je..je + 2], [0x0F, 0x84]);
+        assert_eq!(to(0x11_FA29, flag, je + 2), 0x4FB_0E90);
+        for (at, code) in TASK_SLEEP_CODE {
+            for i in 0..code.len() {
+                let read = |of: usize, len: usize| {
+                    let mut bytes = TASK_SLEEP_CODE.iter().find(|c| c.0 == of).unwrap().1.to_vec();
+                    assert_eq!(bytes.len(), len);
+                    bytes[i.min(len - 1)] ^= u8::from(of == at);
+                    bytes
+                };
+                assert_eq!(differs(&TASK_SLEEP_CODE, read).map(|d| d.0), Some(at));
+            }
+        }
     }
 
     /// Bytes of the title's file at an offset in its image.
-    pub(in crate::subrender) fn title_file() -> impl Fn(usize, usize) -> Vec<u8> {
+    pub(crate) fn title_file() -> impl Fn(usize, usize) -> Vec<u8> {
         let path = std::env::var_os("LARP_TEST_TITLE").expect("LARP_TEST_TITLE");
         use std::io::{Read, Seek, SeekFrom};
         let mut file = std::fs::File::open(path).unwrap();

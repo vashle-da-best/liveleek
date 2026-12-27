@@ -23,7 +23,10 @@
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
-//! copy holds later bytes whichever threads make them.
+//! copy holds later bytes whichever threads make them. (One user may write a
+//! piece with the lock let go between the cut and the queueing, with a lock of
+//! its own for that order: `crate::shadow`'s `owned_upload_changes`. The piece
+//! is that thread's alone, and an arena with a piece cut and not taken waits.)
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 

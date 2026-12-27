@@ -33,6 +33,7 @@ namespace Liveleek {
                 Directory.CreateDirectory(Path.GetDirectoryName(exe)); File.WriteAllText(exe,"inert");
                 foreach(string dll in new[]{"nvngx_dlss.dll","nvngx_dlssg.dll","nvngx_dlssd.dll"}) { Directory.CreateDirectory(install.Full("bin/dlss")); File.WriteAllText(Path.Combine(install.Full("bin/dlss"),dll),"inert"); }
                 Require(install.Check(ready())==null,"the test profile cannot start: "+install.Check(ready()));
+                File.Move(install.Runtime,install.Runtime+".gone"); Require(install.Check(ready())==Install.RuntimeGone,"a missing larp.exe is not said"); File.Move(install.Runtime+".gone",install.Runtime);
                 Limit(install,ready);
                 ChosenScreen(install,ready);
                 Memory(install,ready);

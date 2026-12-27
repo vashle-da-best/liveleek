@@ -9,8 +9,8 @@ using System.Text.RegularExpressions;
 using System.Xml;
 
 #if BUNNY1354
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3.62.ribbit")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.62")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3.63.ribbit")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.63")]
 #elif BUNNY1344
 [assembly: System.Reflection.AssemblyInformationalVersion("1.3.44.bunny")]
 [assembly: System.Reflection.AssemblyFileVersion("1.3.44.0")]
@@ -250,7 +250,7 @@ using System.Xml;
 namespace Liveleek {
     internal static class BuildIdentity {
 #if BUNNY1354
-        internal const string Version="1.3.62.ribbit";
+        internal const string Version="1.3.63.ribbit";
 #elif BUNNY1344
         internal const string Version="1.3.44.bunny";
 #elif BUNNY1343
@@ -889,8 +889,10 @@ namespace Liveleek {
         /// "Profile default": 2500 for Series S (cards under 10 GiB); Automatic for Series X, so the runtime keeps the
         /// title's own streaming budgets (a fixed 3000 cut them to 48% and left faces and the phone unloaded in busy places).
         internal string Stream(Profile p) { return p.StreamBudget == "Profile default" ? (p.Console == "series-s" ? "2500" : "Automatic") : p.StreamBudget; }
+        /// Most often it was there and an antivirus took it, right after an update (Liveleek is not signed).
+        internal const string RuntimeGone="bin\\larp.exe is missing. Windows Defender may have removed it: see Windows Defender in Game files.";
         internal string Check(Profile p) {
-            if (!File.Exists(Runtime)) return "LARP runtime missing. Add bin\\larp.exe to this folder.";
+            if (!File.Exists(Runtime)) return RuntimeGone;
             string exe = GameExe(p);
             if (exe.Length == 0 || !File.Exists(exe)) return "Choose your game folder in Game files.";
             if (!Directory.Exists(Shaders) || !Directory.EnumerateFiles(Shaders,"*.dxil").Any()) return "Replacement shaders missing from bin\\shader-replace.";

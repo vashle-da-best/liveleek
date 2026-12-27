@@ -123,7 +123,10 @@ namespace Liveleek {
                 Install.Write(Path.Combine(home,"mods","catalog","mods.json"),"{\"mods\":["+String.Join(",",new[]{
                     "Sample trainer|a/trainer|tools","Sample radio pack|a/radio|audio","Sample handling tweak|a/handling|vehicles",
                     "Sample weather set|a/weather|visual","Sample camera|a/camera|visual","Sample map blips|a/blips|fun" }
-                    .Select((m,i)=>{ var p=m.Split('|'); return "{\"id\":\"sample-"+i+"\",\"name\":\""+p[0]+"\",\"repo\":\""+p[1]+"\",\"category\":\""+p[2]+"\",\"by\":\"someone\",\"about\":\"A made-up mod for the preview pictures.\"}"; }))+"]}");
+                    .Select((m,i)=>{ var p=m.Split('|'); return "{\"id\":\"sample-"+i+"\",\"name\":\""+p[0]+"\",\"repo\":\""+p[1]+"\",\"category\":\""+p[2]+"\",\"by\":\"someone\",\"about\":\"A made-up mod for the preview pictures.\"}"; })
+                    // Three whose pages name others: a need, a clash and a version too old for it.
+                    .Append("{\"id\":\"sample-dance\",\"name\":\"Sample dances\",\"repo\":\"a/dance\",\"category\":\"fun\",\"by\":\"someone\",\"about\":\"A made-up mod whose page names others.\",\"body\":\"Dance anywhere.\\n\\nRequires Sample trainer 2.0 or newer. It needs Sample menu kit.\\n\\nDo not use it together with Sample camera.\"}")
+                    .Append("{\"id\":\"sample-kit\",\"name\":\"Sample menu kit\",\"repo\":\"a/kit\",\"category\":\"tools\",\"by\":\"someone\",\"about\":\"A made-up kit other mods build on.\"}"))+"]}");
                 // Made-up saves: Liveleek's own, three builds at their default folders, two beside installs.
                 var day=DateTime.UtcNow.Date.AddHours(-3);
                 string local=Path.Combine(pc,"AppData","Local"), roaming=Path.Combine(pc,"AppData","Roaming"), low=Path.Combine(pc,"AppData","LocalLow"), drive=Path.Combine(pc,"drive");
@@ -210,7 +213,7 @@ namespace Liveleek {
                     Action<string,string,(string Place,string Text)[]> add=(id,name,files)=> {
                         string version=Path.Combine(store.LibraryRoot,id,"v1.2");
                         foreach(var f in files) Install.Write(Path.Combine(version,"files",f.Place.Replace('/','\\')),f.Text);
-                        Install.Write(Path.Combine(version,"mod.json"),new JsonCodec().Serialize(new LibraryMod { Id=id, Name=name, Version="v1.2", Repo="someone/"+id, Files=files.Select(f=>f.Place).ToList(), Needs=new List<string>(), Assets=new List<ModAsset>(), LeftOut=new List<string>() }));
+                        Install.Write(Path.Combine(version,"mod.json"),new JsonCodec().Serialize(new LibraryMod { Id=id, Name=name, Version="v1.2", Repo="someone/"+id, Files=files.Select(f=>f.Place).ToList(), Needs=new List<string>(), Assets=new List<ModAsset> { new ModAsset { Name=id+".zip", Sha256=new string((char)(97+id.Length%6),64) } }, LeftOut=new List<string>() }));
                         store.Change(made.Id,x=>x.Mods.Add(new ProfileMod { Id=id, Name=name, Version="v1.2", Enabled=true }));
                     };
                     add("sample-0","Sample trainer",new[]{ ("mods/Trainer.asi","inert"),
@@ -225,6 +228,18 @@ namespace Liveleek {
                         for(int i=0;i<200 && dispatch(new { kind="poll" }).GetProperty("mods").GetProperty("detail").GetProperty("loading").GetBoolean();i++) Thread.Sleep(25);
                         write(mod.Item1,dispatch(new { kind="mods", action="config", id=mod.Item2, place=mod.Item3 }),"document.querySelector('#s-config').click()");
                     }
+                    // What a page asks for, before and after installing; the warnings in My mods; a code to look into and one to send.
+                    Action<string,string> page=(name,id)=> {
+                        dispatch(new { kind="mods", action="open", id });
+                        for(int i=0;i<200 && dispatch(new { kind="poll" }).GetProperty("mods").GetProperty("detail").GetProperty("loading").GetBoolean();i++) Thread.Sleep(25);
+                        write(name,dispatch(new { kind="poll" }),null);
+                    };
+                    page("mods-needs","sample-dance");
+                    dispatch(new { kind="mods", action="close" });
+                    add("sample-dance","Sample dances",new[]{ ("mods/Dances.asi","inert") }); add("sample-4","Sample camera",new[]{ ("mods/Camera.asi","inert") });
+                    write("mods-warnings",go("Mods"),null); page("mods-needs-installed","sample-dance"); dispatch(new { kind="mods", action="close" });
+                    string code=host.Mods.Share(); write("mods-share",go("Mods"),null);
+                    dispatch(new { kind="mods", action="profile-new", name="Friends" }); host.Mods.ReadCode("Try these: "+code+" have fun"); write("mods-code",go("Mods"),null);
                     dispatch(new { kind="mods", action="close" });
                     profile.Advanced.Remove(Launcher.NameKey); profile.ModProfile=""; install.Save(profile);
                     go("Settings");

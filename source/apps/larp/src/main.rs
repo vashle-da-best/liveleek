@@ -25,6 +25,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod sunturns;
 mod translate;
 mod ziplogs;
 

@@ -3342,7 +3342,8 @@ pub fn console_insn_fast_paths(blake3_hex: &str, base: usize) {
     if blake3_hex != RETAIL_BUILD {
         return;
     }
-    if larp_loader::patches_clzero() && !host_has_clzero() {
+    let stores = larp_hle::smallwins::on(larp_hle::smallwins::Win::ContextStores);
+    if stores || larp_loader::patches_clzero() && !host_has_clzero() {
         let fn_start = base + STATE_RESET_FN_RVA;
         // SAFETY: verified retail build hash, mapped executable image, no title
         // threads running yet.
@@ -3353,11 +3354,15 @@ pub fn console_insn_fast_paths(blake3_hex: &str, base: usize) {
             let at = base + STATE_RESET_RVA;
             let expected_body =
                 &original_fn[STATE_RESET_SETUP_LEN..STATE_RESET_SETUP_LEN + STATE_RESET_LEN];
-            let replacement = state_reset_replacement();
+            let replacement = state_reset_replacement(state_reset_code(stores));
             // SAFETY: all 277 bytes of the routine at `+0x04e8_aa10..+0x04e8_ab25`
             // matched their verified BLAKE3 digest in the mapped image before
             // patching `[+0x04e8_aa70..+0x04e8_aafc)`.
             match unsafe { larp_loader::patch(at, expected_body, &replacement) } {
+                Ok(()) if stores => tracing::info!(
+                    "hook: replaced state-reset clzero loops with cached stores ({})",
+                    larp_hle::smallwins::Win::ContextStores.name()
+                ),
                 Ok(()) => tracing::info!("hook: replaced state-reset clzero loops with rep stosb"),
                 Err(e) => tracing::warn!("hook: state-reset clzero loops not patched: {e}"),
             }
@@ -3440,13 +3445,40 @@ const STATE_RESET_CODE: [u8; 65] = [
     0xeb, 0x4b,                               // jmp short +0x4b (offset 65 + 0x4b = 140)
 ];
 
-const fn state_reset_replacement() -> [u8; STATE_RESET_LEN] {
+/// [`STATE_RESET_CODE`] with cached 32-byte stores in place of `rep stosb`
+/// (`Win::ContextStores`): the title fills the context right after it clears
+/// it, and `clzero` puts the lines out of the caches, so that each is fetched
+/// from memory again; what is stored stays near. The same bytes are cleared
+/// and the same registers and flags left; besides, ymm0 is changed, which the
+/// code after the join clears first of all (and which a caller expects lost).
+/// (The idea: victory's `ctx_clear`, GPL-3.0; the code is written anew.)
+#[rustfmt::skip]
+const STATE_RESET_STORES: [u8; 74] = [
+    0x49, 0x89, 0xc0,                         // mov r8, rax
+    0x49, 0x83, 0xe0, 0xc0,                   // and r8, -64
+    0x4d, 0x8d, 0x88, 0x00, 0x74, 0x00, 0x00, // lea r9, [r8 + 7400h]
+    0xc5, 0xf8, 0x57, 0xc0,                   // vxorps xmm0, xmm0, xmm0
+    0xc4, 0xc1, 0x7c, 0x29, 0x00,             // again: vmovaps [r8], ymm0
+    0xc4, 0xc1, 0x7c, 0x29, 0x40, 0x20,       // vmovaps [r8 + 20h], ymm0
+    0x49, 0x83, 0xc0, 0x40,                   // add r8, 40h
+    0x4d, 0x39, 0xc8,                         // cmp r8, r9
+    0x75, 0xec,                               // jne again
+    0x49, 0x81, 0xc2, 0x80, 0x1b, 0x00, 0x00, // add r10, 1b80h
+    0x4c, 0x8d, 0x89, 0x00, 0x62, 0x00, 0x00, // lea r9, [rcx + 6200h]
+    0x4c, 0x8d, 0x81, 0xc0, 0x70, 0x00, 0x00, // lea r8, [rcx + 70c0h]
+    0x48, 0x81, 0xc2, 0x80, 0x03, 0x00, 0x00, // add rdx, 0380h
+    0x48, 0x89, 0xd0,                         // mov rax, rdx
+    0x48, 0x39, 0xd0,                         // cmp rax, rdx
+    0xeb, 0x42,                               // jmp short +0x42 (offset 74 + 0x42 = 140)
+];
+
+fn state_reset_code(stores: bool) -> &'static [u8] {
+    if stores { &STATE_RESET_STORES } else { &STATE_RESET_CODE }
+}
+
+fn state_reset_replacement(code: &[u8]) -> [u8; STATE_RESET_LEN] {
     let mut out = [0xccu8; STATE_RESET_LEN];
-    let mut i = 0;
-    while i < STATE_RESET_CODE.len() {
-        out[i] = STATE_RESET_CODE[i];
-        i += 1;
-    }
+    out[..code.len()].copy_from_slice(code);
     out
 }
 
@@ -3708,9 +3740,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_state_resets_cached_stores_are_one_loop_and_touch_no_stack() {
+        use iced_x86::{Decoder, DecoderError, DecoderOptions, Mnemonic::*, Register};
+        let start = STATE_RESET_RVA as u64;
+        let mut decoder = Decoder::with_ip(64, &STATE_RESET_STORES, start, DecoderOptions::NONE);
+        let code: Vec<_> = decoder.iter().collect();
+        assert_eq!(decoder.last_error(), DecoderError::None);
+        assert_eq!(
+            code.iter().map(|i| i.mnemonic()).collect::<Vec<_>>(),
+            [Mov, And, Lea, Vxorps, Vmovaps, Vmovaps, Add, Cmp, Jne, Add, Lea, Lea, Add, Mov, Cmp, Jmp]
+        );
+        assert_eq!(code[8].near_branch_target(), code[4].ip());
+        assert_eq!(code[15].near_branch_target(), start + STATE_RESET_LEN as u64);
+        for i in &code {
+            assert_ne!(i.memory_base(), Register::RSP);
+            assert!((0..i.op_count()).all(|n| i.op_register(n) != Register::RSP));
+        }
+    }
+
+    /// For the record, on this PC: a context cleared and then filled in part,
+    /// as the title does, with `clzero` and with the cached stores.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "manual release A/B benchmark; needs a processor with clzero"]
+    fn benchmark_the_clearing_of_a_context() {
+        assert!(host_has_clzero());
+        const SIZE: usize = 0x7400;
+        const CONTEXTS: usize = 64;
+        let mut memory = vec![0u8; (SIZE + 0x2C00) * CONTEXTS + 64];
+        let first = memory.as_mut_ptr() as usize + 63 & !63;
+        let run = |stores: bool, fill: usize| {
+            let began = std::time::Instant::now();
+            const ROUNDS: usize = 40_000;
+            for round in 0..ROUNDS {
+                let at = first + (round % CONTEXTS) * (SIZE + 0x2C00);
+                // SAFETY: a context's bytes inside `memory`, on 64.
+                unsafe {
+                    if stores {
+                        std::arch::asm!(
+                            "vxorps xmm0, xmm0, xmm0", "2:", "vmovaps [{a}], ymm0", "vmovaps [{a} + 32], ymm0", "add {a}, 64",
+                            "cmp {a}, {e}", "jne 2b", "vzeroupper", a = inout(reg) at => _, e = in(reg) at + SIZE, out("xmm0") _,
+                        );
+                    } else {
+                        std::arch::asm!(
+                            "2:", ".byte 0x0f, 0x01, 0xfc", "add rax, 64", "cmp rax, {e}", "jne 2b",
+                            inout("rax") at => _, e = in(reg) at + SIZE,
+                        );
+                    }
+                    std::arch::x86_64::_mm_sfence();
+                    for n in 0..fill {
+                        let word = (at + (n * 200) % SIZE & !7) as *mut u64;
+                        word.write_volatile(word.read_volatile() + n as u64);
+                    }
+                }
+            }
+            began.elapsed().as_nanos() as f64 / ROUNDS as f64
+        };
+        for fill in [0, 32, 148] {
+            for _ in 0..2 {
+                println!("a clear, then {fill} words: clzero {:.0} ns, stores {:.0} ns", run(false, fill), run(true, fill));
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn state_reset_differential_equivalence_against_synthetic_loops() {
+        // One after the other: they share the handler's page.
+        state_reset_is_the_same_with(&STATE_RESET_CODE);
+        state_reset_is_the_same_with(&STATE_RESET_STORES);
+    }
+
+    #[cfg(windows)]
+    fn state_reset_is_the_same_with(code: &'static [u8]) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION;
         use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -3804,7 +3907,7 @@ mod tests {
         //   offset 0..0x200:  trampoline `extern "C" fn(arg_rcx: *mut u8, out: *mut MachineState)`
         //   offset 0x200..:   277-byte synthetic state_reset copy; if `capture_at_join`, replaces
         //                     `+0xec` with `jmp capture_stub` before continuation runs.
-        fn build_harness_page(page: *mut u8, patched: bool, capture_at_join: bool) {
+        fn build_harness_page(page: *mut u8, patched: Option<&[u8]>, capture_at_join: bool) {
             const FN_OFF: usize = 0x200;
             const CAP_OFF: usize = 0x400;
             let body = synthetic_state_reset_routine();
@@ -3814,9 +3917,9 @@ mod tests {
                 std::ptr::write_bytes(page, 0xcc, 4096);
                 std::ptr::copy_nonoverlapping(body.as_ptr(), page.add(FN_OFF), body.len());
             }
-            if patched {
+            if let Some(code) = patched {
                 let expected = &body[STATE_RESET_SETUP_LEN..STATE_RESET_SETUP_LEN + STATE_RESET_LEN];
-                let replacement = state_reset_replacement();
+                let replacement = state_reset_replacement(code);
                 unsafe {
                     larp_loader::patch(
                         page as usize + FN_OFF + STATE_RESET_SETUP_LEN,
@@ -3912,8 +4015,8 @@ mod tests {
         for offset in [0usize, 32usize] {
             buf_orig.0.fill(0xAA);
             buf_patch.0.fill(0xAA);
-            build_harness_page(page_orig, false, true);
-            build_harness_page(page_patch, true, true);
+            build_harness_page(page_orig, None, true);
+            build_harness_page(page_patch, Some(code), true);
             let run_orig: extern "C" fn(*mut u8, *mut MachineState) =
                 unsafe { std::mem::transmute(page_orig) };
             let run_patch: extern "C" fn(*mut u8, *mut MachineState) =
@@ -3957,8 +4060,8 @@ mod tests {
         // 2. Differential end-to-end execution through the synthetic epilogue `ret`.
         buf_orig.0.fill(0xAA);
         buf_patch.0.fill(0xAA);
-        build_harness_page(page_orig, false, false);
-        build_harness_page(page_patch, true, false);
+        build_harness_page(page_orig, None, false);
+        build_harness_page(page_patch, Some(code), false);
         let run_full_orig: extern "C" fn(*mut u8, *mut MachineState) =
             unsafe { std::mem::transmute(page_orig) };
         let run_full_patch: extern "C" fn(*mut u8, *mut MachineState) =

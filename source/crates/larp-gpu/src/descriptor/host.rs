@@ -418,6 +418,10 @@ pub(crate) enum By {
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
+    /// A thread of the layer's, before the submission whose drain will look
+    /// at the slot too (`crate::slotsahead`): only a view of the texture
+    /// registry, and only one it can show at once.
+    Ahead,
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -2688,6 +2692,10 @@ impl HostHeap {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        // (Written over or freed since: the submission's.)
+        if by == By::Ahead && !view.as_ref().is_some_and(crate::texevents::takes) {
+            return None;
+        }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -2823,12 +2831,20 @@ impl HostHeap {
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
             let event = crate::texevents::takes(&view);
+            // (Asked above too: a texture object may lie there since.)
+            if by == By::Ahead && !event {
+                return Some(view);
+            }
             let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                match crate::texevents::hold(handle, key, &view, for_draw, by == By::Ahead) {
+                    crate::texevents::Hold::Leave => {
+                        crate::smallwins::count(crate::smallwins::Count::AheadLeft, 1);
+                        return Some(view);
+                    }
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another

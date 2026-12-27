@@ -881,6 +881,7 @@ pub(crate) fn pipeline_with_library(
     load: LibraryLoad<'_>,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let _long = crate::framecause::watch(crate::framecause::What::Pipeline);
     if let Some(backend) = super::library::backend()
         && let Some(name_id) = parse_hex_key_16(name)
     {

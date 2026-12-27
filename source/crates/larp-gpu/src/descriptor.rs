@@ -345,6 +345,32 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
 }
 
+/// Makes those of the slots `handles` whose texture's copies run before every
+/// reader already (`host::By::Ahead`), until `over` says to stop; the others
+/// stay as they are. For a thread that runs beside the title's
+/// (`crate::slotsahead`): a heap let go meanwhile waits in its drop for the
+/// lock held here, as for [`release_dynamic`]'s.
+pub(crate) fn mirror_ahead(handles: &[u64], over: impl Fn() -> bool) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = 0;
+    for &handle in handles {
+        if over() {
+            break;
+        }
+        let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else { continue };
+        // SAFETY: registered heaps are live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        // (Before its host heap is made the slot waits for that.)
+        if let Some(index) = heap.index(handle)
+            && let Some(Some(host)) = heap.host.get()
+        {
+            seen += 1;
+            host.mirror_by(index, handle, host::By::Ahead);
+        }
+    }
+    crate::smallwins::count(crate::smallwins::Count::AheadSeen, seen);
+}
+
 /// The title is about to give the view slot at `handle` back to its pool
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`

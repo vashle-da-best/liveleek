@@ -1,3 +1,24 @@
+# 1.3.63.ribbit | 2026-12-28
+Kerosene and VISE share one menu window, and My mods says which mods really ran.
+- With both Kerosene and VISE on, F4 opens one window with two tabs, Kerosene and VISE. LB / RB or Ctrl+Tab switches between them, and F4 closes it. Insert does not open VISE's menu by itself while both are on.
+- Both menus stay the mods' own, so what their updates add is there too. `LARP_UNIFIED_MOD_MENU=off` gives each its own keys back.
+- After a session, My mods shows which mods started, which did not, and the reason their loader's log gives. It says so plainly when VISE started no scripts.
+- Leonida Map Tracker and Kerosene Multiplayer are put where VISE loads them. Kerosene Multiplayer brings Kerosene with it.
+- If a mod's own page says it needs another mod, that one is now installed with it. The mod's page says so first, and you can answer "Not needed". Separate programs are only offered. Turning off a mod that others need asks first and names them.
+- Mod pages and My mods warn when an author says not to use two mods together, when a mod is too old for another, when most reports say it does not work, and when it is archived. A warning never stops you.
+- Share codes also keep your install types and the VISE mode. You can add a code to a profile you have, see what is new in it, paste a whole message, or save it as a file. Codes with these extras need 1.3.63.
+- When a mod changes between VISE's ViceHook and its own, its saves and settings go with it. If there are two of a file, the newer is used and the other is kept.
+- The launcher no longer freezes while it prepares a large mod, and Stop works then.
+- 6MP, Sawgrass, Brokestar and VI:MP never get your single-player mods, also when you start them by hand. A co-op launcher keeps them and loads its own mod too.
+- Your player name goes only into the settings of multiplayer mods, and the file as it was before is kept.
+- Opening a companion app while the game runs leaves the game's mod files alone. A mod that is off no longer offers Launch.
+- Play from VISE Manager works from any folder, checks your saves first and says why when it cannot start. VISE Manager's settings are only added to, never made or replaced.
+- Script mods such as VI Emotes start again where VISE's own setting had switched scripts off.
+- With VI Emotes on, holding its wheel key no longer closes the wheel. VicePatch no longer skips the title screen.
+- Seven small savings of processor time: about 0.3 ms a frame on a fast drive with frame generation and 0.6 to 0.8 ms without, on our test PC. `LARP_SMALL_WINS=0` turns them off.
+- Game files has a new row that explains how to keep Windows Defender from removing Liveleek.
+- Coming from 1.3.58 or later, your shaders are used again.
+
 # 1.3.62.ribbit | 2026-12-26
 VISE and Kerosene run smoothly together, and the Mods page dynamically classifies companion launchers, installers, and archive formats with an override dropdown.
 - VISE and ViceHook mods (such as Kerosene) no longer double-load ViceHook.dll or stall DLSS Frame Generation: Liveleek defaults to VISE Bridge mode (single hook and DX12 overlay) with a Standalone ViceHook fallback toggle in My mods, plus a runtime duplicate-host guard (`LARP_ALLOW_DUPLICATE_VICEHOOK=1` to override).

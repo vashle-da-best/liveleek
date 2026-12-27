@@ -7,8 +7,10 @@
 //! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
 #![allow(non_snake_case)]
 
+use std::cell::Cell;
 use std::hint::spin_loop;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
@@ -17,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
-use crate::{HleModule, hle_export, runtime};
+use crate::{HleModule, hle_export, runtime, smallwins};
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
 /// only here, before any frame of ours.
@@ -33,6 +35,10 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
+    if in_task_sleep(ms, place, TASK_SLEEP.load(Relaxed), IN_TASK.get()) {
+        smallwins::count(smallwins::Count::SleepsSkipped, 1);
+        return;
+    }
     if ms <= 2 {
         pacer();
     }
@@ -42,6 +48,36 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
             unsafe { windows_sys::Win32::System::Threading::Sleep(ms) }
         }
     });
+}
+
+/// Where the `Sleep(0)` of a recording task returns to, an offset in the
+/// title's image ([`leave_out_task_sleep`]); 0: none is left out.
+static TASK_SLEEP: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The thread runs one of the title's recording tasks ([`in_task`]).
+    static IN_TASK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// From here on a `Sleep(0)` that returns to `place` does nothing on a thread
+/// in a recording task: what `Sleep(0)` does with no other thread ready. The
+/// caller has compared the code there. (The place and the idea: skuzadev,
+/// vodka's `LARP_SUBRENDER_SKIP_YIELD`, GPL-3.0.)
+pub fn leave_out_task_sleep(place: usize) {
+    TASK_SLEEP.store(place, Relaxed);
+}
+
+/// The calling thread begins or ends a recording task. (Said anew at each
+/// task and with nothing to drop: the title's exceptions may pass through.)
+#[inline]
+pub fn in_task(is: bool) {
+    IN_TASK.set(is);
+}
+
+/// Whether the sleep is the one left out.
+#[inline]
+fn in_task_sleep(ms: u32, place: usize, left_out: usize, in_task: bool) -> bool {
+    ms == 0 && left_out != 0 && place == left_out && in_task
 }
 
 /// Whether a sleep of `ms` is served by the thread's high-resolution timer:
@@ -463,6 +499,18 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_the_sleep_of_nothing_at_its_place_in_a_task_is_left_out() {
+        use super::in_task_sleep;
+        const AT: usize = 0x98_6B03;
+        assert!(in_task_sleep(0, AT, AT, true));
+        for (ms, place, left_out, in_task) in
+            [(1, AT, AT, true), (0, AT + 1, AT, true), (0, AT, AT, false), (0, AT, 0, true), (0, 0, 0, true)]
+        {
+            assert!(!in_task_sleep(ms, place, left_out, in_task), "{ms} {place:#x} {left_out:#x} {in_task}");
+        }
+    }
 
     #[test]
     fn only_sleeps_of_1_and_2_ms_are_precise_and_only_with_the_switch_on() {

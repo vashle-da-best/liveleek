@@ -318,6 +318,7 @@ pub fn run(
     );
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    larp_hle::smallwins::install();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     // (After it: two calls aimed at timers, which addresses no array it moves.)
@@ -377,6 +378,7 @@ pub fn run(
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::reflection_rays(&hash, image.base());
+    crate::sunturns::install(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

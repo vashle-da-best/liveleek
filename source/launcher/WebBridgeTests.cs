@@ -26,7 +26,7 @@ namespace Liveleek {
             var programs=SaveSearch.ProcessNames;
             SaveSearch.ProcessNames=()=>new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "explorer" };
             // Nor at its event log, its clipboard and its browser.
-            Launcher.CrashEvents=_=>null; Launcher.CrashPatience=TimeSpan.Zero; Launcher.CrashClipboard=_=>{ }; Launcher.CrashOpen=_=>throw new InvalidOperationException("A test opened something.");
+            Launcher.CrashEvents=_=>null; Launcher.CrashPatience=TimeSpan.Zero; Launcher.CrashClipboard=_=>{ }; Launcher.ModsFile=(owner,name)=>null; Launcher.CrashOpen=_=>throw new InvalidOperationException("A test opened something.");
             try {
                 NewsTests.Rules();
                 ModTests.Run(root);

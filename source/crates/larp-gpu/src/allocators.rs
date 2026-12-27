@@ -218,7 +218,10 @@ fn retire_after_use(pooled: &Pooled) -> bool {
 fn reset_pooled(pooled: &Pooled) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
+    let long = crate::framecause::watch(crate::framecause::What::AllocatorReset);
+    let reset = unsafe { pooled.allocator.Reset() };
+    drop(long);
+    if let Err(e) = reset {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
@@ -639,6 +642,7 @@ fn take(
                 return Err(windows::core::Error::empty());
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            let _long = crate::framecause::watch(crate::framecause::What::AllocatorMade);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator =
                 crate::host::again_on_oom(|| unsafe { host.device.CreateCommandAllocator(KINDS[kind]) })?;
@@ -663,7 +667,11 @@ fn take(
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
-    open_with(kind, &mut Vec::new(), |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    open_with(kind, &mut Vec::new(), |allocator| {
+        let _long = crate::framecause::watch(crate::framecause::What::ListOpened);
+        unsafe { list.Reset(allocator, None) }
+    })
+    .map(|(lease, ())| lease)
 }
 
 /// Like [`open`], but when this thread needs a fresh allocator and [`FREE`] is
@@ -677,7 +685,11 @@ pub(crate) fn open_reusing(
 ) -> windows::core::Result<Lease> {
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
-    open_with(kind, reusable, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    open_with(kind, reusable, |allocator| {
+        let _long = crate::framecause::watch(crate::framecause::What::ListOpened);
+        unsafe { list.Reset(allocator, None) }
+    })
+    .map(|(lease, ())| lease)
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
@@ -686,6 +698,7 @@ pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Resul
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
     open_with(kind, &mut Vec::new(), |allocator| unsafe {
+        let _long = crate::framecause::watch(crate::framecause::What::ListMade);
         device.CreateCommandList(0, KINDS[kind], allocator, None)
     })
 }
@@ -694,6 +707,7 @@ pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Resul
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
     use windows::core::Interface;
     let device = device.cast::<ID3D12Device4>()?;
+    let _long = crate::framecause::watch(crate::framecause::What::ListMade);
     // SAFETY: plain object creation.
     crate::host::again_on_oom(|| unsafe { device.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) })
 }

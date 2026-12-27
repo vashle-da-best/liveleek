@@ -211,13 +211,20 @@ pub fn load(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
+/// Windows' own DLL of a proxy's name, if it has one.
+#[cfg(windows)]
+fn system_copy(name: &std::ffi::OsStr) -> Option<PathBuf> {
+    let own = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32").join(name);
+    own.is_file().then_some(own)
+}
+
 /// Puts the profile's folder in the DLL search order and loads its proxies.
 /// Called right after the main module took its `LARP_HOST_NAME`, before the
 /// graphics driver is asked anything.
 #[cfg(windows)]
 pub fn load_proxies() {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{AddDllDirectory, GetModuleHandleW, SetDllDirectoryW};
+    use windows_sys::Win32::System::LibraryLoader::{AddDllDirectory, GetModuleHandleW, LoadLibraryW, SetDllDirectoryW};
 
     let Some(dir) = dir() else { return };
     let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
@@ -230,6 +237,7 @@ pub fn load_proxies() {
     }
     tracing::info!(folder = %dir.display(), "mods: this profile's folder is used; the shared mod folders are not");
     println!("mods           profile folder {}", dir.display());
+    larp_hle::mod_menu_hub::scan_profile(dir);
     let program = crate::host_name::configured().unwrap_or_else(|| "larp.exe".to_owned());
     if !crate::mod_bridge::install(dir, &program) {
         tracing::warn!("mods: the profile's mods see the program's real folder");
@@ -255,6 +263,13 @@ pub fn load_proxies() {
                 note(&path, State::Failed(code));
                 tracing::warn!(path = %path.display(), error = code, "mods: the profile's {shown} failed to load");
                 eprintln!("Mod proxy {shown} did not load (Windows error {code}): running without it.");
+                // A later call by name would find the same file first and end the game (virus
+                // protection keeping VISE's xinput1_4.dll): with Windows' own copy loaded it finds that.
+                if let Some(own) = system_copy(&name) {
+                    // SAFETY: NUL-terminated path to a DLL of Windows'.
+                    let found = !unsafe { LoadLibraryW(wide(own.as_os_str()).as_ptr()) }.is_null();
+                    tracing::info!(path = %own.display(), found, "mods: Windows' own {shown} in its place");
+                }
             }
         }
     }

@@ -1540,6 +1540,9 @@ struct Queue {
     uploads: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
+    /// How many of them, from the first, were looked at ahead of it
+    /// ([`written_part`]).
+    mirrors_ahead: usize,
     /// Title slots showing a texture whose levels with bytes changed, made
     /// again at the drain after its copy (`LARP_FILLED_LEVELS`).
     remakes: Vec<u64>,
@@ -1553,6 +1556,15 @@ struct Queue {
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
 unsafe impl Send for Queue {}
+
+impl Queue {
+    /// [`written_part`].
+    fn part(&mut self, most: usize) -> Vec<u64> {
+        let from = self.mirrors_ahead;
+        self.mirrors_ahead = self.mirrors.len().min(from + most);
+        self.mirrors[from..self.mirrors_ahead].to_vec()
+    }
+}
 
 /// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
 /// that many bytes, or a new arena.
@@ -2308,7 +2320,22 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
 /// The record of an event was written at `handle` ([`slot_writing`]): its
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
-    with_queue(|q| q.mirrors.push(handle));
+    let left = with_queue(|q| {
+        q.mirrors.push(handle);
+        q.mirrors.len() - q.mirrors_ahead
+    });
+    crate::slotsahead::written(left);
+}
+
+/// The slots waiting for the drain that [`written_part`] has not given yet.
+pub(crate) fn written_left() -> usize {
+    with_queue(|q| q.mirrors.len() - q.mirrors_ahead)
+}
+
+/// The next `most` of them at most, each given once. They stay in the queue:
+/// the drain looks at every one.
+pub(crate) fn written_part(most: usize) -> Vec<u64> {
+    with_queue(|q| q.part(most))
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
@@ -2656,6 +2683,9 @@ fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
 pub(crate) enum Hold {
     /// The slot keeps showing what it shows.
     Keep,
+    /// Asked ahead of the submission, and not to be decided yet: nothing was
+    /// changed or noted.
+    Leave,
     /// The slot is made from the record now, of what the registry had for
     /// it when that was decided ([`Found`]); with a texture of the registry
     /// to show, counted once it is made ([`slot_made`]).
@@ -2839,7 +2869,12 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
-pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
+///
+/// `ahead`: the submission's drain will ask again (`crate::slotsahead`). Then
+/// only a slot that would be made now, of a texture with nothing queued for it
+/// and its copies before every reader, is made; for every other the answer is
+/// [`Hold::Leave`], and the drain finds all as it was.
+pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool, ahead: bool) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
     if HOLDING.load(Relaxed) > 0
         && let Some(h) = held().get(&handle)
@@ -2853,10 +2888,19 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
-    let (texture, found) = with_registry(|r| {
+    let judged = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
         let texture = find(r, view);
+        // (Before anything is noted or counted. The same texture as the slot
+        // shows, too: it is made at once either way, once nothing is queued.)
+        if ahead
+            && !r.entries.get(&address).is_some_and(|e| {
+                e.key == new_key && texture.texture.is_ok() && e.hosted.queued.load(Relaxed) == 0 && exposure(&e.hosted).is_none()
+            })
+        {
+            return None;
+        }
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
@@ -2875,7 +2919,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             if matches!(texture.texture, Err(Miss::Creation)) {
                 r.wait_for_mip(address, handle);
             }
-            return (texture, Err(released));
+            return Some((texture, Err(released)));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -2938,8 +2982,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         if !keep {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, class, early, keep, diag)))
+        Some((texture, Ok((new, class, early, keep, diag))))
     });
+    let Some((texture, found)) = judged else { return Hold::Leave };
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -4704,6 +4749,7 @@ pub(crate) fn take() -> Option<Drained> {
                 return Some(None);
             }
             q.bytes = 0;
+            q.mirrors_ahead = 0;
             Some(Some((
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),
@@ -6502,6 +6548,120 @@ mod registry_slot_filter_tests {
         assert!(!freed_held(h_lingered, Some(&some_view), false));
         assert!(!freed().contains_key(&h_lingered));
         assert_eq!(FREED_COUNT.load(std::sync::atomic::Ordering::Acquire), count_before);
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+
+    const KEY: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+
+    fn view_at(address: u64) -> View {
+        let mut desc = [0u32; 16];
+        // A 2D view of one level.
+        (desc[0], desc[1], desc[2], desc[5]) = (28, 4, 0x1688, 1);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::Placed(false, KEY, desc)
+    }
+
+    fn texture(sent: u64) -> Arc<Hosted> {
+        let hosted = Hosted::for_test(D3D12_RESOURCE_DESC::default(), KEY);
+        hosted.sent.store(sent, Relaxed);
+        Arc::new(hosted)
+    }
+
+    /// What the registry and the holds have of the slot.
+    fn noted(slot: u64) -> (Option<u64>, Option<usize>, bool, bool) {
+        let (at, shows, waits) = with_registry(|r| {
+            let at = r.by_handle.get(&slot).map(|s| s.address);
+            let shows = at.and_then(|at| r.by_address.get(&at)?.iter().find(|(h, _)| *h == slot).map(|(_, t)| Arc::as_ptr(t) as usize));
+            (at, shows, r.creation_slots.contains_key(&slot))
+        });
+        (at, shows, waits, held().contains_key(&slot))
+    }
+
+    fn becomes(handle: u64, hosted: &Arc<Hosted>) {
+        let shape = handle_shape(&KEY, 0).expect("a shape");
+        with_registry(|r| r.entries.remove(&handle));
+        handle_shows(handle, KEY, 0, shape, hosted.clone());
+    }
+
+    #[test]
+    fn a_slot_is_made_ahead_only_of_a_texture_copied_before_every_reader() {
+        // (No submission is started or finished in the tests: the first is the next.)
+        let (now, not_yet) = (crate::host::finished() + 1, crate::host::finished() + 100);
+        let handle = crate::mips::HANDLE | 1 << 24 | 0x5A5;
+        let (slot, key) = (0x6100_0000_0020u64, 0x1_0000_0077u64);
+        let view = view_at(handle);
+        slot_writing(slot, key);
+        let nothing = (None, None, false, false);
+
+        // No texture yet, one whose copy is not sent, one whose copy a list may run before.
+        assert!(matches!(hold(slot, key, &view, false, true), Hold::Leave));
+        assert_eq!(noted(slot), nothing);
+        for sent in [0, not_yet] {
+            becomes(handle, &texture(sent));
+            assert!(matches!(hold(slot, key, &view, false, true), Hold::Leave), "{sent}");
+            assert_eq!(noted(slot), nothing, "nothing noted: {sent}");
+        }
+
+        // Copied: made, of that texture, and noted; and the drain after it finds it so.
+        let first = texture(now);
+        becomes(handle, &first);
+        let made_of = |hold: Hold, of: &Arc<Hosted>| match hold {
+            Hold::Make(Some(m), found) => found.take().is_ok_and(|(t, _)| Arc::ptr_eq(&t, of)).then_some(m.class),
+            _ => None,
+        };
+        assert_eq!(made_of(hold(slot, key, &view, false, true), &first), Some(SHOWED_NOTHING));
+        let shows = |t: &Arc<Hosted>| (Some(handle), Some(Arc::as_ptr(t) as usize), false, false);
+        assert_eq!(noted(slot), shows(&first));
+        assert_eq!(made_of(hold(slot, key, &view, false, false), &first), Some(SHOWED_SAME));
+        assert_eq!(noted(slot), shows(&first));
+
+        // The handle's next texture: with a copy still queued the slot stays
+        // on the first; then it is the next one's.
+        let next = texture(now);
+        next.queued.store(1, Relaxed);
+        becomes(handle, &next);
+        assert!(matches!(hold(slot, key + 1, &view, false, true), Hold::Leave));
+        assert_eq!(noted(slot), shows(&first));
+        next.queued.store(0, Relaxed);
+        assert_eq!(made_of(hold(slot, key + 1, &view, false, true), &next), Some(SHOWED_IN_PLACE));
+        assert_eq!(noted(slot), shows(&next));
+
+        // One held by the drain on what it shows stays held, whoever asks.
+        let late = texture(not_yet);
+        becomes(handle, &late);
+        assert!(matches!(hold(slot, key + 2, &view, false, true), Hold::Leave));
+        assert!(!noted(slot).3);
+        assert!(matches!(hold(slot, key + 2, &view, false, false), Hold::Keep));
+        assert!(noted(slot).3);
+        assert!(matches!(hold(slot, key + 2, &view, false, true), Hold::Keep));
+        // (Not by `slot_freed`: it queues work that another test looks for.)
+        if held().remove(&slot).is_some() {
+            HOLDING.fetch_sub(1, Relaxed);
+        }
+        with_registry(|r| {
+            r.forget_slot(slot);
+            if r.written.remove(&slot).is_some() {
+                untrack_registry_slot(slot);
+            }
+            r.entries.remove(&handle)
+        });
+        assert_eq!(noted(slot), nothing);
+    }
+
+    #[test]
+    fn slots_are_given_once_ahead_and_all_stay_for_the_drain() {
+        let mut q = Queue::default();
+        q.mirrors.extend(0..70);
+        assert_eq!(q.part(32), (0..32).collect::<Vec<_>>());
+        q.mirrors.push(70);
+        assert_eq!(q.part(32), (32..64).collect::<Vec<_>>());
+        assert_eq!(q.part(32), (64..71).collect::<Vec<_>>());
+        assert!(q.part(32).is_empty());
+        assert_eq!(q.mirrors.len(), 71);
     }
 }
 
